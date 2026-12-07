@@ -21,7 +21,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@types/react": "^19.0.0",
+    "@types/react": "^19.3.3",
     "typescript": "^5.0.0"
   }
 }
