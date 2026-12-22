@@ -4,6 +4,7 @@ needs a key or a socket."""
 
 import importlib
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -46,23 +47,20 @@ def test_registry_and_dispatch_agree():
 
 # every provider socket is bounded, because a deadline cannot reach it
 
-# bedrock alone passes no timeout, and it is NOT an oversight: strands applies
-# its own read_timeout (120s) while no boto_client_config is passed, and
-# passing one replaces that default. Recorded at the branch in _model() too. A
-# NEW provider joins this set only by someone editing this line and saying why.
-TIMEOUT_EXEMPT = {"bedrock"}
-
 
 def _socket_timeout(model):
     """Where each SDK parks the timeout _model() handed it. openai and ollama
-    keep client_args verbatim; anthropic builds its client in __init__ and
-    keeps only that."""
+    keep client_args verbatim; anthropic and bedrock build their client in
+    __init__ and keep only that."""
     if hasattr(model, "client_args"):
         return model.client_args.get("timeout")
+    if type(model).__name__ == "BedrockModel":
+        boto = model.client.meta.config
+        return SimpleNamespace(read=boto.read_timeout, connect=boto.connect_timeout)
     return model.client.timeout
 
 
-@pytest.mark.parametrize("provider", sorted(set(EXPECTED_CLASS) - TIMEOUT_EXEMPT))
+@pytest.mark.parametrize("provider", sorted(EXPECTED_CLASS))
 def test_every_provider_bounds_its_socket(monkeypatch, provider):
     """An unbounded socket outlives the deadline in routes/chat.py. plan_project
     is a sync @tool, so strands runs it via asyncio.to_thread, and cancelling
@@ -75,6 +73,23 @@ def test_every_provider_bounds_its_socket(monkeypatch, provider):
     assert timeout is not None, f"{provider} builds an unbounded client"
     assert timeout.read == team_agent.READ_TIMEOUT_S
     assert timeout.connect == team_agent.CONNECT_TIMEOUT_S
+
+
+def test_the_socket_timeout_setting_reaches_bedrock(monkeypatch, fresh_db):
+    """Settings shows one socket timeout for every provider."""
+    from app.services import tuning
+
+    _configure(monkeypatch, "bedrock")
+    tuning.set_tunable("read_timeout_s", 600, actor="tester")
+    assert _socket_timeout(team_agent._model()).read == 600
+
+
+def test_bedrock_retries_a_silent_socket_once(monkeypatch):
+    """Each retry waits the whole read timeout again. botocore's own default
+    is four retries, which holds a silent turn for 25 minutes."""
+    _configure(monkeypatch, "bedrock")
+    retries = team_agent._model().client.meta.config.retries
+    assert retries["total_max_attempts"] == 2
 
 
 def test_the_socket_outlives_the_turn_deadline():

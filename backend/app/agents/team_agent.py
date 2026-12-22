@@ -234,15 +234,21 @@ def _model(model_id: str = "", temperature: float | None = None, reasoning: str 
         )
 
     if provider == "bedrock":
+        from botocore.config import Config as BotocoreConfig
         from strands.models.bedrock import BedrockModel
 
-        # The one branch that sets no timeout, and NOT an oversight: strands
-        # applies its own read_timeout (120s) only while no boto_client_config
-        # is passed, and passing one REPLACES that default instead of merging.
-        # Bedrock is already bounded; hand-rolling a config here to say so
-        # would unbound it the first time someone edits it and forgets.
+        # With no config of ours, strands reads for 120s, below the member
+        # deadline, and the Settings knob does nothing on this provider.
+        timeout = _client_timeout()
         return BedrockModel(
-            **_model_config(mid, {**entry_kw, **extra}, level, max_tokens=config.MAX_TOKENS)
+            boto_client_config=BotocoreConfig(
+                read_timeout=timeout.read,
+                connect_timeout=timeout.connect,
+                # one retry, same reason as the openai branch: botocore's
+                # default is four, and each one waits the whole read timeout
+                retries={"total_max_attempts": 2},
+            ),
+            **_model_config(mid, {**entry_kw, **extra}, level, max_tokens=config.MAX_TOKENS),
         )
 
     if provider == "anthropic":

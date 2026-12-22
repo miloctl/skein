@@ -20,10 +20,11 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Behavior
 
+- On Bedrock, the model socket timeout in Settings now applies, and its default is 300 seconds. Before, the setting had no effect there and a call failed after 120 seconds with no data, which is less than the 180 seconds a flock member or a specialist can take. A call that goes silent is now tried again one time, not four times.
+
 ### Operations
 
 - Only `SKEIN_AGENT_REVIEW=0` turns the agent review gate off. Before, every value except `1` turned it off, so a deployment that set `true`, `yes` or `on` applied agent writes with no review and showed no message. If your deployment sets a value other than `0` or `1`, agent writes now wait in Approvals. Check the writes that agents made while it was set.
-
 
 ## 0.6.19 - 2026-11-11
 
