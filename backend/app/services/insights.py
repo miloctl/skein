@@ -261,7 +261,8 @@ def forecast_calibration(window_days: int = 180) -> dict:
     # For the empty state: it tells "nothing finished" from "no snapshot before
     # a finish".
     finished = db.query_one(
-        "SELECT COUNT(*) AS c FROM milestones WHERE status = 'done' AND completed_at IS NOT NULL"
+        "SELECT COUNT(*) AS c FROM milestones WHERE status = 'done'"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
+        f" AND completed_at IS NOT NULL AND {WORKSPACE_ONLY}"
     )
     return {
         "n": n,

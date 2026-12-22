@@ -227,3 +227,14 @@ def test_the_season_counts_milestones_as_ships(fresh_db):
     work.update_milestone(m["id"], status="done", actor="ada")
     totals = pulse.pulse()["season_totals"]
     assert totals["milestones_shipped"] == 1
+
+
+def test_the_finished_count_holds_no_private_milestone(fresh_db):
+    """Every reader sees this count on Insights, and a private milestone in it
+    tells the team that somebody finished hidden work."""
+    from app.services import insights, work
+
+    for title, tier in (("shared", "workspace"), ("mine", "private")):
+        mid = work.create_milestone(title, actor="ava", visibility=tier)["id"]
+        work.update_milestone(mid, status="done", actor="ava")
+    assert insights.forecast_calibration()["finished_milestones"] == 1
