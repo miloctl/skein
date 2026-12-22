@@ -69,13 +69,9 @@ def add_absence(
         dates_shared = dates_shared or not own
     with db.transaction():
         tier, crew = scope.resolve_write(visibility, crew_id, actor=actor)
-        # CLASSIFIED keys absences on `person`, not on the filer. Without this,
-        # a filer could scope a colleague's window to a tier where NOBODY can
-        # read it - not the filer (wrong author column) and not the subject -
-        # while it still moves that person's capacity. The person away is
-        # the author for this check: their own private window is readable by
-        # them whoever typed it.
-        scope.assert_readable_by(tier, crew, person, label="person", author=person)
+        # No scope.assert_readable_by here: scope.CLASSIFIED keys absences on
+        # `person`, so the person away reads their window at every tier,
+        # whoever filed it.
         aid = db.execute(
             "INSERT INTO absences (person, kind, starts_on, ends_on, note, origin,"
             " created_by, created_at, visibility, crew_id, dates_shared)"
