@@ -909,6 +909,19 @@ def _approve_change_locked(
     # chosen for the project it used to belong to.
     from . import policy_context
 
+    try:
+        payload = json.loads(change.get("payload") or "{}")
+    except ValueError:
+        payload = {}
+    if change["entity"] in ("delegation", "authority") and isinstance(payload, dict):
+        # Both applies claim the agent's name, and users.rename_user claims it
+        # and then rewrites this task and this proposal. Claimed after either
+        # row, the two deadlock (tests/test_lock_order.py). Normalized the way
+        # users.ensure_agent_identity does it, or the keys differ.
+        from ..identity_names import fold_identity
+
+        agent = str(payload.get("agent") or "").strip()[:64]
+        db.name_lock(db.LOCK_IDENTITY, fold_identity(agent))
     # An update is about entity_id. A create's policy context comes from the
     # parent its payload names (policy_context.for_change), so hold that.
     # task_completion is about its task: held under any other name, the
@@ -918,10 +931,6 @@ def _approve_change_locked(
         held = "task" if change["entity"] == "task_completion" else str(change["entity"])
         policy_context.hold_resource(held, int(change["entity_id"]))
     else:
-        try:
-            payload = json.loads(change.get("payload") or "{}")
-        except ValueError:
-            payload = {}
         # top down, the order engagements.update_engagement locks a rename
         # in (the engagement, then its milestones); bottom up, the two
         # deadlock. The meeting comes FIRST: schedule.update_event holds the

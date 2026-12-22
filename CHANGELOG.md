@@ -22,6 +22,7 @@ keeps its existing `minimum_core` and needs no change.
 
 - On Bedrock, the model socket timeout in Settings now applies, and its default is 300 seconds. Before, the setting had no effect there and a call failed after 120 seconds with no data, which is less than the 180 seconds a flock member or a specialist can take. A call that goes silent is now tried again one time, not four times.
 - In the ranked queue, a finding that only states a fact no longer shows a part of that fact as the next action. A missed promise showed the promise text and the recipient there. A meeting or an engagement with " - " in its name keeps its instruction.
+- An approval of a delegation or an authority change no longer deadlocks with a rename of the same agent.
 
 ### Operations
 

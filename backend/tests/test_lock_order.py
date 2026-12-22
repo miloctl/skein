@@ -8,6 +8,8 @@ instead: the statement order inside one transaction is its lock order.
 
 import re
 
+import pytest
+
 from app import db
 from app.services import retention, users, work
 
@@ -185,3 +187,55 @@ def test_the_prune_writes_shared_tables_in_rename_order(fresh_db, monkeypatch):
     shared = [table for table in written if table in rank]
     assert {"pending_changes", "notifications", "browser_sessions"} <= set(shared), written
     assert shared == sorted(shared, key=rank.__getitem__), shared
+
+
+@pytest.mark.parametrize("entity", ["delegation", "authority"])
+def test_an_approval_claims_the_agent_name_before_any_row(fresh_db, monkeypatch, entity):
+    """users.rename_user takes the identity lock, then rewrites the task and
+    the proposal that name the agent. An approval that holds either row first
+    and claims the name second deadlocks with it."""
+    from app.services import review, scope
+
+    users.ensure_user("ava", kind="human")
+    users.ensure_agent_identity("scout")
+    payload = {
+        "delegation": {
+            "task_id": work.create_task("t", actor="ava")["id"],
+            "agent": "scout",
+            "sponsor": "ava",
+        },
+        "authority": {"agent": "scout", "entity": "note", "level": "review"},
+    }[entity]
+    change = review.propose_change(entity, "create", payload, actor="scout", origin="agent")
+    order: list[str] = []
+    row_lock = re.compile(r"FROM (\w+) WHERE id = \? FOR UPDATE$|^UPDATE (\w+) SET")
+
+    def spying(name):
+        real = getattr(db, name)
+
+        def spy(sql, *args, **kwargs):
+            if m := row_lock.search(sql):
+                order.append(m.group(1) or m.group(2))
+            return real(sql, *args, **kwargs)
+
+        monkeypatch.setattr(db, name, spy)
+
+    for name in ("execute", "execute_rowcount", "query"):
+        spying(name)
+    real_lock = db.name_lock
+
+    def lock_spy(namespace, name):
+        if namespace == db.LOCK_IDENTITY:
+            order.append(f"identity:{name}")
+        real_lock(namespace, name)
+
+    monkeypatch.setattr(db, "name_lock", lock_spy)
+    review.approve_change(
+        change["id"],
+        actor="ava",
+        strong=True,
+        viewer=scope.Viewer("ava", True),
+        administrator=True,
+    )
+    assert "pending_changes" in order, order
+    assert order[0] == "identity:scout", order
