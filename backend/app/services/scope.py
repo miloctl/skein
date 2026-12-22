@@ -654,7 +654,8 @@ UNSCOPED: dict[str, str] = {
         "scheduler claims, turn claims, and capture idempotency receipts - a"
         " `capture:<user>` row holds the caller's name and a token-charset key,"
         " never capture text; a `chat-turn:<thread>` row holds only the thread id;"
-        " forge-delivery and fire:* receipts hold IDs and are kept permanently"
+        " forge-delivery and fire:* receipts hold IDs, and retention.py keeps"
+        " them, except the receipts of an interval job"
     ),
     "forge_receipts": "provider-namespaced delivery IDs and body digests; task joins must apply the task viewer filter",
     "rate_hits": "a count per surface, key and minute - a name or an address, no content",

@@ -27,9 +27,9 @@ def test_note_edit_delete_and_deindex(client):
 def test_a_delete_that_cannot_deindex_keeps_the_note(client, fresh_db, monkeypatch):
     """All or nothing. Split across transactions, the row delete commits and
     the index delete does not, so the note is gone from `notes` while its FULL
-    body stays queryable through /api/search - unreachable by any delete, and
-    unbounded, where the ledger snapshot delete_note keeps is capped at 300
-    chars. Concurrency produces the same split; this reaches it deterministically."""
+    body stays in the search index and in every backup - unreachable by any
+    delete, and unbounded, where the ledger snapshot delete_note keeps is
+    capped at 300 chars. Concurrency produces the same split; this reaches it deterministically."""
     from app.services import collab, search
 
     n = client.post("/api/notes", json={"topic": "conv", "content": "ghost zebra"}).json()

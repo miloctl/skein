@@ -255,10 +255,10 @@ _BACKED_UP_STORES: set[str] = set()
 def set_extension_stores(stores: dict[str, str], dumped: set[str]) -> None:
     """Register the extension-owned schemas, and which of them to dump.
 
-    `stores` is EVERY store, so the public mirror excludes each extension
-    schema. `dumped` is the subset with include_in_backup=True, which joins the
-    local database recovery unit. Registering only that subset can copy an
-    unknown extension schema into the public mirror.
+    `stores` maps EVERY extension to its schema. `dumped` is the subset with
+    include_in_backup=True, which joins the local database recovery unit. The
+    platform dump takes the public schema alone, so a store outside `dumped`
+    is in no backup.
 
     The composition root calls this so the service layer never imports the
     extension layer, the way agents/narrator.py registers into digest.

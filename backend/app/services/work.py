@@ -202,10 +202,7 @@ def update_milestone(
         }
         target_id = max(engagement_id, 0) if engagement_id else int(current["engagement_id"] or 0)
         if target_id:
-            try:
-                target = _visible_link("engagements", target_id, actor)
-            except ValueError as exc:
-                raise ValueError(scope.missing_text("engagements", target_id)) from exc
+            target = _visible_link("engagements", target_id, actor)
             scope.assert_relationship_contains(
                 target["visibility"],
                 target["crew_id"],
@@ -1052,7 +1049,7 @@ def _assert_sponsor(task_id: int, task: dict, actor: str, verb: str = "close it"
     only the first leaves the second as a two-call bypass of the whole
     acceptance loop - no verdict, no reason on record, no override marking, no
     trust signal for the agent that did the work, and an acceptance proposal
-    stranded pending because its apply now raises "already done".
+    that no approval can apply (delegation.accept_completion).
 
     An unsponsored delegation is not refused: nobody holds it, so nobody's
     verdict is being taken. `review._sponsor_override` covers acting for a

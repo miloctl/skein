@@ -916,7 +916,7 @@ def _r_plan_drift() -> list[dict]:
     out = []
     for e in db.query(
         f"SELECT id, name FROM engagements WHERE {WORKSPACE_ONLY}"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
-        " AND status NOT IN ('closed', 'cancelled') ORDER BY id"
+        " AND status != 'closed' ORDER BY id"
     ):
         from .playbooks import close_out_diff
 

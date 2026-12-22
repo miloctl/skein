@@ -404,7 +404,7 @@ def flow_metrics(weeks: int = 8, *, name_people: bool = True) -> dict:
         f" FROM tasks WHERE completed_at IS NOT NULL AND completed_at >= ? AND {WORKSPACE_ONLY}",
         (cutoff,),
     )
-    cycle_days = sorted(r["days"] for r in done if r["days"] is not None)
+    cycle_days = sorted(r["days"] for r in done)
     n = len(cycle_days)
     cycle = {
         "tasks_done": n,
@@ -420,8 +420,6 @@ def flow_metrics(weeks: int = 8, *, name_people: bool = True) -> dict:
     # past (docs/FEATURES.md).
     planned = unplanned = 0
     for r in done:
-        if not r["completed_at"]:
-            continue
         finished_week = _iso_week(db.local_day(r["completed_at"]))
         if r["committed_week"] == finished_week:
             planned += 1

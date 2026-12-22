@@ -1,6 +1,6 @@
 """Exec readout: curated executive projection - never a raw table dump.
-Lives outside portfolio.py so portfolio and insights never import each other;
-this module is the one place that composes both."""
+Lives outside portfolio.py because it composes portfolio and insights, and
+insights already imports portfolio."""
 
 from datetime import date, timedelta
 from pathlib import Path

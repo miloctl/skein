@@ -170,11 +170,11 @@ def index_record(entity: str, entity_id: int, title: str, body: str) -> None:
 
 
 def deindex_record(entity: str, entity_id: int) -> None:
-    """Hard-deleted rows must leave the index too - search and /ask must
-    never cite a record that no longer exists. The vector goes with it: an
-    orphaned embedding can't leak content (snippets come from search_index),
-    but it outranks live records and silently burns a semantic result slot
-    per query, forever."""
+    """Hard-deleted rows must leave the index too. visible_hits drops a hit
+    whose row is gone, but the index holds the full text, and so does every
+    backup of it. The vector goes with it: an orphaned embedding can't leak
+    content (snippets come from search_index), but it outranks live records
+    and silently burns a semantic result slot per query, forever."""
     # Together, or a reader finds a vector with nothing to cite.
     with db.transaction():
         db.execute(

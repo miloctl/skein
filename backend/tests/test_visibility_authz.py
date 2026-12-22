@@ -1023,7 +1023,7 @@ _UNFILTERED_READS = {
     "portfolio.py::<module>": (
         "_WAIT_SATISFIED asks whether ids the caller ALREADY holds have"
         " cleared. It returns those same ids and no other column, and"
-        " slip_forecast now only ever hands it workspace ones."
+        " slip_forecast names only the ones that _workspace_targets returns."
     ),
     "insights.py::automation_ratio": "counts rows per month per origin, over `{t}`",
     "fieldguide.py::<module>": (

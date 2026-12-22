@@ -181,7 +181,7 @@ def validate_all() -> list[str]:
             if path.stem in bench:
                 errors.append(
                     f"{label}: {path.stem!r} is also a persona slug - rename the flock,"
-                    " or the two share one agent identity in usage and trust"
+                    " or the two share one agent identity in usage"
                 )
                 continue
             try:

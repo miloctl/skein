@@ -186,7 +186,7 @@ def member_deadline() -> float:
     settings read fails: a turn must not die because a lookup did.
 
     Lives here so agents/team_agent.py reads the number through the service
-    layer instead of importing a route. _member_timeout below still reaches
+    layer instead of importing a route. _member_timeout above still reaches
     routes/chat.py for the DEFAULT, so the import is deferred rather than
     removed - what this buys is one lazy hop at call time in place of a second
     literal in team_agent.py, which the comment on team_agent.py::READ_TIMEOUT_S
