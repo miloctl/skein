@@ -369,8 +369,8 @@ export function NavSearch() {
   const relatedHits = exactHit ? hits?.slice(1) ?? [] : hits ?? [];
 
   return (
-    // flex-1 min-w-0 below `sm`, a fixed box above it. The logo, the name and
-    // the capture button share the phone header with this field, and a fixed
+    // flex-1 min-w-0 below `sm`, a fixed box above it. The menu, help and
+    // capture buttons share the phone header with this field, and a fixed
     // width overflows a 360px viewport. Flexing rather than picking a smaller
     // number is what keeps it correct in every theme pack: phosphor and
     // atelier raise --fs-xs, so a width that fits Loom overflows those two.

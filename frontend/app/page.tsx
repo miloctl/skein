@@ -809,8 +809,8 @@ export default function MyDay() {
           className="skein-card mb-4 rounded-xl border border-thread-solid/25 bg-card p-4 text-sm"
         >
           {(() => {
-            // personal steps drive the checklist; team facts are a separate
-            // strip - a new teammate is never handed team-level workflows
+            // personal steps alone drive the checklist and its count: team
+            // steps are a separate strip that anyone can do
             const personal = onboarding.steps.filter((s) => s.scope !== "team");
             const teamSteps = onboarding.steps.filter(
               (s) => s.scope === "team",

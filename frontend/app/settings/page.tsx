@@ -2541,8 +2541,8 @@ export default function SettingsPage() {
                                 value={draft}
                                 // every sentence that qualifies this number, named
                                 // here: the bounds, the out-of-range notice, and the
-                                // validation line all render BELOW two buttons, so a
-                                // screen reader never reaches them from the input.
+                                // validation line all render after the input, so a
+                                // screen reader never reads them from it.
                                 // aria-invalid carries the state itself - the range
                                 // of a number input is not reliably announced.
                                 aria-describedby={

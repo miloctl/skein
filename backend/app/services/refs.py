@@ -29,8 +29,7 @@ from . import policy_context, scope
 ResourceFilter = Callable[[str, int, dict[str, str]], bool]
 
 # entity word -> the surface that renders one row of it. `task` is the only
-# one with a panel (`?task=` opens it over whatever page the reader is on);
-# the rest land on a page with an anchor, and the anchor is the row's id.
+# one that opens over whatever page the reader is on (`?task=`).
 #
 # Kept in step with frontend/lib/entity-ref.ts, which turns these into hrefs.
 # A word added here and not there renders as plain text, which is the safe

@@ -569,9 +569,9 @@ def set_authority(
 ) -> dict:
     agent = agent.strip()
     with db.transaction():
-        # Identity comes first because users.rename_user takes that lock before
-        # it moves authority rows. Reversed, this order forms a deadlock cycle
-        # with a concurrent rename.
+        # Identity comes before any authority ROW, because users.rename_user
+        # takes that lock and then moves those rows. A row written first forms
+        # a deadlock cycle with a concurrent rename.
         db.name_lock(db.LOCK_IDENTITY, fold(agent))
         # The stale check and upsert must serialize on a pair that may not have a
         # row yet. Otherwise an approval can overwrite a concurrent forbidden

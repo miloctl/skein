@@ -1200,8 +1200,7 @@ def post_absence(body: AbsenceIn, user: CurrentUser, request: Request):
         raise HTTPException(400, str(e)) from e
 
 
-# URL names, never table names: `requests` is intake_requests on the wire
-# elsewhere (the capture kind, /api/intake)
+# URL name -> table name: `requests` is the intake_requests table
 _SHARE_KINDS = {
     "standups": "standups",
     "notes": "notes",
@@ -1875,9 +1874,9 @@ def _crew_admin_override(user: str, request: Request) -> bool:
     # SKEIN_OIDC_ADMIN_GROUP is refused by an empty list, while the same person
     # can rename roster rows and revoke every key through AdminUser.
     groups = getattr(request.state, "auth_groups", [])
-    # is_named_admin, NOT _is_admin: the scarcity fallback makes every key
-    # holder an administrator in the default deployment, and that would let
-    # any of them take a crew from its steward in one call.
+    # is_named_admin, NOT _is_admin: in trusted-header mode with no named
+    # administrator, the scarcity fallback makes every key holder one, and
+    # that would let any of them take a crew from its steward in one call.
     return is_named_admin(user, groups)
 
 
@@ -3641,10 +3640,10 @@ def post_task(
 
 
 class TaskPatch(BaseModel):
-    # every cap here matches TaskIn (tests/test_patch_cap_parity.py): a
-    # create-time bound that a PATCH can step around is not a bound, and the
-    # oversized value lands in the list API, the search index and the
-    # team-visible ledger just the same
+    # a field that TaskIn also has carries the same cap
+    # (tests/test_patch_cap_parity.py): a create-time bound that a PATCH can
+    # step around is not a bound, and the oversized value lands in the list
+    # API and the search index just the same
     status: str = Field("", max_length=20)
     assignee: str = Field("", max_length=64)
     priority: str = Field("", max_length=10)

@@ -360,7 +360,9 @@ MODEL_BASE_URL = os.getenv("SKEIN_MODEL_BASE_URL", "")
 MODEL_API_KEY = os.getenv("SKEIN_MODEL_API_KEY", "")
 
 # Free-form per-provider knobs (temperature, top_p, max_completion_tokens...),
-# merged last so an operator can always reach something we did not model.
+# so an operator can reach something we did not model. The LOWEST layer: a
+# registry entry, a persona and a reasoning level each replace the same key
+# (agents/team_agent.py::_model).
 MODEL_PARAMS: dict = {}
 MODEL_PARAMS_SOURCE = "unset"
 # These choose the request destination, replace app-owned request fields, or
@@ -895,9 +897,10 @@ if _raw_models:
 # The capability above is per KIND, and a provider's document support is per
 # FORMAT: anthropic's API takes application/pdf and text/plain, the openai file
 # part takes pdf, and bedrock's Converse takes the whole DocumentFormat enum.
-# A csv sent as a document block to anthropic is the same turn-killing 400
-# attachment_support exists to prevent, one level down - so routes/chat.py asks
-# both questions. Text formats never need this: they inline as prose.
+# A docx sent as a document block to anthropic kills the turn (strands raises
+# on the format), which attachment_support exists to prevent one level up - so
+# routes/chat.py asks both questions. Text formats never need this: they
+# inline as prose.
 _PROVIDER_DOCUMENT_FORMATS: dict[str, frozenset[str]] = {
     "anthropic": frozenset({"pdf", "txt"}),
     "openai": frozenset({"pdf"}),
@@ -1099,10 +1102,12 @@ def provider_key() -> str:
 AGENT_REVIEW = os.getenv("SKEIN_AGENT_REVIEW", "").strip() != "0"
 
 # With SKEIN_REVIEW_SEPARATION=1, the person a proposal came from cannot
-# approve it, so an approval always costs a second pair of eyes. Off by
-# default: at team scale the person who asked an agent to act is usually the
-# only one who can judge the result. A workplace policy rule that names
-# approver groups still applies, and both checks must pass.
+# approve it. The exception is a proposal that only that person can read,
+# where no other approver exists (services/review.py::_check_separation), so
+# this is not two people on every approval. Off by default: at team scale the
+# person who asked an agent to act is usually the only one who can judge the
+# result. On a shared row, a workplace policy rule that names approver groups
+# still applies, and both checks must pass.
 REVIEW_SEPARATION = os.getenv("SKEIN_REVIEW_SEPARATION", "0") == "1"
 
 # With SKEIN_TURN_GUARD=1, a chat turn that wrote nothing in answer to a
@@ -1187,8 +1192,8 @@ if os.getenv("SKEIN_CONTEXT_WINDOW") is not None:
 # bounds mirror the SDK's own clamp, so the configured number is the real one
 CONTEXT_SUMMARY_RATIO = _ctx_num("SKEIN_CONTEXT_SUMMARY_RATIO", 0.3, float, low=0.1, high=0.8)
 # recent messages never summarized away (summarize). Set too high, the SDK
-# raises "insufficient messages for summarization" on every overflow, so the
-# ceiling is a typo guard rather than a preference
+# finds nothing to summarize on an overflow and cuts the largest text blocks
+# instead, so the ceiling is a typo guard rather than a preference
 CONTEXT_PRESERVE_RECENT = _ctx_num("SKEIN_CONTEXT_PRESERVE_RECENT", 10, int, low=0, high=1000)
 # opening messages the SDK holds during a turn. INERT on Skein's persisted
 # sessions (agents/session_store.py): session restore replays from an offset

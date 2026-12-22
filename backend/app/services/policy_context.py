@@ -109,7 +109,8 @@ def hold_resource(entity: str, entity_id: int) -> None:
 
     Call it FIRST in the transaction, before any other lock: the resource row
     first, the activity-chain lock last, which is the order that keeps this
-    out of every deadlock cycle. The enforcement entry points
+    out of every deadlock cycle. LOCK_IDENTITY alone comes before it, the
+    order users.rename_user takes them in. The enforcement entry points
     (enforce_mutation_policy for REST, mcp_server._policy_refusal for MCP) do
     that, and so must the services that call it directly - blockers, review,
     delegation, webhooks, core_tools, public/work and routes/api all do

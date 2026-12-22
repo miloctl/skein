@@ -691,7 +691,8 @@ def name_lock(namespace: int, name: str) -> None:
     Transaction-scoped, so it releases at commit or rollback with no unlock
     call to forget. hashtext() maps the name into the lock's integer key
     space; a collision between two different names only means they serialize
-    with each other, which costs a wait and never correctness.
+    with each other. That costs a wait, or one aborted transaction when two
+    callers nest their locks in opposite orders, and never correctness.
 
     MUST be called inside a transaction: outside one the lock would be taken
     and released around the single statement, protecting nothing.

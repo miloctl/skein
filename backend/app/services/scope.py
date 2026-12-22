@@ -205,11 +205,14 @@ def is_machine(actor: str) -> bool:
     return is_agent(actor)
 
 
-# What a JOB reads. A scheduled job has no viewer - "who is this digest for"
-# has no answer - so it reads the workspace tier and nothing else. Spliced as
-# a literal rather than through visible_filter because these are hand-written
-# SQL strings with their own params, and a fragment with a bound parameter
-# would have to be threaded into each one's tuple.
+# What a workspace-wide result reads. A digest or a snapshot has no viewer -
+# "who is this digest for" has no answer - so it takes the workspace tier and
+# nothing else. NOT every job reads through this: promises.chase_received
+# reads every tier and limits who it tells, so a job's result is not safe to
+# publish because a job made it. Spliced as a literal rather than through
+# visible_filter because these are hand-written SQL strings with their own
+# params, and a fragment with a bound parameter would have to be threaded into
+# each one's tuple.
 WORKSPACE_ONLY = f"visibility = '{WORKSPACE}'"
 
 
@@ -291,9 +294,9 @@ def assert_readable_by(
         raise ValueError(
             # The remedy has to be one EVERY caller can take. "leave the
             # {label} empty" is not: delegate_task refuses an empty sponsor
-            # two checks earlier, and add_absence requires the person. Both
-            # remedies below are always available, and both name the picker's
-            # own labels rather than the tier names (docs/LEXICON.md).
+            # two checks earlier. Both remedies below are always available,
+            # and both name the picker's own labels rather than the tier
+            # names (docs/LEXICON.md).
             f'"only you" means one reader, so this takes no {label}.'
             f" Pick a crew, or make it visible to everyone on the roster."
         )
@@ -400,10 +403,10 @@ def assert_editable(table: str, row: dict, actor: str, *, verb: str = "") -> Non
         # mechanism. Counted as a machine, any caller edited every crew row by
         # leaving the header out.
         #
-        # PRIVATE deliberately falls through to the checks below. Nothing ever
-        # hands an agent private work - assert_readable_by refuses a private
-        # assignee, owner and sponsor outright - so a machine reaching one is
-        # already wrong.
+        # PRIVATE deliberately falls through to the checks below: a machine
+        # reaching a private row is already wrong. delegation.delegate_task
+        # refuses a private task by itself, and it must: assert_readable_by
+        # lets a private row name its own author.
         return
     author_column = CLASSIFIED.get(table)
     if author_column is None:

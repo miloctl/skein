@@ -124,10 +124,11 @@ class _AudiencePolicy(PolicyEngine):
     def decide(self, request):
         from ..extensions.policy import PolicyDecision, PolicyEffect
 
-        # "none" here is a read check that omitted tool= - permits_resource is
-        # the only producer of it. Intersect it too, or a future
-        # SHARED_CHAT_TOOLS entry that forgets tool= reads as the requester
-        # alone and skips every other participant's workplace rules.
+        # "none" is PolicyInput's default, so a check that names no effect
+        # arrives with it: permits_resource without tool= does. Intersect it
+        # too, or a future SHARED_CHAT_TOOLS entry that forgets tool= reads as
+        # the requester alone and skips every other participant's workplace
+        # rules.
         if request.tool_effect not in ("read", "none"):
             return self._base.decide(request)
         for subject in self._subjects:

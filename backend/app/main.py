@@ -716,9 +716,10 @@ async def _perimeter_auth(request: Request, call_next):
     """
     # calendar.ics: calendar clients can't send headers - the route checks
     # its own dedicated ?token= secret.
-    # /api/auth/: the sign-in flow itself, which by definition runs before the
-    # caller has a credential. Both routes there are written for that (public
-    # client parameters, and a relay of a code the browser already holds).
+    # /api/auth/: sign-in runs before the caller has a credential, and the
+    # session routes must answer a caller whose session has ended. Every route
+    # there checks the origin, cookie or binding it needs by itself
+    # (routes/auth.py), and a route added there gets no check from here.
     # /api/webhooks/forge: a git forge cannot hold a personal key or sign in,
     # so it proves itself with an HMAC over the body
     # (deps.verify_forge_signature). Without this the endpoint answers every

@@ -40,8 +40,10 @@ from ..services.delegation import authority_status
 
 # irreversible verbs ALWAYS go through the review inbox, even with
 # SKEIN_AGENT_REVIEW off - a prompt-injected agent must never hard-delete
-# the knowledge base or its own steering evidence without a human verdict
-# (edits stay reversible + old->new logged, so they follow the normal flag).
+# the knowledge base or its own steering evidence without a human verdict.
+# Edits follow the normal flag, and a note edit is NOT reversible: it
+# overwrites the text, and the ledger keeps the field names only
+# (services/collab.py::update_note). Only a document keeps its revisions.
 # `absence` is a create, not an irreversible verb: it is here because
 # docs/FEATURES.md promises an agent-filed time-away window (add_absence) is
 # ALWAYS a proposal, and trimming the set to irreversible verbs breaks that.

@@ -280,7 +280,7 @@ const ADOPTED_KEY = "skein-adopted";
 // inside it: the same-tab "storage" event is dispatched there too, because
 // ThemeSync answers it with applyPrefs, and dispatched synchronously after
 // startViewTransition it restyles the page before the snapshot - old and
-// new frames identical, no visible fade, and the input block for nothing.
+// new frames identical, and no visible fade.
 // Reduced motion is honored in globals.css on the ::view-transition
 // pseudo-elements, not here.
 function paint(fade: boolean) {

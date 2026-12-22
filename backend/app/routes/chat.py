@@ -862,7 +862,7 @@ async def _summarize_title(thread_id: str, user: str) -> None:
 # Kept out of _masthead because the merge input is built from _masthead(c):
 # a rule there is UI chrome the synthesizer is asked to reconcile. It still
 # reaches the saved transcript and the session bridge, like every other head.
-# Two consumers now, and BOTH skip it when nothing precedes it in the bubble
+# BOTH consumers skip it when nothing precedes it in the bubble
 # (_flock_stream above its first member, pump above a consult that opens the
 # turn): a bubble starting on a horizontal line reads as a torn-off fragment.
 _SECTION_RULE = "\n\n---"

@@ -288,9 +288,9 @@ def delete_upload(artifact_id: int, owner: str) -> dict:
         # pointing at nothing. The row is the record, so the file goes only
         # once the row's removal is final.
         #
-        # missing_ok: a row whose file is already gone (a restored database
-        # beside an empty volume) is exactly the row somebody needs to delete
-        # to free a stuck quota. Refusing it there would trap them.
+        # It accepts a file that is already gone (a restored database beside an
+        # empty volume): that is exactly the row somebody needs to delete to
+        # free a stuck quota.
         artifact_files.delete_after_commit(path)
         # A chat session holds the file as a pointer (agents/session_store.py),
         # but the model's answers and a written summary can quote it, and

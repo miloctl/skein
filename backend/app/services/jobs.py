@@ -297,8 +297,9 @@ JOBS: tuple[JobSpec, ...] = (
         True,
         retry_safe=True,
     ),
-    # each erasure is its own transaction and skips an erased account, so a
-    # retry repeats nothing
+    # each erasure is its own transaction and only deletes, so a retry repeats
+    # nothing. It must NOT skip an account it erased before: data can still
+    # reach one, and the daily run is what removes it (erasure.erase_due).
     JobSpec(
         "erase-departed",
         _erase_departed,

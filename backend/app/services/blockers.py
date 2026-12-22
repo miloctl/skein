@@ -282,8 +282,8 @@ def resolve_blocker(
             raise scope.missing("blockers", blocker_id)
         scope.assert_editable("blockers", row, actor, verb="resolve")
         if row["task_id"]:
-            # The task is held before the blocker write, the order the
-            # escalation sweep and every task write take. Without it, two
+            # The task is held before the blocker write, the order every task
+            # write takes (sweep_escalations says where it differs). Without it, two
             # resolves of a task's last two blockers each see the other
             # blocker still open, neither releases the task, and it stays
             # Blocked with no open blocker (task_unblocked false for both).
@@ -307,8 +307,9 @@ def resolve_blocker(
             raise ValueError(f"blocker #{blocker_id} is already resolved")
         task_unblocked = 0
         if row["task_id"]:
-            # un-block the linked task that raise_blocker flipped, unless
-            # another blocker still holds it
+            # un-block the linked task, unless another blocker still holds it.
+            # Nothing records who set `blocked`, so a task a person set by
+            # hand is released too.
             task_unblocked = db.execute_rowcount(
                 "UPDATE tasks SET status = 'in_progress', updated_at = ?"
                 " WHERE id = ? AND status = 'blocked' AND NOT EXISTS ("

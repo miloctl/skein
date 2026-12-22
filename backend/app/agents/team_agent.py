@@ -539,8 +539,9 @@ class _PlainSummaries(SummarizingConversationManager):
         chosen = _Metered(model, spent)
         metered = cast(Any, SimpleNamespace(model=chosen, aux_model=chosen))
         summary = super()._generate_summary(messages, metered, *request)
-        # The SDK calls model.stream() directly and drops the usage, so a
-        # summary (the early chat, sent again) reached no budget or ceiling.
+        # The SDK leaves a summary's usage out of agent.event_loop_metrics, so
+        # without this a summary (the early chat, sent again) reaches no
+        # budget or ceiling of ours.
         # On the chat agent's own metrics it lands in the turn's usage_log row
         # (services/usage.py::row_from_agent), priced at the same model. That
         # is wrong for SKEIN_AUX_MODEL, a different model at a different
