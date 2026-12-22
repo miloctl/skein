@@ -796,7 +796,7 @@ def portfolio_health() -> str:
         tool="skein.mcp.portfolio.read",
     )
     with db.read_transaction():
-        rows = portfolio.engagement_health(resource_filter=policy.permits)
+        rows = portfolio.engagement_health(resource_filter=policy.permits, name_assignees=False)
         return json.dumps(policy.filter_rows("engagement", rows))
 
 

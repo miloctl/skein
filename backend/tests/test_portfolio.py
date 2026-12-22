@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 
 def _days_ahead(days: int) -> str:
     return (datetime.now(UTC).date() + timedelta(days=days)).isoformat()
@@ -186,6 +188,25 @@ def test_a_readout_names_nobody_beside_stale_work(client, fresh_db):
     assert "(@ava)" in str(portfolio.engagement_health()[0]["receipts"])
     md = exec_readout(actor="tester")["markdown"]
     assert "old wip" in md and "ava" not in md
+
+
+@pytest.mark.parametrize("door", ["tool", "mcp"])
+def test_an_agents_health_reply_names_nobody_beside_stale_work(client, fresh_db, door):
+    """An agent's reply is text that somebody pastes elsewhere, and
+    get_flow_metrics already leaves the names out for that reason."""
+    from app import mcp_server
+    from app.services import engagements, users, work
+    from app.services.slas import STALE_WIP_DAYS
+    from app.tools.portfolio import get_portfolio_health
+
+    users.ensure_user("ava")
+    eid = engagements.create_engagement("Atlas", actor="tester")["id"]
+    tid = work.create_task("old wip", assignee="ava", engagement_id=eid, actor="tester")["id"]
+    work.update_task(tid, status="in_progress", actor="tester")
+    old = (datetime.now(UTC) - timedelta(days=STALE_WIP_DAYS + 2)).isoformat(timespec="seconds")
+    fresh_db.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (old, tid))
+    reply = get_portfolio_health() if door == "tool" else mcp_server.portfolio_health()
+    assert "old wip" in reply and "ava" not in reply
 
 
 def test_health_red_on_two_overdue_with_stale_and_silence_receipts(client, fresh_db):

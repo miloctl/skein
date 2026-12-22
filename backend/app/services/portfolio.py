@@ -262,9 +262,9 @@ def engagement_health(
             if b["status"] == "open":
                 receipts.append(f"blocker #{b['id']} {wording.quoted(b['title'])} open")
         for t in stale_by.get(eng["id"], []):
-            # A name beside stale work judges the past, so a caller that writes
-            # a document passes name_assignees=False (readout.py). A screen
-            # names the person to talk to.
+            # A name beside stale work judges the past, so a caller whose text
+            # leaves this app passes name_assignees=False: the readout and the
+            # agent tools. A screen names the person to talk to.
             who = f" (@{t['assignee'] or 'unassigned'})" if name_assignees else ""
             receipts.append(
                 f"task #{t['id']} {wording.quoted(t['title'])} in progress >{STALE_WIP_DAYS}d{who}"
