@@ -18,6 +18,7 @@ row says what is true and what to do about it, and a manager who reads the
 receipt and skips the item has used this correctly.
 """
 
+import re
 from collections.abc import Callable
 from datetime import date, timedelta
 
@@ -197,29 +198,29 @@ def _dedupe(rows: list[dict]) -> list[dict]:
     return out
 
 
-def _finding_action(finding: dict) -> str:
-    """What to do about a finding.
+# Rules whose message ENDS with what to do (services/insights.py). Every other
+# rule ends with a statement, and a statement in the action slot tells the
+# reader nothing to do. A rule left out of this set shows the generic triage
+# line, so add a new rule here when its message ends with an instruction.
+_ENDS_WITH_INSTRUCTION = frozenset(
+    {
+        "authority_stale",
+        "budget",
+        "experiment_overdue",
+        "meeting_no_outcome",
+        "plan_drift",
+        "rejection_spike",
+    }
+)
 
-    The rule's own message ends with its instruction - "conclude it or extend
-    it on purpose", "reconfirm the grant or demote it to review" - and a
-    generic triage verb in this slot REPLACED it, so the row stated the real
-    move in small text and the wrong one in the action line. The triage verbs
-    are the fallback for a rule whose message is a statement only.
-    """
-    message = finding.get("message", "")
-    # the spaced hyphen first, then a sentence break: those are the two shapes the
-    # rules use. NOT case-gated - the rules write their instruction in lower
-    # case ("conclude it or extend it on purpose"), and an isupper() test sent
-    # every one of them to the fallback, which is the exact substitution this
-    # function exists to stop.
-    tail = ""
-    for sep in (" - ", ". ", ": "):
-        if sep in message:
-            tail = message.rsplit(sep, 1)[-1].strip().rstrip(".")
-            break
-    # an instruction starts with a verb, so it is short. A long tail is the
-    # rest of a statement, and a statement in the action slot says nothing.
-    if tail and len(tail) < 120:
+
+def _finding_action(finding: dict) -> str:
+    """What to do about a finding: the rule's own instruction when its message
+    ends with one, and the generic triage verbs when it does not."""
+    if finding["rule_id"] in _ENDS_WITH_INSTRUCTION:
+        # the LAST separator of either kind: a message can quote a title, and
+        # a title can hold " - " or ". " itself
+        tail = re.split(r" - |\. ", finding["message"])[-1].rstrip(".")
         return tail[:1].upper() + tail[1:]
     return "Convert it to work, defer it with a date, or dismiss it with a reason"
 

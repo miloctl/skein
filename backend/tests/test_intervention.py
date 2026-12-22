@@ -256,3 +256,45 @@ def test_a_finding_receipt_with_stored_rows_names_counts_not_dicts():
     )
     assert line == "pending: 3 rows (#4, #5, #13), oldest days: 5.3"
     assert "{" not in line and "'" not in line
+
+
+def _finding_row(rule_id: str) -> dict:
+    from app.services import insights
+
+    insights.run_findings()
+    ids = {f["id"] for f in insights.list_findings() if f["rule_id"] == rule_id}
+    rows = intervention.interventions(scope.Viewer("tester", True))
+    return next(r for r in rows if r["entity"] == "finding" and r["entity_id"] in ids)
+
+
+def test_a_finding_that_only_states_a_fact_never_repeats_it_as_the_action(client, fresh_db):
+    """The message ends with the promise and its recipient. In the action slot
+    that tells the reader nothing to do."""
+    from app.services import promises
+
+    pid = promises.add_promise("board demo", to_whom="CEO", due_date="2020-01-01", actor="tester")
+    promises.update_promise(pid["id"], "missed", actor="tester")
+    row = _finding_row("promise_missed")
+    assert row["action"].startswith("Convert it to work"), row["action"]
+
+
+def test_a_separator_in_a_meeting_title_does_not_cut_the_action(client, fresh_db):
+    """The message quotes the title, so a title can hold the same separator
+    that comes before the instruction."""
+    from datetime import UTC, datetime, timedelta
+
+    from app import db
+    from app.services import schedule
+
+    for week in range(schedule.OUTCOME_SILENT_WEEKS):
+        start = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1 + 7 * week, hours=5)
+        eid = schedule.schedule_event(
+            "Sync - ops",
+            start.isoformat(timespec="minutes"),
+            ends_at=(start + timedelta(hours=1)).isoformat(timespec="minutes"),
+            actor="tester",
+        )["id"]
+        before = (datetime.now(UTC) - timedelta(days=2 + 7 * week)).isoformat()
+        db.execute("UPDATE events SET created_at = ? WHERE id = ?", (before, eid))
+    row = _finding_row("meeting_no_outcome")
+    assert row["action"] == "Record what came out of it, or cancel the series"
