@@ -31,6 +31,25 @@ def test_due_soon_excludes_other_peoples_tasks(fresh_db):
     assert titles == {"mine", "unassigned"}
 
 
+def test_an_unowned_crew_task_that_is_due_reaches_its_crew_alone(fresh_db):
+    """The crew sees every other due task with no owner, so its own must not
+    be missing. The title must not reach the rest of the roster."""
+    from app.services import briefing, crews, scope, users, work
+
+    for name in ("ava", "bob", "cass"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Ops", actor="ava")["id"]
+    crews.add_member(crew, "bob", actor="ava")
+    today = _utc_today().isoformat()
+    work.create_task("crew work", due_date=today, actor="ava", visibility=scope.CREW, crew_id=crew)
+
+    def due(name):
+        day = briefing.my_day(name, viewer=scope.Viewer(name, True))
+        return [t["title"] for t in day["your_work"]["due_soon"]]
+
+    assert (due("ava"), due("bob"), due("cass")) == (["crew work"], ["crew work"], [])
+
+
 def test_attention_groups_and_reasons(client, fresh_db):
     client.post("/api/questions", json={"question": "who owns infra?", "assigned_to": "tester"})
     client.post("/api/blockers", json={"title": "stuck on vendor", "owner": "tester"})

@@ -411,14 +411,12 @@ def my_day(
                 viewer,
             ),
             # The tier filter wraps both arms: a task stays assigned after its
-            # assignee leaves the crew. The unowned arm takes workspace tasks
-            # only, so an unowned crew task is on nobody's My Day. The manager
-            # queue lists it for its crew (intervention.py).
+            # assignee leaves the crew, and an unowned one is for its readers.
             "due_soon": redact_task_relationships(
                 db.query(
                     "SELECT * FROM tasks WHERE status NOT IN ('done', 'void') AND due_date IS NOT NULL"  # noqa: S608 - scope.visible_filter emits only bound marks
                     f" AND due_date <= ? AND {t_f}"
-                    f" AND (assignee = ? OR (assignee = '' AND {WORKSPACE_ONLY}))"
+                    " AND (assignee = ? OR assignee = '')"
                     " ORDER BY due_date NULLS FIRST LIMIT 50",
                     (week, *t_p, user),
                 ),
