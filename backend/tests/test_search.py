@@ -152,6 +152,18 @@ def test_an_edited_promise_is_found_by_its_new_words(fresh_db):
     ]
 
 
+def test_an_edited_request_keeps_every_indexed_field(fresh_db):
+    """The project class is in the index from the start, so an edit of the
+    wording must not remove it."""
+    from app.services import intake
+    from app.services.search import search
+
+    rid = intake.submit_request("New portal", project_class="diligence", actor="tester")["id"]
+    assert [h["entity_id"] for h in search("diligence") if h["entity"] == "intake"] == [rid]
+    intake.edit_request(rid, title="New supplier portal", actor="tester")
+    assert [h["entity_id"] for h in search("diligence") if h["entity"] == "intake"] == [rid]
+
+
 def test_an_edited_engagement_keeps_every_indexed_field(fresh_db):
     """Only a rename re-indexed, and its body dropped project_class, so a
     summary edit stayed invisible and a rename lost the class words."""

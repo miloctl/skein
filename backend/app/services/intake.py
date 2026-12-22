@@ -114,7 +114,14 @@ def edit_request(
     db.log_activity(actor or "system", "edit_intake", f"#{request_id} {' '.join(fields)}")
     new = db.query_one("SELECT * FROM intake_requests WHERE id = ?", (request_id,))
     if new:
-        index_record("intake", request_id, new["title"], f"{new['detail']} {new['requester']}")
+        # The body that submit_request indexes, or an edit drops words from
+        # search.
+        index_record(
+            "intake",
+            request_id,
+            new["title"],
+            f"{new['detail']} {new['requester']} {new['project_class']}",
+        )
     return {"id": request_id, "updated": list(fields)}
 
 
