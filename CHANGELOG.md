@@ -25,6 +25,7 @@ keeps its existing `minimum_core` and needs no change.
 - An approval of a delegation or an authority change no longer deadlocks with a rename of the same agent.
 - When a crew's task is shared with the whole team, its sponsor still reads the crew's earlier worklog notes on the Approvals card if they are in that crew. Before, every other crew member could read those notes and the sponsor could not.
 - An edit of a task, milestone, note, question, blocker, request or engagement refuses a field that it does not know with a 422. Before, it ignored the field and answered 200, so an edit with `visibility` looked successful and changed nothing. A client that sends extra fields in a PATCH must remove them.
+- Pasted notes treat `/remember fb: ...`, `note fb: ...` and every other form of the private feedback mark as private: the line is skipped and counted. Before, only a line that started with `fb:` was skipped, and the others went to the team's review queue. A pasted promise also keeps the date in its text as its due date.
 
 ### Operations
 

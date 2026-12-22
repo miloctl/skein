@@ -9,7 +9,7 @@ review queue. The raw transcript is not persisted."""
 import re
 
 from .. import db
-from . import review, scope
+from . import private_notes, review, scope
 from .capture import PATTERNS, PREFIX
 
 MAX_BYTES = 64 * 1024
@@ -17,7 +17,6 @@ MAX_LINES = 500
 MIN_LINE_CHARS = 8
 
 _BULLET = re.compile(r"^\s*(?:[-*•>]|\d+[.)]|\[[ xX]\]|\d{1,2}:\d{2}(?::\d{2})?)\s*")
-_FB_LINE = re.compile(r"^\s*fb:", re.I)
 
 
 def _classify_strict(line: str) -> str | None:
@@ -41,7 +40,8 @@ def _payload(kind: str, body: str, actor: str) -> dict:
         review_by, body = split_review_by(body)
         return {"title": body[:80], "decision": body, "decided_by": actor, "review_by": review_by}
     if kind == "promise":
-        return {"promise": body}
+        due, rest = split_by_date(body)
+        return {"promise": rest or body, "due_date": due}
     if kind == "awaiting":
         # Received: the other direction of the promises table.
         who, rest = split_party(body)
@@ -139,7 +139,8 @@ def ingest_notes(text: str, *, actor: str, private: bool = False, event_id: int 
                 break
             line = stripped
         line = line.strip()
-        if _FB_LINE.match(line):  # before the length gate - short fb: lines still count
+        # Before the length gate, so a short fb: line still counts.
+        if private_notes.FB_GUARD.match(line):
             skipped_private += 1  # counted, flagged, never stored or routed
             continue
         if len(line) < MIN_LINE_CHARS:
