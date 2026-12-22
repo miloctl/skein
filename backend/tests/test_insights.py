@@ -72,6 +72,51 @@ def test_aging_wip_threshold(client, fresh_db):
     assert len(out[0]["receipt"]["tasks"]) == 4
 
 
+def test_aging_work_counts_no_private_task(fresh_db):
+    """The receipt lists task titles, and a finding has no tier: it reaches the
+    digest, so a private title there is published to the team."""
+    from app.services import insights, work
+
+    for i in range(5):
+        tier = "private" if i == 0 else "workspace"
+        t = work.create_task(f"{tier} stuck {i}", actor="ava", visibility=tier)["id"]
+        work.update_task(t, status="in_progress", actor="ava")
+    fresh_db.execute("UPDATE tasks SET updated_at = ?", (_ago(20),))
+    out = insights._r_aging_wip()
+    assert out and out[0]["n"] == 4
+    assert "private stuck" not in str(out)
+
+
+def test_a_proposal_on_a_private_row_stays_out_of_the_review_receipts(fresh_db):
+    """Both review rules store proposal summaries in `findings`, which has no
+    tier and is never pruned. A summary quotes the row it would change."""
+    from app.services import insights, review, scope, users, work
+
+    users.ensure_user("scribe", kind="agent")
+    hidden = work.create_task("ZZSECRETZZ", actor="ava", visibility="private")["id"]
+    open_row = work.create_task("open work", actor="ava")["id"]
+    ids = [
+        review.propose_change(
+            "task", "update", {"title": f"x{i}"}, summary, entity_id=target, actor="scribe"
+        )["id"]
+        for i, (summary, target) in enumerate(
+            [("ZZSECRETZZ", hidden)] + [("open work", open_row)] * 9
+        )
+    ]
+    fresh_db.execute("UPDATE pending_changes SET created_at = ?", (_ago(9),))
+    stalled = insights._r_review_stall()
+    assert stalled and "open work" in str(stalled)
+    assert "ZZSECRETZZ" not in str(stalled)
+
+    for change_id in ids:
+        review.reject_change(
+            change_id, "no", actor="ava", strong=True, viewer=scope.Viewer("ava", True)
+        )
+    spike = insights._r_rejection_spike()
+    assert spike and "open work" in str(spike)
+    assert "ZZSECRETZZ" not in str(spike)
+
+
 def test_review_stall_and_question_aging(client, fresh_db):
     from app.services import insights, review
 
@@ -103,6 +148,24 @@ def test_promise_rules(client, fresh_db):
     client.post(f"/api/promises/{c['id']}/status", json={"status": "missed"})
     out = insights._r_promises_external()
     assert any(f["rule_id"] == "promise_missed" and f["severity"] == "high" for f in out)
+
+
+def test_only_a_promise_the_team_gave_an_outsider_files_a_finding(fresh_db):
+    """A received promise also defaults to the external audience. Counted here,
+    the other party's miss reaches the digest as a promise the team broke."""
+    from app.services import insights, promises
+
+    soon = (insights._today() + timedelta(days=3)).isoformat()
+    received = promises.add_promise(
+        "vendor patch", "us", due_date=soon, direction="received", actor="ava"
+    )["id"]
+    internal = promises.add_promise(
+        "team demo", "the team", due_date=soon, audience="team", actor="ava"
+    )["id"]
+    assert insights._r_promises_external() == []
+    for promise_id in (received, internal):
+        promises.update_promise(promise_id, "missed", actor="ava")
+    assert insights._r_promises_external() == []
 
 
 def test_decision_decay_rule(client, fresh_db):
@@ -290,6 +353,22 @@ def test_every_findings_rule_runs(fresh_db):
         except Exception as exc:
             broken.append(f"{rule.__name__}: {type(exc).__name__}: {exc}")
     assert not broken, "findings rules that cannot run:\n" + "\n".join(broken)
+
+
+def test_one_broken_rule_is_logged_and_costs_only_its_own_finding(fresh_db, monkeypatch, caplog):
+    """Silence is a valid output only when the rules ran, so a rule that
+    crashes must say so, and the rules after it must still file."""
+    from app.services import insights
+
+    def _r_broken():
+        raise RuntimeError("no such column")
+
+    def _r_after():
+        return [insights._finding("aging_wip", "medium", "still filed", {})]
+
+    monkeypatch.setattr(insights, "RULES", (_r_broken, _r_after))
+    assert insights.run_findings()["new"] == 1
+    assert "_r_broken crashed" in caplog.text
 
 
 def test_task_abandoned_fires_on_spike_then_silence_only(client, fresh_db):

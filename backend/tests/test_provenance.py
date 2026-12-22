@@ -6,6 +6,7 @@ that put them together.
 """
 
 import pytest
+from conftest import _delegated_task
 
 from app.services import provenance, scope
 
@@ -132,3 +133,43 @@ def test_a_private_review_is_its_owners_alone_in_the_lineage(client, fresh_db):
     assert mine["proposal"]["id"] == p["id"]
     theirs = provenance.lineage("task", out["result"]["id"], scope.Viewer("carol", True))
     assert theirs["proposal"] is None
+
+
+def test_the_sponsor_s_acceptance_is_the_lineage_of_a_delegated_task(fresh_db):
+    """`task_completion` targets tasks and no name pattern says so. Missed, the
+    panel shows an accepted task with no verdict on it."""
+    from app import db
+    from app.services import delegation, review
+
+    task = _delegated_task(fresh_db)
+    delegation.submit_completion(task, "done", actor="scout")
+    change = db.query_row("SELECT id FROM pending_changes WHERE entity = 'task_completion'")
+    mira = scope.Viewer("mira", True)
+    review.approve_change(change["id"], actor="mira", strong=True, viewer=mira)
+    proposal = provenance.lineage("task", task, mira)["proposal"]
+    assert (proposal["entity"], proposal["reviewed_by"]) == ("task_completion", "mira")
+
+
+def test_history_names_agents_and_never_a_colleague(fresh_db):
+    """Task ids are a dense integer space: with names, this endpoint rebuilds
+    the timeline of a colleague that the feed refuses to serve."""
+    from app.services import users, work
+
+    task = _delegated_task(fresh_db)
+    users.ensure_user("bob")
+    work.update_task(task, priority="high", actor="bob")
+    work.update_task(task, status="in_progress", actor="scout")
+    history = provenance.lineage("task", task, scope.Viewer("mira", True))["history"]
+    assert [row["actor"] for row in history] == ["scout", "", "mira"]
+
+
+def test_a_standup_an_agent_filed_names_the_agent(fresh_db):
+    """The byline is free text, so an agent's standup reads as the person's
+    own words until the panel says who filed it."""
+    from app.services import collab, users
+
+    users.ensure_user("mira")
+    users.ensure_user("scout", kind="agent")
+    standup = collab.post_standup("mira", today="ship it", actor="scout", origin="agent")
+    chain = provenance.lineage("standup", standup["id"], scope.Viewer("mira", True))
+    assert (chain["origin"], chain["created_by"]) == ("agent", "scout")

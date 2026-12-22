@@ -146,6 +146,46 @@ def test_verify_key_throttles_the_last_used_stamp(client, fresh_db):
     assert fresh_db.query_row("SELECT last_used_at FROM api_keys")["last_used_at"] != future
 
 
+def test_an_inactive_account_cannot_get_a_key(fresh_db):
+    """Deactivation revokes every key. One minted after it is live again as
+    soon as somebody reactivates the account."""
+    from app.services import api_keys, users
+
+    users.ensure_user("ava")
+    users.set_active("ava", False)
+    with pytest.raises(ValueError, match="not active"):
+        api_keys.create_key("ava")
+    assert api_keys.active_key_count("ava") == 0
+
+
+@pytest.mark.parametrize("page", ["own", "all"])
+def test_a_full_key_list_drops_revoked_keys_before_a_live_one(fresh_db, monkeypatch, page):
+    """The list is where a person or an admin revokes a key. An old live key
+    pushed off it by newer revoked ones cannot be found or revoked there."""
+    from app.services import api_keys, users
+
+    users.ensure_user("ava")
+    live = api_keys.create_key("ava")["id"]
+    api_keys.revoke_key(api_keys.create_key("ava")["id"], "ava")
+    monkeypatch.setattr(api_keys, "LIST_LIMIT", 1)
+    listed = api_keys.list_keys("ava") if page == "own" else api_keys.list_all_keys()
+    assert [row["id"] for row in listed] == [live]
+
+
+def test_revoking_one_key_cancels_the_merge_its_owner_asked_for(fresh_db):
+    """A stolen key can file a merge request. Its owner revokes the key, and a
+    request left open still moves their account when the target confirms it."""
+    from app.services import api_keys, merges, users
+
+    for name in ("ava", "mal"):
+        users.ensure_user(name)
+    key = api_keys.create_key("ava")
+    filed = merges.request("mal", actor="ava")
+    api_keys.revoke_key(key["id"], "ava")
+    with pytest.raises(fresh_db.NotFound):
+        merges.confirm(filed["id"], actor="mal")
+
+
 def test_a_key_minted_at_the_server_says_so_in_its_owners_feed(fresh_db, monkeypatch):
     """The operator's mint was logged as the owner's own action, so the owner
     could not tell a key issued for them from one they made."""

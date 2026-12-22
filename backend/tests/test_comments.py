@@ -188,6 +188,19 @@ def test_a_comment_keeps_its_tier_when_the_parent_is_shared(client, fresh_db):
     assert listed == []
 
 
+def test_an_edit_on_a_shared_task_tells_nobody_outside_the_comments_crew(client, fresh_db):
+    """The task is open to the roster and the comment is not. Judged by the
+    task's tier, the notice sends bo to a comment that he cannot read."""
+    crew = _crew()
+    task = _parent("tasks", crew=crew)
+    cid = _post(client, "tasks", task, "crew talk").json()["id"]
+    ava = _strong(client, "ava")
+    assert client.post(f"/api/share/tasks/{task}", headers=ava).status_code == 200
+    edited = client.patch(f"/api/comments/{cid}", json={"body": "@bo and @dana, look"}, headers=ava)
+    assert edited.json()["notified"] == ["dana"]
+    assert _notices("bo") == []
+
+
 def test_deleting_a_private_task_from_your_data_takes_its_comments(client, fresh_db):
     ava = _strong(client, "ava")
     task = work.create_task("Private plan", actor="ava", visibility="private")["id"]

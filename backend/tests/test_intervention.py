@@ -276,6 +276,120 @@ def test_a_finding_that_only_states_a_fact_never_repeats_it_as_the_action(client
     promises.update_promise(pid["id"], "missed", actor="tester")
     row = _finding_row("promise_missed")
     assert row["action"].startswith("Convert it to work"), row["action"]
+    # the row that the rule stored, and not the message a second time
+    assert row["receipts"][0]["message"] == f"promise #{pid['id']}"
+    # `subject` holds "promise-1", which nobody can go and talk to
+    assert row["owner"] == ""
+
+
+def test_an_overdue_promise_is_one_row_that_only_the_team_can_owe(client, fresh_db):
+    """The promise_due finding names the same promise, so it stays out. A
+    promise the team received is late on the other side, and nobody here can
+    settle it."""
+    from app.services import insights, promises
+
+    given = promises.add_promise("send it", to_whom="acme", due_date="2020-01-01", actor="tester")
+    promises.add_promise(
+        "send us the data", due_date="2020-01-01", direction="received", actor="tester"
+    )
+    insights.run_findings()
+    assert "promise_due" in [f["rule_id"] for f in insights.list_findings()]
+    rows = intervention.interventions(scope.Viewer("tester", True), limit=50)
+    named = [r for r in rows if "send it" in r["title"] or "send us" in r["title"]]
+    assert [(r["entity"], r["entity_id"]) for r in named] == [("promise", given["id"])]
+
+
+def test_a_task_in_two_arms_is_one_row(client, fresh_db):
+    """Unassigned, due and not moved is both work with no owner and stale work.
+    Twice in the list, it also gives React two rows with one key."""
+    from app.services import work
+
+    t = work.create_task("orphan", due_date="2020-01-01", actor="tester")["id"]
+    work.update_task(t, status="in_progress", actor="tester")
+    fresh_db.execute("UPDATE tasks SET updated_at = '2020-01-01T00:00:00+00:00'")
+    rows = intervention.interventions(scope.Viewer("tester", True))
+    assert _kinds([r for r in rows if r["entity"] == "task"]) == ["work_unowned"]
+
+
+def test_only_the_crew_sees_the_health_of_its_engagement(client, fresh_db):
+    from app.services import crews, engagements, users, work
+
+    for name in ("insider", "outsider"):
+        users.ensure_user(name)
+    crew = crews.create_crew("ops", actor="insider")["id"]
+    eng = engagements.create_engagement("Quiet", actor="insider", visibility="crew", crew_id=crew)
+    for title in ("m1", "m2"):
+        work.create_milestone(
+            title,
+            project="Quiet",
+            due_date="2020-01-01",
+            actor="insider",
+            visibility="crew",
+            crew_id=crew,
+        )
+    [row] = intervention.interventions(scope.Viewer("insider", True))
+    assert (row["kind"], row["link"]) == ("engagement_red", f"/engagement/{eng['id']}")
+    assert intervention.interventions(scope.Viewer("outsider", True)) == []
+
+
+def test_the_register_shows_the_blockers_that_waited_longest(client, fresh_db):
+    """Ten blockers fit. If the newest came first, the one that nobody cleared
+    for longest is the one the queue leaves out."""
+    from app.services import blockers
+
+    ids = [blockers.raise_blocker(f"b{i}", actor="tester")["id"] for i in range(11)]
+    for day, bid in enumerate(ids, start=1):
+        fresh_db.execute(
+            "UPDATE blockers SET status = 'escalated', escalated_at = ? WHERE id = ?",
+            (f"2020-01-{day:02d}T00:00:00+00:00", bid),
+        )
+    rows = intervention.interventions(scope.Viewer("tester", True), limit=50)
+    shown = {r["entity_id"]: r["link"] for r in rows if r["entity"] == "blocker"}
+    assert set(shown) == set(ids[:10])
+    # the id that the row carries in app/dashboard/page.tsx
+    assert shown[ids[0]] == f"/dashboard#blocker-{ids[0]}"
+
+
+def test_the_reach_of_a_blocker_counts_only_work_the_reader_can_open(client, fresh_db):
+    """A count of hidden tasks tells the reader that they exist."""
+    from app.services import blockers, users, work
+
+    for name in ("ava", "mira"):
+        users.ensure_user(name)
+    held = work.create_task("held", actor="ava")["id"]
+    waiting = work.create_task("quiet", actor="ava", visibility="private")["id"]
+    work.update_task(waiting, waiting_on=f"task:{held}", actor="ava")
+    b = blockers.raise_blocker("stuck", owner="ava", task_id=held, actor="ava")["id"]
+    _age(fresh_db, b)
+    blockers.sweep_escalations()
+
+    def receipt(name):
+        [row] = intervention.interventions(scope.Viewer(name, True))
+        return row["receipts"][0]["message"]
+
+    assert receipt("ava").endswith("escalated, holding up 1 task")
+    assert receipt("mira").endswith("escalated")
+
+
+def test_age_and_stale_work_use_the_teams_day(client, fresh_db, monkeypatch):
+    """Work from an evening in New York carries the next UTC date. Read as that
+    date, it is a day younger than it is, and stale work stays hidden."""
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import work
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    monkeypatch.setattr(fresh_db, "today", lambda: date(2026, 8, 12))
+    assert intervention._age_days("2026-08-11T02:00:00+00:00") == 2
+    # midnight in New York on 2026-08-05 is 04:00 UTC
+    for title, stamp in (("stale", "2026-08-05T02:00:00"), ("fresh", "2026-08-05T05:00:00")):
+        t = work.create_task(title, assignee="tester", actor="tester")["id"]
+        work.update_task(t, status="in_progress", actor="tester")
+        fresh_db.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (stamp + "+00:00", t))
+    rows = intervention.interventions(scope.Viewer("tester", True))
+    assert [r["title"] for r in rows if r["kind"] == "stale_wip"] == ["stale"]
 
 
 def test_a_separator_in_a_meeting_title_does_not_cut_the_action(client, fresh_db):

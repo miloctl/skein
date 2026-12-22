@@ -86,6 +86,65 @@ def test_slip_forecast_uses_the_median_so_one_outlier_cannot_move_it(fresh_db):
     assert row["forecast_date"] == "2026-09-01"
 
 
+def _scored(db, first_forecast: int, last_forecast: int, count: int) -> None:
+    """`count` milestones that finished today. Each had two snapshots, the
+    first one older than the scoring window, and each forecast is a number of
+    days before today."""
+    from datetime import timedelta
+
+    from app.services import work
+
+    today = db.today()
+    for i in range(count):
+        m = work.create_milestone(f"m{i}", due_date=today.isoformat(), actor="mira")["id"]
+        work.update_milestone(m, status="done", actor="mira")
+        for age, early in ((300, first_forecast), (1, last_forecast)):
+            db.execute(
+                "INSERT INTO forecast_snapshots (day, milestone_id, due_date, forecast_date,"
+                " created_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    (today - timedelta(days=age)).isoformat(),
+                    m,
+                    today.isoformat(),
+                    (today - timedelta(days=early)).isoformat(),
+                    db.local_midnight_utc(today - timedelta(days=age)),
+                ),
+            )
+
+
+def test_the_forecast_is_scored_on_the_first_date_the_team_was_given(fresh_db):
+    """The last snapshot before a finish is nearly always close. Scored on it,
+    or on the first one inside the window, the forecast looks better than the
+    date the manager was given."""
+    from app.services import insights
+
+    _scored(fresh_db, first_forecast=20, last_forecast=0, count=8)
+    got = insights.forecast_calibration()
+    assert (got["n"], got["median_error_days"], got["hit_rate"]) == (8, 20.0, 0.0)
+
+
+def test_the_forecast_error_keeps_its_sign(fresh_db):
+    """Always early and always late are different problems, and the absolute
+    error alone hides which one the team has."""
+    from app.services import insights
+
+    _scored(fresh_db, first_forecast=-5, last_forecast=-5, count=8)
+    got = insights.forecast_calibration()
+    assert (got["median_error_days"], got["median_abs_error_days"]) == (-5.0, 5.0)
+    assert (got["hit_rate"], got["hits"]) == (1.0, 8)
+
+
+def test_a_hit_rate_under_the_floor_is_withheld_with_its_count(fresh_db):
+    """hits / n is the hit rate, so `hits` alone gives back the number the
+    floor withholds."""
+    from app.services import insights
+
+    _scored(fresh_db, first_forecast=0, last_forecast=0, count=7)
+    got = insights.forecast_calibration()
+    assert got["n"] == 7
+    assert got["hit_rate"] is None and got["hits"] is None
+
+
 def test_insights_returns_no_person_keyed_rows(fresh_db):
     """docs/FEATURES.md: 'no person-keyed insight endpoints exist'. adoption()
     carried active_users - per-person action counts over a PAST window, which

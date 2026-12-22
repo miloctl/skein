@@ -104,6 +104,27 @@ def test_unmatched_project_milestone_files_team_notification(fresh_db):
     assert db.query("SELECT * FROM notifications") == []
 
 
+def test_a_scoped_milestone_with_an_unmatched_project_tells_no_team(fresh_db):
+    """The team notification quotes the title, and `team` is the whole roster."""
+    from app.services import users, work
+
+    users.ensure_user("ava")
+    work.create_milestone("quiet reorg", project="ghost-project", actor="ava", visibility="private")
+    assert fresh_db.query("SELECT message FROM notifications") == []
+
+
+def test_a_closed_engagement_keeps_its_name(client):
+    """A second row with a closed engagement's name splits its usage rollup.
+    The name index also refuses it, but as a 500."""
+    from app.services import engagements
+
+    eng = engagements.create_engagement("Apollo", actor="tester")["id"]
+    engagements.update_engagement(eng, status="closed", conclusion="achieved", actor="tester")
+    r = client.post("/api/engagements", json={"name": "apollo"})
+    assert r.status_code == 400, r.text
+    assert "already exists" in r.json()["detail"]
+
+
 def test_task_links_to_engagement_directly(client, fresh_db):
     from app.services import engagements, portfolio, work
 

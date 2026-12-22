@@ -110,6 +110,13 @@ def test_only_your_exact_account_skips_the_pairing(fresh_db):
     pairings.record_brief("mira", "mira")
 
 
+def test_a_refused_brief_does_not_echo_the_name(client, fresh_db):
+    """The name is a path parameter, and an error never echoes the rejected
+    value."""
+    r = _brief(client, _strong(client, "ava"), "zznobodyzz")
+    assert r.status_code == 403 and "zznobodyzz" not in r.text
+
+
 def test_a_pairing_names_people_only(client, fresh_db):
     """resolve_teammate matches agents too, so a pair could name one as its
     lead or subject: an agent never pulls a brief, and offering one as the

@@ -183,6 +183,18 @@ def test_folder_snap_is_case_insensitive(client):
     assert r["folder"] == "ops"
 
 
+def test_a_folder_past_the_list_cap_absorbs_its_other_spelling(client, monkeypatch):
+    """The list is capped and the match is not. The primary key compares case,
+    so a match over the capped list files `Zebra` beside `zebra`."""
+    from app.services import chat_threads
+
+    monkeypatch.setattr(chat_threads, "FOLDER_LIMIT", 1)
+    for name in ("alpha", "zebra"):
+        client.post("/api/chats/folders", json={"name": name})
+    assert client.get("/api/chats/folders").json() == ["alpha"]
+    assert client.post("/api/chats/folders", json={"name": "Zebra"}).json()["name"] == "zebra"
+
+
 def test_remember_refuses_fb(client):
     with client.stream(
         "POST", "/api/chat", json={"thread_id": "fbm", "message": "/remember fb: mira struggles"}
@@ -621,6 +633,30 @@ def test_a_chat_cannot_be_deleted_while_a_turn_answers_it(client, fresh_db):
     assert client.delete("/api/chats/t-busy").status_code == 409
     chat_threads.finish_model_turn("t-busy", key)
     assert client.delete("/api/chats/t-busy").status_code == 200
+
+
+def test_a_chat_cannot_be_deleted_while_a_specialist_answers_it(client, fresh_db):
+    """A persona turn leases `<thread>:<slug>`, not the thread itself."""
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-as", "tester")
+    session = chat_threads.persona_session_id("t-as", "growth-mentor")
+    key = chat_threads.start_model_turn(session)
+    assert client.delete("/api/chats/t-as").status_code == 409
+    chat_threads.finish_model_turn(session, key)
+    assert client.delete("/api/chats/t-as").status_code == 200
+
+
+def test_deleting_a_chat_takes_its_flock_traces(client, fresh_db):
+    """A trace names the person and what each member spent, and
+    GET /api/flocks/traces serves it without a look at the chat."""
+    from app.services import chat_threads, flocks
+
+    for thread in ("t-flock", "t-other"):
+        chat_threads.claim_thread(thread, "tester")
+        flocks.record_trace(thread, "tester", "delivery", [])
+    assert client.delete("/api/chats/t-flock").status_code == 200
+    assert [t["thread_id"] for t in client.get("/api/flocks/traces").json()] == ["t-other"]
 
 
 def test_a_late_reply_does_not_recreate_a_deleted_chat(client, fresh_db):

@@ -266,6 +266,27 @@ def test_an_explicit_cron_timezone_overrides_the_app_timezone():
     assert fire_key(spec, datetime(2026, 9, 7, 12, tzinfo=UTC)) == "2026-09-07T07:00+03:00"
 
 
+def test_a_restart_never_buys_an_agent_turn():
+    """The unattended run spends. Caught up at startup, each restart after
+    05:30 starts turns that nobody scheduled."""
+    from app.services import jobs
+
+    assert next(s for s in jobs.JOBS if s.name == "agent-run").catch_up is False
+
+
+def test_one_embed_run_is_bounded(monkeypatch):
+    """The first enable leaves the whole index to embed. Unbounded, one run
+    holds a job slot for hours of external calls."""
+    from app import config
+    from app.services import jobs, search
+
+    limits = []
+    monkeypatch.setattr(config, "EMBED_READY", True)
+    monkeypatch.setattr(search, "embed_missing", lambda limit=0: limits.append(limit) or (0, 0))
+    jobs._embed_reconcile()
+    assert 0 < limits[0] <= 1000
+
+
 def test_fire_key_advances_through_the_repeated_dst_hour(monkeypatch):
     from apscheduler.triggers.cron import CronTrigger
 

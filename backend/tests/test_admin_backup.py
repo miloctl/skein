@@ -384,6 +384,18 @@ def test_backup_workflow_is_serialized(fresh_db, monkeypatch):
     assert maximum == 1
 
 
+def test_a_backup_before_the_first_private_note_carries_the_schema(fresh_db, monkeypatch):
+    """The schema is made on first use. A dump that selects it before it
+    exists misses a first note that lands while the dump starts."""
+    from app import config
+    from app.services import admin, private_notes
+
+    fresh_db.execute(f"DROP SCHEMA IF EXISTS {config.PRIVATE_SCHEMA} CASCADE")
+    monkeypatch.setattr(private_notes, "_schema_ready", False)
+    listing = _dump_list(admin.backup()["database_path"], admin)
+    assert f"TABLE {config.PRIVATE_SCHEMA} notes" in listing
+
+
 def test_database_dump_contains_private_and_opted_in_extension_schemas(fresh_db):
     from app import config
     from app.services import admin, private_notes

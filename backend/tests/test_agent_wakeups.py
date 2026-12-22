@@ -162,6 +162,22 @@ def test_pause_keeps_pending_wake_idle_without_respawning(fresh_db, monkeypatch)
             agent_wakeups._worker_running = False
 
 
+def test_resume_drains_the_wakes_that_waited_out_the_pause(fresh_db, monkeypatch):
+    """Nothing else looks at them: with no kick, a wake queued during the
+    pause waits for the next one that somebody files."""
+    from app.services import agent_runner, agent_wakeups, settings
+
+    kicks = []
+    monkeypatch.setattr(agent_wakeups, "kick", lambda: kicks.append(1))
+    try:
+        settings.set_agent_automation(False, actor="sponsor")
+        assert kicks == []
+        settings.set_agent_automation(True, actor="sponsor")
+        assert kicks == [1]
+    finally:
+        agent_runner.automation_resumed()
+
+
 def test_pause_race_returns_claimed_wake_to_pending(fresh_db, monkeypatch):
     from app import config
     from app.services import agent_runner, agent_wakeups, settings
@@ -413,6 +429,86 @@ def test_a_fault_still_honors_a_delegation_queued_mid_run(fresh_db):
     )
     agent_wakeups.finish(claim, {"ran": False, "fault": True, "reason": "could not build"})
     assert agent_wakeups.status("backend-architect")["status"] == "pending"
+
+
+def test_an_unknown_completion_drops_the_delegation_queued_mid_run(fresh_db):
+    """The abandoned turn can still be alive, so only a new delegation wakes
+    the agent again."""
+    from app.services import agent_wakeups
+
+    _mint(fresh_db, "sponsor")
+    _mint(fresh_db, "backend-architect", "agent")
+    with fresh_db.transaction():
+        agent_wakeups.enqueue("backend-architect", 80, requested_by="sponsor")
+    claim = agent_wakeups.claim_next()
+    with fresh_db.transaction():
+        agent_wakeups.enqueue("backend-architect", 81, requested_by="sponsor")
+    agent_wakeups.finish(claim, {"ran": False, "fault": True, "completion_unknown": True})
+    assert agent_wakeups.status("backend-architect")["status"] == "completion_unknown"
+
+
+def _two_wakes(fresh_db, monkeypatch) -> list[str]:
+    """Two queued agents, and the names that reached the runner."""
+    from app.services import agent_runner, agent_wakeups
+
+    _mint(fresh_db, "sponsor")
+    for n, agent in enumerate(("agent-a", "agent-b")):
+        _mint(fresh_db, agent, "agent")
+        with fresh_db.transaction():
+            agent_wakeups.enqueue(agent, 80 + n, requested_by="sponsor")
+    ran: list[str] = []
+
+    def run_one(agent, **_kwargs):
+        ran.append(agent)
+        return {"agent": agent, "ran": True, "fault": False}
+
+    monkeypatch.setattr(agent_runner, "run_one", run_one)
+    return ran
+
+
+def test_a_failed_cap_check_does_not_refuse_the_wake(fresh_db, monkeypatch):
+    from app.services import agent_wakeups
+
+    ran = _two_wakes(fresh_db, monkeypatch)
+    monkeypatch.setattr(
+        agent_wakeups, "_wake_cap_reached", lambda: (_ for _ in ()).throw(RuntimeError("blip"))
+    )
+    agent_wakeups._drain()
+    assert ran == ["agent-a", "agent-b"]
+    assert agent_wakeups.status("agent-a")["status"] == "completed"
+
+
+def test_a_drain_that_cannot_settle_claims_no_further_wake(fresh_db, monkeypatch):
+    """Each further claim runs a paid turn whose outcome is lost too."""
+    from app.services import agent_wakeups
+
+    ran = _two_wakes(fresh_db, monkeypatch)
+    monkeypatch.setattr(
+        agent_wakeups, "finish", lambda *_a: (_ for _ in ()).throw(RuntimeError("fault"))
+    )
+    agent_wakeups._drain()
+    assert ran == ["agent-a"]
+    assert agent_wakeups.status("agent-b")["status"] == "pending"
+
+
+def test_a_worker_that_cannot_start_leaves_the_next_kick_free(fresh_db, monkeypatch):
+    from app import config
+    from app.services import agent_wakeups
+
+    class NoThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(config, "SCHEDULER_ENABLED", True)
+    monkeypatch.setattr(agent_wakeups, "_worker_running", False)
+    monkeypatch.setattr(agent_wakeups, "_worker_thread", None)
+    monkeypatch.setattr(agent_wakeups.threading, "Thread", NoThread)
+    with pytest.raises(RuntimeError):
+        agent_wakeups.kick()
+    assert agent_wakeups._worker_running is False
 
 
 def test_crash_recovery_keeps_a_delegation_queued_mid_run(fresh_db):

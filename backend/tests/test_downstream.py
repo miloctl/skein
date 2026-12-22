@@ -74,6 +74,19 @@ def test_a_finished_waiter_is_not_counted_as_released(client):
     assert got["unblocks_total"] == 0
 
 
+def test_a_voided_waiter_is_not_counted_as_released(client):
+    """A void task is a correction, so nobody picks it up when its wait ends."""
+    a = _task(client, "the dependency")
+    b = _task(client, "filed by mistake")
+    _waits(client, b, f"task:{a}")
+    r = client.patch(f"/api/tasks/{b}", json={"status": "void"})
+    assert r.status_code == 200, r.text
+
+    got = client.get(f"/api/tasks/{a}").json()
+    assert got["unblocks"] == []
+    assert got["unblocks_total"] == 0
+
+
 def test_a_cycle_terminates_without_claiming_it_was_capped(client):
     """`waiting_on` is free-form: nothing stops A waiting on B waiting on A.
     A cycle is closed by the visited set, not by the depth cap - so the walk
@@ -138,6 +151,33 @@ def test_the_cockpit_names_the_task_that_releases_the_most(client):
     assert top is not None
     assert top["id"] == a
     assert top["unblocks"] == 3
+
+
+def test_hidden_waiters_do_not_take_the_cockpit_shortlist(client, monkeypatch):
+    """The shortlist ranks by direct waiters. If it counts tasks that this
+    reader cannot open, the walk then scores each leader zero and the card
+    says that nothing waits."""
+    from app import db
+
+    monkeypatch.setattr(planning, "_TOP_CANDIDATES", 1)
+    a, b, c, d, e = (_task(client, f"t{i}") for i in range(5))
+    _waits(client, b, f"task:{a}")
+    for hidden in (d, e):
+        _waits(client, hidden, f"task:{c}")
+        db.execute("UPDATE tasks SET visibility = 'private' WHERE id = ?", (hidden,))
+
+    top = planning.cockpit(scope.Viewer("someone-else", True))["top_unblocking_move"]
+    assert top is not None and top["id"] == a
+
+
+def test_the_cockpit_says_when_its_count_is_a_floor(client):
+    """The task panel shows the cap on the same chain, and the two must agree."""
+    ids = [_task(client, f"link{i}") for i in range(work._WAIT_DEPTH + 3)]
+    for earlier, later in itertools.pairwise(ids):
+        _waits(client, later, f"task:{earlier}")
+
+    top = planning.cockpit(scope.Viewer("tester", True))["top_unblocking_move"]
+    assert top is not None and top["depth_capped"] is True
 
 
 def test_the_cockpit_names_nothing_when_nothing_waits(client):

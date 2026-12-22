@@ -281,6 +281,26 @@ def test_service_write_survives_a_dead_endpoint(monkeypatch, fresh_db, caplog):
     assert "ConnectionError" in caplog.text
 
 
+def test_a_second_outage_is_logged_again(monkeypatch, fresh_db, caplog):
+    """The mute lasts one outage. Without the reset, the first failure after
+    a start hides every later outage of the endpoint."""
+    answers = iter([False, True, False])
+
+    def embed(text):
+        if not next(answers):
+            raise ConnectionError
+        return [1.0, 0.0]
+
+    _embed_ready(monkeypatch)
+    _workspace_notes(90006, 90007, 90008)
+    monkeypatch.setattr(search, "_embed", embed)
+    monkeypatch.setattr(search, "_embed_warned", False)
+    with caplog.at_level("WARNING", logger="skein"):
+        for note in (90006, 90007, 90008):
+            search.index_record("note", note, "title", "body")
+    assert len([r for r in caplog.records if "embedding failed" in r.message]) == 2
+
+
 def test_embed_api_key_satisfies_and_wins_for_openai(monkeypatch, restore_config):
     cfg = _reload_config(monkeypatch, SKEIN_EMBEDDINGS="1", SKEIN_EMBED_API_KEY="sk-embed-specific")
     assert cfg.EMBED_READY is True  # no OPENAI_API_KEY needed

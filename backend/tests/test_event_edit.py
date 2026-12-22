@@ -5,6 +5,7 @@ reads on the team clock."""
 import json
 from zoneinfo import ZoneInfo
 
+import pytest
 from conftest import _strong
 from fastapi.testclient import TestClient
 
@@ -130,6 +131,21 @@ def test_the_ledger_keeps_the_field_names_not_the_text(client, fresh_db):
         "SELECT detail FROM activity WHERE action = 'update_event' ORDER BY id DESC LIMIT 1"
     )
     assert "description" in row["detail"] and "40K" not in row["detail"]
+
+
+def test_a_new_event_under_a_narrower_engagement_is_refused(fresh_db):
+    """Every policy reader drops an event whose engagement it cannot read, so
+    a workspace meeting under a crew engagement disappears for its readers."""
+    from app.services import crews, engagements, schedule, users
+
+    users.ensure_user("ana")
+    crew = crews.create_crew("ops", actor="ana")["id"]
+    ops = engagements.create_engagement("Ops work", actor="ana", visibility="crew", crew_id=crew)[
+        "id"
+    ]
+    with pytest.raises(ValueError, match="cannot be visible to more people"):
+        schedule.schedule_event("sync", "2026-10-01T10:00", engagement_id=ops, actor="ana")
+    assert fresh_db.query("SELECT id FROM events") == []
 
 
 def test_an_engagement_link_is_checked_and_contained(client, fresh_db):

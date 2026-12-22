@@ -164,6 +164,85 @@ def test_a_crew_blocker_does_not_ride_a_readable_engagement(client, fresh_db):
     assert not any("quiet work" in str(x["title"]) for x in out["tasks"])
 
 
+def test_the_strip_does_not_count_a_crew_blocker_for_an_outsider(fresh_db):
+    """A crew blocker can hold up a task that everyone reads. A count that
+    moves is enough to say that it exists."""
+    from app.services import blockers, crews, engagements, users, work
+
+    for name in ("ava", "cass"):
+        users.ensure_user(name)
+    crew = crews.create_crew("ops", actor="ava")["id"]
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    task = work.create_task("open work", engagement_id=eng, actor="ava")["id"]
+    blockers.raise_blocker(
+        "quiet outage", task_id=task, actor="ava", visibility=scope.CREW, crew_id=crew
+    )
+    assert _brief("ava", eng)["since_yesterday"]["blockers_opened"] == 1
+    assert _brief("cass", eng)["since_yesterday"]["blockers_opened"] == 0
+
+
+def test_a_busy_engagement_does_not_push_another_out_of_its_own_brief(fresh_db):
+    """The queue ranks every engagement together and is cut before the brief
+    narrows it. At the queue page's own length, one bad day on another
+    engagement empties this card."""
+    from app.services import blockers, engagements, users, work
+
+    users.ensure_user("ava")
+    busy = engagements.create_engagement("Busy", actor="ava")["id"]
+    quiet = engagements.create_engagement("Quiet", actor="ava")["id"]
+    for i in range(13):
+        task = work.create_task(f"stuck {i}", engagement_id=busy, assignee="ava", actor="ava")["id"]
+        blockers.raise_blocker(f"outage {i}", task_id=task, actor="ava")
+    fresh_db.execute("UPDATE blockers SET created_at = '2020-01-01T00:00:00+00:00'")
+    blockers.sweep_escalations()
+    due = work.create_task("due", engagement_id=quiet, due_date="2020-01-01", actor="ava")["id"]
+    assert ("task", due) in [
+        (a["entity"], a["entity_id"]) for a in _brief("ava", quiet)["next_actions"]
+    ]
+
+
+def test_a_task_past_the_display_cap_keeps_its_agent_and_its_queue_row(fresh_db, monkeypatch):
+    """The open-work list is cut for display. If the delegated card or the
+    queue match reads the cut list, the page says that nothing in the queue
+    belongs here while the portfolio queue names a task on this engagement."""
+    from app.services import delegation, engagements, users, work
+
+    monkeypatch.setattr(engagement_brief, "TASK_CAP", 1)
+    users.ensure_user("ava")
+    users.ensure_user("scout", kind="agent")
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    first = work.create_task("first", engagement_id=eng, priority="urgent", actor="ava")["id"]
+    unowned = work.create_task("late", engagement_id=eng, due_date="2020-01-01", actor="ava")["id"]
+    carried = work.create_task("with scout", engagement_id=eng, actor="ava")["id"]
+    delegation.delegate_task(carried, "scout", "ava", actor="ava")
+
+    out = _brief("ava", eng)
+    assert [t["id"] for t in out["tasks"]] == [first]
+    assert [d["task_id"] for d in out["delegated"]] == [carried]
+    assert ("task", unowned) in [(a["entity"], a["entity_id"]) for a in out["next_actions"]]
+
+
+def test_a_shared_task_does_not_publish_its_older_crew_note(fresh_db):
+    """A note keeps the tier that its task had. When the author shares a crew
+    task with the team, the notes written before that stay in the crew."""
+    from app.services import crews, delegation, engagements, sharing, users, work
+
+    for name in ("ava", "cass"):
+        users.ensure_user(name)
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("ops", actor="ava")["id"]
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    t = work.create_task(
+        "quiet", engagement_id=eng, actor="ava", visibility=scope.CREW, crew_id=crew
+    )["id"]
+    delegation.delegate_task(t, "scout", "ava", actor="ava")
+    delegation.report_progress(t, "the vendor is leaving", actor="scout")
+    sharing.share_with_team("tasks", t, actor="ava")
+
+    assert [d["last_note"] for d in _brief("cass", eng)["delegated"]] == [""]
+    assert [d["last_note"] for d in _brief("ava", eng)["delegated"]] == ["the vendor is leaving"]
+
+
 def test_a_drift_finding_reaches_the_engagement_it_names(client, fresh_db):
     """`intervention` links a plan_drift row to /engagement/{id} because that
     page carries the drift. A brief that dropped findings meant the manager

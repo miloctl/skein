@@ -160,6 +160,22 @@ def test_a_kind_at_its_limit_is_named(fresh_db, monkeypatch):
     assert out["truncated"] == ["tasks"]
 
 
+def test_readable_and_shared_time_away_share_one_cap(fresh_db, monkeypatch):
+    """Capped apart, the two halves return up to twice the limit, and the
+    page does not say that more exist."""
+    from app.services import absences, schedule, users
+
+    for name in ("tester", "ben"):
+        users.ensure_user(name)
+    monkeypatch.setattr(schedule, "CALENDAR_LIMIT", 1)
+    day = db.today().isoformat()
+    absences.add_absence("tester", day, day, actor="tester")
+    absences.add_absence("ben", day, day, actor="ben", dates_shared=True)
+    out = _range(day, day)
+    assert [r["person"] for r in out["time_away"]] == ["tester"]
+    assert out["truncated"] == ["time_away"]
+
+
 def test_one_event_reads_at_its_tier(client):
     from app.services import schedule, users
 
@@ -219,6 +235,41 @@ def test_a_void_task_leaves_the_calendar(fresh_db):
     tid = work.create_task("never mind", due_date="2026-10-03", actor="tester")["id"]
     work.update_task(tid, status="void", actor="tester")
     assert _range("2026-10-01", "2026-10-07")["tasks"] == []
+
+
+def test_another_persons_past_window_with_shared_dates_does_not_show(fresh_db):
+    """Shared dates plan the future. A past window on the calendar judges the
+    person (docs/INSIGHTS.md, the anti-surveillance rule)."""
+    from app.services import absences, users
+
+    users.ensure_user("ben")
+    past = (db.today() - timedelta(days=3)).isoformat()
+    today = db.today().isoformat()
+    absences.add_absence("ben", past, past, actor="ben", dates_shared=True)
+    absences.add_absence("ben", today, today, actor="ben", dates_shared=True)
+    shown = _range(past, today)["time_away"]
+    assert [r["starts_on"] for r in shown] == [today]
+
+
+@pytest.mark.parametrize("ends_at", ["2026-10-01T09:00", "2026-10-03"])
+def test_a_stored_end_that_cannot_be_drawn_leaves_the_event_on_its_start(fresh_db, ends_at):
+    """Rows older than the write check can hold an end before the start or of
+    the other kind. Compared as stored, the event leaves its own day."""
+    from app.services import schedule
+
+    eid = schedule.schedule_event("legacy sync", "2026-10-03T10:00")["id"]
+    db.execute("UPDATE events SET ends_at = ? WHERE id = ?", (ends_at, eid))
+    assert _titles(_range("2026-10-03", "2026-10-07")) == {"legacy sync"}
+
+
+def test_a_calendar_task_carries_no_parent_ids(fresh_db):
+    """work.redact_task_relationships hides a parent the reader cannot open,
+    and the calendar does not call it."""
+    from app.services import work
+
+    work.create_task("t", due_date="2026-10-03", actor="tester")
+    (task,) = _range("2026-10-01", "2026-10-07")["tasks"]
+    assert not {"milestone_id", "engagement_id"} & set(task)
 
 
 def test_shared_time_away_passes_the_policy(fresh_db):

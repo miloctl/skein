@@ -251,6 +251,20 @@ def test_a_deleted_scoped_row_leaves_no_body_in_the_ledger(fresh_db):
     assert not [r for r in rows if "ZZBODYZZ" in r["detail"]]
 
 
+def test_a_scoped_event_and_window_leave_no_text_in_the_ledger(fresh_db):
+    """The ledger reaches every administrator and every export, and its rows
+    cannot be removed: a private title or a reason to be away stays there."""
+    users.ensure_user("ava")
+    schedule.schedule_event("ZZBODYZZ", "2026-12-01T10:00", actor="ava", visibility="private")
+    absences.add_absence("ava", "2026-12-03", "2026-12-04", "focus", actor="ava")
+    rows = fresh_db.query(
+        "SELECT action, detail FROM activity WHERE action IN ('schedule_event', 'add_absence')"
+    )
+    assert {r["action"] for r in rows} == {"schedule_event", "add_absence"}
+    text = " ".join(r["detail"] for r in rows)
+    assert not [w for w in ("ZZBODYZZ", "2026-12", "focus") if w in text], text
+
+
 def test_a_scoped_request_does_not_become_a_workspace_engagement(fresh_db):
     """The engagement's name IS the request's title and its summary IS the
     detail, so an accepted crew request would republish itself in full."""

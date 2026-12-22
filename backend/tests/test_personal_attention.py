@@ -194,6 +194,17 @@ def test_urgent_work_is_not_buried_under_the_plan(client, pinned_clock):
     assert all(t["committed_week"] == _this_week() for t in tasks[1:4])
 
 
+def test_work_already_started_leads_work_that_is_only_more_important(client):
+    """Open work costs more to leave than to finish, so priority orders the
+    rows after the plan and after what is in progress."""
+    for priority in ("high", "low"):
+        task = {"title": priority, "assignee": "tester", "priority": priority}
+        made = client.post("/api/tasks", json=task).json()
+    client.patch(f"/api/tasks/{made['id']}", json={"status": "in_progress"})
+    tasks = client.get("/api/briefing").json()["your_work"]["tasks"]
+    assert [t["title"] for t in tasks] == ["low", "high"]
+
+
 def _this_week() -> str:
     from app import db
 
@@ -217,3 +228,36 @@ def test_attention_count_honors_the_row_filter_my_day_applies(client, fresh_db):
     page = briefing.my_day("tester", viewer, hide_questions)["attention_total"]
     count = briefing.attention_count("tester", viewer, row_filter=hide_questions)["yours"]
     assert count == page == 1
+
+
+def test_a_notice_is_not_something_waiting_on_you(fresh_db):
+    """The header says "waiting on you", and a notice asks nothing. Counted,
+    it puts a number over a page with nothing to act on. The total is computed
+    twice, with and without a policy filter."""
+    from app.services import briefing, notifications, scope
+
+    notifications.notify("tester", "The build is green", link="/")
+    viewer = scope.Viewer("tester", strong=True)
+    for row_filter in (None, lambda _entity, rows: rows):
+        day = briefing.my_day("tester", viewer, row_filter)
+        assert [a["kind"] for a in day["attention"]] == ["notification"]
+        assert day["attention_total"] == 0
+
+
+def test_the_review_policy_alone_filters_the_proposals(fresh_db):
+    """pending_reviews arrives filtered by the review policy, and the tab count
+    applies that policy only. The page policy on top of it makes the list and
+    the badge disagree."""
+    from app.services import briefing, review, scope
+
+    review.propose_change(
+        "note", "create", {"topic": "t", "content": "c"}, actor="agent-x", requested_by="tester"
+    )
+    day = briefing.my_day(
+        "tester",
+        scope.Viewer("tester", strong=True),
+        row_filter=lambda _entity, rows: rows,
+        mixed_filter=lambda _rows: [],
+        review_filter=lambda *_: True,
+    )
+    assert len(day["needs_you"]["pending_reviews"]) == day["pending_reviews_total"] == 1

@@ -193,6 +193,14 @@ def test_an_unrostered_human_actor_is_hidden_not_shown_as_system(fresh_db):
     assert activity.feed("ava")["entries"] == []
 
 
+def test_a_push_with_no_roster_name_shows_in_every_feed(fresh_db):
+    """services/forge.py writes such a push as `forge`. Hidden, its task moves
+    and no feed says why."""
+    _seed_people(fresh_db)
+    db.log_activity("forge", "update_task", "#4 -> done")
+    assert [e["actor"] for e in activity.feed("ava")["entries"]] == ["forge"]
+
+
 def test_the_raw_endpoint_is_scoped_like_the_feed(client, fresh_db):
     """Without this, GET /api/activity was the one-curl bypass of the rule
     the feed enforces."""

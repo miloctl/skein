@@ -104,6 +104,60 @@ def test_the_escalation_sweep_announces_the_state_it_changed(fresh_db):
     )
 
 
+def _crew_blocker(owner: str = "") -> tuple[int, int]:
+    """A blocker in a crew of ava and bo, old enough to escalate."""
+    from app.services import blockers, crews, users
+
+    for name in ("ava", "bo", "cass"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Ops", actor="ava")["id"]
+    crews.add_member(crew, "bo", actor="ava")
+    bid = blockers.raise_blocker(
+        "Quiet outage", owner=owner, actor="ava", visibility="crew", crew_id=crew
+    )["id"]
+    db.execute("UPDATE blockers SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (bid,))
+    return crew, bid
+
+
+def test_a_crew_blocker_cannot_be_handed_to_an_outsider(fresh_db):
+    """The escalation notice quotes the title to whoever the owner field names."""
+    from app.services import blockers
+
+    _, bid = _crew_blocker()
+    blockers.edit_blocker(bid, owner="bo", actor="ava")
+    with pytest.raises(ValueError, match="owner"):
+        blockers.edit_blocker(bid, owner="cass", actor="ava")
+    row = fresh_db.query_row("SELECT owner FROM blockers WHERE id = ?", (bid,))
+    assert row["owner"] == "bo"
+
+
+@pytest.mark.parametrize("owner", ["", "bo"])
+def test_a_crew_escalation_tells_no_one_outside_the_crew(fresh_db, owner):
+    """The notice quotes the title. Without an owner the fallback is "team",
+    the whole roster, and an owner can leave the crew after the blocker was
+    raised. The blocker escalates in both cases."""
+    from app.services import blockers, crews
+
+    crew, bid = _crew_blocker(owner)
+    crews.remove_member(crew, "bo", actor="ava")
+    assert [b["id"] for b in blockers.sweep_escalations()] == [bid]
+    assert fresh_db.query('SELECT "user" FROM notifications') == []
+
+
+def test_a_waiter_who_left_the_crew_is_not_told_that_its_blocker_cleared(fresh_db):
+    from app.services import blockers, crews, work
+
+    crew, bid = _crew_blocker()
+    task = work.create_task(
+        "Quiet work", assignee="bo", actor="ava", visibility="crew", crew_id=crew
+    )["id"]
+    work.update_task(task, waiting_on=f"blocker:{bid}", actor="ava")
+    fresh_db.execute("DELETE FROM notifications")
+    crews.remove_member(crew, "bo", actor="ava")
+    blockers.resolve_blocker(bid, actor="ava")
+    assert fresh_db.query('SELECT "user" FROM notifications') == []
+
+
 def test_edit_blocker_impact_moves_the_escalation_clock(client, fresh_db):
     """Impact was frozen at creation, so every web-filed blocker escalated at
     capture's default `medium` speed - and impact is the field that SETS the
@@ -159,6 +213,27 @@ def test_a_blocker_on_a_finished_task_leaves_the_task_finished(fresh_db, status)
     blockers.raise_blocker("found late", task_id=t["id"])
     after = work.get_task(t["id"])
     assert (after["status"], after["completed_at"]) == (status, before["completed_at"])
+
+
+def test_a_second_resolve_that_read_an_open_blocker_is_refused(fresh_db, monkeypatch):
+    """The first read takes no lock. A resolve that lands after it must not
+    get a second "Resolved:" line on top of the first."""
+    from app.services import blockers
+
+    b = blockers.raise_blocker("Vendor key", actor="tester")["id"]
+    real = fresh_db.query_one
+    landed = []
+
+    def resolve_in_between(sql, params=()):
+        row = real(sql, params)
+        if sql == "SELECT * FROM blockers WHERE id = ?" and not landed:
+            landed.append(b)
+            blockers.resolve_blocker(b, "the key came", actor="bo")
+        return row
+
+    monkeypatch.setattr(fresh_db, "query_one", resolve_in_between)
+    with pytest.raises(ValueError, match="already resolved"):
+        blockers.resolve_blocker(b, "found another key", actor="ava")
 
 
 def test_a_blocker_never_reopens_a_task_finished_meanwhile(fresh_db):

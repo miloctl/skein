@@ -295,6 +295,20 @@ def test_brief_pulls_are_bounded(client, fresh_db, monkeypatch):
     assert client.post("/api/private/notes", json=note, headers=headers).status_code == 200
 
 
+def test_a_first_note_that_rolls_back_does_not_break_the_next_one(fresh_db):
+    """The first note creates its tables in the caller's transaction. Marked
+    ready before that commits, every later note fails until a restart."""
+    import pytest
+
+    from app.services import private_notes
+
+    with pytest.raises(RuntimeError, match="request failed"), fresh_db.transaction():
+        private_notes.add_note("ava", "dana", "first")
+        raise RuntimeError("request failed")
+    private_notes.add_note("ava", "dana", "second")
+    assert [n["body"] for n in private_notes.list_notes("ava")] == ["second"]
+
+
 def test_brief_window_is_bounded(client, fresh_db):
     """days=-5 answered an empty brief with `since` in the future, and a
     huge value answered the clock's own overflow text."""

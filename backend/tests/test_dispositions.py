@@ -215,6 +215,24 @@ def test_rule_stats_counts(fresh_db):
     assert stats["aging_wip"]["dismissed"] == 1
 
 
+def test_rule_stats_count_the_last_verdict_and_time_the_first(fresh_db):
+    """A finding dismissed and later converted counts once, as converted. The
+    median measures how long a rule waits for a reaction, so it reads the
+    first verdict."""
+    from app.services.insights import disposition_finding, rule_stats
+
+    fid = _plant_finding(fresh_db)
+    disposition_finding(fid, "dismissed", actor="m")
+    disposition_finding(fid, "converted", actor="m")
+    fresh_db.execute(
+        "UPDATE finding_dispositions SET created_at = (now() + interval '30 days')::text"
+        " WHERE disposition = 'converted'"
+    )
+    row = next(s for s in rule_stats() if s["rule_id"] == "aging_wip")
+    assert (row["dispositioned"], row["converted"], row["dismissed"]) == (1, 1, 0)
+    assert row["median_days_to_disposition"] < 1
+
+
 def test_findings_feed_carries_disposition(client, fresh_db):
     from app.services import insights
 

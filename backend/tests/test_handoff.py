@@ -12,6 +12,22 @@ def test_handoff_scoped_blockers(client, fresh_db):
     assert "mine-blocker" in md and "unrelated-blocker" not in md
 
 
+def test_a_crew_blocker_on_open_work_stays_out_of_a_workspace_handoff(fresh_db):
+    """A crew blocker can hang on a workspace task. The handoff is a file that
+    the whole roster reads, so the blocker takes its own tier filter."""
+    from app.services import blockers, crews, engagements, handoff, scope, users, work
+
+    users.ensure_user("ava")
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    task = work.create_task("open work", engagement_id=eng, actor="ava")["id"]
+    blockers.raise_blocker("ZZOPENZZ", task_id=task, actor="ava")
+    blockers.raise_blocker("ZZCREWZZ", task_id=task, actor="ava", visibility="crew", crew_id=crew)
+    made = handoff.generate_handoff(eng, actor="ava", viewer=scope.Viewer("ava", True))
+    assert "ZZOPENZZ" in made["markdown"]
+    assert "ZZCREWZZ" not in made["markdown"]
+
+
 def test_rewriting_a_private_handoff_keeps_the_name_out_of_the_ledger(client, fresh_db):
     """The ledger is hash-chained: a private engagement name written there
     has no delete and no redaction."""
@@ -32,6 +48,33 @@ def test_rewriting_a_private_handoff_keeps_the_name_out_of_the_ledger(client, fr
         for r in fresh_db.query("SELECT detail FROM activity WHERE action = 'generate_handoff'")
     ]
     assert len(details) == 2 and not any("Acme" in d for d in details)
+
+
+def test_a_workspace_handoff_holds_nothing_its_readers_cannot_read(fresh_db):
+    """The questions, decisions and reviews sections cover the whole platform,
+    and every person on the roster reads a workspace handoff. Built for the
+    person who generates it, the file holds her private decisions, and the
+    proposals of a crew."""
+    from app.services import collab, crews, engagements, handoff, review, scope, users
+
+    users.ensure_user("ava")
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    ava = scope.Viewer("ava", True)
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    collab.record_decision("ZZOPENZZ", "x", decided_by="ava", actor="ava")
+    collab.record_decision("ZZMINEZZ", "x", decided_by="ava", actor="ava", visibility="private")
+    collab.ask_question("ZZCREWZZ?", "ava", visibility="crew", crew_id=crew)
+    review.propose_change(
+        "note",
+        "create",
+        {"topic": "t", "content": "c", "visibility": "crew", "crew_id": crew},
+        summary="ZZPROPOSALZZ",
+        actor="scout",
+    )
+    made = handoff.generate_handoff(eng, actor="ava", viewer=ava)
+    assert "ZZOPENZZ" in made["markdown"]
+    for hidden in ("ZZMINEZZ", "ZZCREWZZ", "ZZPROPOSALZZ"):
+        assert hidden not in made["markdown"]
 
 
 def test_a_lead_naming_a_finding_still_resolves_its_references(fresh_db):

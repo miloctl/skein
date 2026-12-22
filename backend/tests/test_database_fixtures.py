@@ -300,7 +300,7 @@ raise SystemExit(status)
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    assert "18 passed" in output
+    assert "19 passed" in output
     assert "_worker_db" not in output
     assert "fresh_db" not in output
     assert "scratch_db" not in output

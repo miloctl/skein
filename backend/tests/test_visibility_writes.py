@@ -131,6 +131,38 @@ def test_a_crew_row_is_indexed_and_then_withheld_from_a_non_member(fresh_db):
     assert search.search("ZZCREWZZ") == []
 
 
+@pytest.mark.parametrize("question", ["vendor", "when do the terms of our vendor end"])
+def test_ask_cites_a_crew_record_for_a_member_only(fresh_db, question):
+    """Both passes of ask() carry the viewer. A pass without it never cites
+    a crew record, and the member reads that nothing matches. One word gets
+    the first pass alone."""
+    from app.services import search
+
+    users.ensure_user("ava")
+    users.ensure_user("bo")
+    cid = crews.create_crew("Platform", actor="ava")["id"]
+    collab.save_note(
+        "renewal", "the vendor terms", author="ava", actor="ava", visibility="crew", crew_id=cid
+    )
+    member = search.ask(question, viewer=scope.Viewer("ava", True))
+    assert [c["title"] for c in member["citations"]] == ["renewal"]
+    assert search.ask(question, viewer=scope.Viewer("bo", True))["citations"] == []
+
+
+def test_a_page_of_hidden_matches_does_not_hide_the_readable_one(fresh_db):
+    """The tier is checked after the match, so search reads more rows than
+    the page holds. Without that, a crew's better matches empty the page."""
+    from app.services import search
+
+    users.ensure_user("ava")
+    cid = crews.create_crew("Platform", actor="ava")["id"]
+    collab.save_note(
+        "a", "outage outage outage", author="ava", actor="ava", visibility="crew", crew_id=cid
+    )
+    collab.save_note("b", "a long note that names the outage once", author="ava", actor="ava")
+    assert [h["title"] for h in search.search("outage", limit=1)] == ["b"]
+
+
 def test_demoting_a_record_to_private_removes_it_from_the_index(fresh_db):
     """A record indexed while workspace must not stay searchable after it
     becomes private."""
@@ -142,6 +174,8 @@ def test_demoting_a_record_to_private_removes_it_from_the_index(fresh_db):
     db.execute("UPDATE notes SET visibility = 'private' WHERE id = ?", (n["id"],))
     collab.update_note(n["id"], topic="terms", content="renegotiation window", actor="ava")
     assert search.search("renegotiation") == []
+    # the table too: search() checks the tier at read time and hides the row
+    assert db.query("SELECT title FROM search_index WHERE entity = 'note'") == []
 
 
 def test_a_private_row_stays_out_of_the_export(fresh_db):
@@ -541,7 +575,7 @@ def test_no_egress_surface_carries_a_scoped_row(client, fresh_db):
 
 
 def test_quick_capture_scopes_every_kind_it_routes_to(fresh_db):
-    """capture() has seven branches that hand-mirror plan()'s payloads. A
+    """capture() has eight branches that hand-mirror plan()'s payloads. A
     tier added to one and not the rest applies to some captured kinds and
     silently not to others - the picker would look like it worked."""
     from app.services import capture
@@ -553,6 +587,7 @@ def test_quick_capture_scopes_every_kind_it_routes_to(fresh_db):
         "blocked on the vendor": ("blockers", "blocker"),
         "decision: we use SQLite": ("decisions", "decision"),
         "promised: the summary by friday": ("promises", "promise"),
+        "awaiting: legal - the redlines": ("promises", "promise"),
         "request: a new dashboard": ("intake_requests", "intake"),
         "todo: write the migration": ("tasks", "task"),
         "just a thought worth keeping": ("notes", "note"),
@@ -749,6 +784,25 @@ def test_engagement_auto_adoption_skips_a_conflicting_orphan_milestone(fresh_db)
     assert fresh_db.query_one(
         "SELECT engagement_id FROM milestones WHERE id = ?", (milestone,)
     ) == {"engagement_id": None}
+
+
+def test_a_new_engagement_does_not_adopt_a_milestone_its_author_cannot_read(fresh_db):
+    """scope.relationship_contains accepts a private child under any parent,
+    because it takes the read check as done. Without that check, a name that
+    two people picked links one person's private milestone to the other's work."""
+    from app.services import engagements
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    hidden = work.create_milestone(
+        "Private gate", project="Apollo", actor="bo", visibility=scope.PRIVATE
+    )["id"]
+    shared = work.create_milestone("Shared gate", project="Apollo", actor="bo")["id"]
+
+    eng = engagements.create_engagement("Apollo", actor="ava")["id"]
+
+    rows = fresh_db.query("SELECT id, engagement_id FROM milestones ORDER BY id")
+    assert rows == [{"id": hidden, "engagement_id": None}, {"id": shared, "engagement_id": eng}]
 
 
 def test_waiting_relationships_cannot_publish_narrow_work_ids(fresh_db):

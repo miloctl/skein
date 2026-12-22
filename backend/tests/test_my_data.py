@@ -176,6 +176,49 @@ def test_a_delete_refuses_a_record_others_point_at(client):
     assert client.delete(f"/api/my-data/decisions/{second}", headers=ava).status_code == 400
 
 
+def test_a_delete_refuses_a_record_a_task_waits_on(client):
+    """A wait is a type and an id with no foreign key. Deleting its target
+    leaves the task blocked on nothing, with no way to see why."""
+    ava = _strong(client, "ava")
+    target, waiting = (
+        client.post(
+            "/api/tasks", json={"title": title, "visibility": "private"}, headers=ava
+        ).json()["id"]
+        for title in ("first", "second")
+    )
+    linked = client.patch(
+        f"/api/tasks/{waiting}",
+        json={"waiting_on": f"task:{target}"},
+        headers=ava,
+    )
+    assert linked.status_code == 200, linked.text
+    assert client.delete(f"/api/my-data/tasks/{target}", headers=ava).status_code == 400
+    assert client.delete(f"/api/my-data/tasks/{waiting}", headers=ava).status_code == 200
+
+
+def test_the_export_drops_a_link_to_work_the_person_can_no_longer_read(client):
+    """A private task can wait on a crew's task. After its author leaves the
+    crew, the id still says which hidden task it is."""
+    from app.services import crews, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    ava = _strong(client, "ava")
+    crew = crews.create_crew("Ops", actor="bo")["id"]
+    crews.add_member(crew, "ava", actor="bo")
+    target = work.create_task("theirs", actor="bo", visibility="crew", crew_id=crew)["id"]
+    mine = work.create_task("mine", actor="ava", visibility="private")["id"]
+    work.update_task(mine, waiting_on=f"task:{target}", actor="ava")
+
+    def exported():
+        body = client.get("/api/my-data/export", headers=ava).json()
+        return [row["waiting_on_id"] for row in body["records"]["tasks"]]
+
+    assert exported() == [target]
+    crews.remove_member(crew, "ava", actor="bo")
+    assert exported() == [None]
+
+
 def test_a_private_handoff_is_listed_deleted_and_counted_apart_from_files(client):
     """A handoff made for a private engagement is private, and it was counted
     under Attached files, where nothing lists or deletes it."""
@@ -193,6 +236,9 @@ def test_a_private_handoff_is_listed_deleted_and_counted_apart_from_files(client
     assert (counts["uploads"], counts["artifacts"]) == (1, 1)
     listed = client.get("/api/my-data/artifacts", headers=ava).json()
     assert [row["id"] for row in listed] == [handoff["artifact_id"]]
+    # a server path maps the data volume
+    exported = client.get("/api/my-data/export", headers=ava).json()["records"]["artifacts"]
+    assert exported and not any("path" in row for row in exported)
     path = db.query_row("SELECT path FROM artifacts WHERE id = ?", (handoff["artifact_id"],))[
         "path"
     ]

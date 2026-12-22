@@ -208,6 +208,19 @@ def test_playbook_validation_rejects_nested_entries_without_titles(tmp_path, mon
     assert any("ritual 1 has no title" in error for error in errors)
 
 
+def test_a_workflow_in_an_unversioned_playbook_is_still_checked(tmp_path, monkeypatch):
+    """A workflow runs. A file that leaves out schema_version skips the strict
+    checks, and must not skip this one."""
+    from app import config
+    from app.services import playbooks
+
+    overlay = tmp_path / "playbooks"
+    overlay.mkdir()
+    (overlay / "atlas.yaml").write_text("name: Atlas\nworkflow:\n  - type: shell\n")
+    monkeypatch.setattr(config, "PLAYBOOKS_OVERLAY", overlay)
+    assert any("workflow steps are not valid" in error for error in playbooks.validate_all())
+
+
 def test_deployment_validation_checks_composed_workflow_action_names(tmp_path, monkeypatch):
     from app import config
     from app.services import playbooks

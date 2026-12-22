@@ -7092,6 +7092,46 @@ def test_delegation_and_lesson_resolve_their_project_context(fresh_db):
     assert lesson_context["project_type"] == "regulated"
 
 
+def test_a_comment_on_an_unreadable_task_is_a_conflict(fresh_db):
+    """A bare context names no project, so a rule that denies the task's
+    project misses the comment."""
+    from app.services import policy_context, work
+
+    task = work.create_task("quiet", actor="ava", visibility="private")["id"]
+    context = policy_context.for_change("comment", 0, {"task_id": task}, actor="mira")
+    assert context["relationship_conflict"] == "true"
+
+
+def test_an_update_payload_cannot_reclassify_the_stored_row(fresh_db):
+    """No update service takes `visibility`, so the field changes nothing but
+    the rule that judges the write."""
+    from app.services import policy_context, work
+
+    milestone = work.create_milestone("Gate", actor="ava", visibility="private")["id"]
+    context = policy_context.for_change(
+        "milestone", milestone, {"visibility": "workspace"}, actor="ava"
+    )
+    assert context["classification"] == "private"
+
+
+def test_an_opaque_report_answers_for_a_class_no_engagement_has(fresh_db):
+    """An intake row carries a project class before its engagement exists. Not
+    counted, an aggregate that includes the row passes a rule that denies it."""
+    from app.services import intake, policy_context, scope
+
+    intake.submit_request("ask", "detail", "ava", "regulated", actor="ava")
+    contexts = policy_context.opaque_project_contexts(scope.NOBODY)
+    assert [(i < 0, c["project_type"]) for i, c in contexts] == [(True, "regulated")]
+
+
+def test_an_unknown_playbook_stays_the_entry_points_error(fresh_db):
+    """Raised from the policy step, the caller gets a refusal in place of the
+    validation error that names the fix."""
+    from app.services import policy_context
+
+    assert policy_context.for_change("playbook", 0, {"slug": "no-such"}) == {}
+
+
 def test_stock_composites_filter_or_refuse_denied_projects(fresh_db):
     from app.agents.identity import reset_agent_identity, set_agent_identity
     from app.extensions.policy import (

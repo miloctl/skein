@@ -234,6 +234,17 @@ def test_a_received_promise_never_reads_as_one_the_team_made(client):
     assert "promised: the redlines Acme owes us" not in ics
 
 
+def test_a_one_on_one_brief_lists_only_what_the_person_promised(client):
+    """A received promise is signed by the person who waits for it. In the
+    brief it reads as their own broken word."""
+    from app.services import private_notes, scope
+
+    _overdue(client, "the redlines Acme owes us", who="Acme")
+    promises.add_promise("we will ship the summary", to_whom="Acme", actor="ava")
+    brief = private_notes.one_on_one_brief("ava", viewer=scope.Viewer("bo", True))
+    assert [p["promise"] for p in brief["promises_made"]] == ["we will ship the summary"]
+
+
 def test_my_day_shows_what_you_owe_not_what_you_are_owed(client):
     # both filed by the reader: the attention query also filters on the
     # author, and a promise somebody else filed is absent for that reason alone

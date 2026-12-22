@@ -502,6 +502,23 @@ def test_an_attached_text_file_is_stored_as_a_pointer_to_the_file(client, monkey
     assert "bay 4" not in restored("tester")
 
 
+def test_a_deleted_file_clears_no_other_persons_chat(client, monkeypatch):
+    """The pointer is only text, and anybody can type one. Without the owner
+    in the delete, a file of yours clears the memory of a teammate's chat."""
+    from app.agents import team_agent
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    monkeypatch.setattr(team_agent, "_model", lambda **_: _SpendingModel())
+    aid = _upload(client, "roof.md", b"the roof leaks over bay 4")
+    chat_threads.claim_thread("t-mallory", "mallory")
+    agent = team_agent.build_agent("t-mallory", "mallory", personal_tools_for="mallory")
+    agent(f"what is [attached file #{aid}: roof.md]?")
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+    assert db.query("SELECT 1 FROM sessions WHERE session_id = 't-mallory'")
+
+
 def test_a_restore_with_no_owner_writes_the_pointer_back_unchanged(client, monkeypatch):
     """The command bridge restores a session with no owner and can rewrite the
     last message. Restored as a name marker, the pointer was gone for good

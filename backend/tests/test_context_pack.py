@@ -50,6 +50,43 @@ def test_context_pack_repairs_a_missing_archive(fresh_db):
     assert "# Team context pack" in path.read_text(encoding="utf-8")
 
 
+def test_a_publish_that_loses_the_version_race_answers_with_the_winner(fresh_db, monkeypatch):
+    """Two publishers read the same last version, and the index refuses the
+    second insert. Without a savepoint the refused statement aborts the whole
+    transaction, and the read of the winner's row fails after it."""
+    from app.services import context_pack
+
+    winner = context_pack.publish_pack(actor="mira")
+    fresh_db.execute(
+        "INSERT INTO lessons (lesson, created_at) VALUES ('new', ?)", (fresh_db.now(),)
+    )
+    real, calls = context_pack.latest_pack, []
+
+    def stale_first(crew_id=0):
+        calls.append(crew_id)
+        return None if len(calls) == 1 else real(crew_id)
+
+    monkeypatch.setattr(context_pack, "latest_pack", stale_first)
+    lost = context_pack.publish_pack(actor="bo")
+    assert (lost["version"], lost["changed"]) == (winner["version"], False)
+
+
+def test_members_of_a_deactivated_crew_keep_reading_its_pack(fresh_db):
+    """Deactivating a crew stops new rows. The members keep the record they
+    already have, and crews.assert_writable here takes it from them."""
+    from app.services import context_pack, crews, scope, users
+
+    users.ensure_user("ava")
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    published = context_pack.publish_pack(
+        actor="ava", crew_id=crew, viewer=scope.Viewer("ava", True)
+    )
+    crews.update_crew(crew, active=False, actor="ava")
+    # the crews are read when the Viewer is built, so build it again
+    read = context_pack.get_pack(actor="ava", crew_id=crew, viewer=scope.Viewer("ava", True))
+    assert read["version"] == published["version"]
+
+
 def test_concurrent_archive_repairs_recheck_after_the_lock(fresh_db, monkeypatch):
     from app.services import context_pack
 

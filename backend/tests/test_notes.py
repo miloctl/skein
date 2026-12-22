@@ -45,6 +45,26 @@ def test_a_delete_that_cannot_deindex_keeps_the_note(client, fresh_db, monkeypat
     assert client.get("/api/search", params={"q": "zebra"}).json()
 
 
+def test_an_edit_that_loses_to_a_delete_does_not_index_the_note(fresh_db, monkeypatch):
+    """The UPDATE waits for a delete in flight, then changes no row. Without
+    the re-read after it, the deleted body is stored in the search index
+    again, where no later delete reaches it and every backup carries it."""
+    from app.services import collab
+
+    nid = collab.save_note("conv", "ghost zebra", author="ava", actor="ava")["id"]
+    real = fresh_db.execute
+
+    def spy(sql, params=()):
+        if sql.startswith("UPDATE notes"):
+            monkeypatch.setattr(fresh_db, "execute", real)
+            collab.delete_note(nid, actor="ava")
+        return real(sql, params)
+
+    monkeypatch.setattr(fresh_db, "execute", spy)
+    collab.update_note(nid, content="ghost giraffe", actor="ava")
+    assert fresh_db.query("SELECT body FROM search_index") == []
+
+
 def test_notes_keyword_filter_ignores_case(client):
     """A person typing a keyword must not have to match the author's capitals.
 

@@ -107,6 +107,87 @@ def test_readout_excludes_team_promises(client, fresh_db):
     assert "team-only promise" not in md
 
 
+def test_a_readout_compares_with_the_day_of_the_last_one(client, fresh_db, monkeypatch):
+    """The last readout covered the 5th on the team's clock, which is the 6th
+    in UTC. Compared with the UTC day or with yesterday, a change on the 6th
+    does not show."""
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import portfolio
+    from app.services.readout import exec_readout
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    monkeypatch.setattr(fresh_db, "today", lambda: date(2026, 8, 12))
+    _engagement_with_milestone(client, "Atlas", due="2026-01-01")
+    [now] = portfolio.engagement_health()
+    assert now["health"] != "green"
+    for day, health in (("2026-08-05", "green"), ("2026-08-06", now["health"])):
+        fresh_db.execute(
+            "INSERT INTO health_snapshots (day, engagement_id, health, status, created_at)"
+            " VALUES (?, ?, ?, '', ?)",
+            (day, now["id"], health, fresh_db.now()),
+        )
+    exec_readout(actor="tester")
+    fresh_db.execute(
+        "UPDATE artifacts SET title = 'Exec readout 2026-08-05',"
+        " created_at = '2026-08-06T01:00:00+00:00' WHERE kind = 'readout'"
+    )
+    md = exec_readout(actor="tester")["markdown"]
+    assert "## What changed since 2026-08-05" in md
+    assert f"'Atlas'**: green → {now['health']}" in md
+
+
+def test_a_first_readout_claims_no_change(client):
+    """An engagement with no snapshot is new to the comparison. A heading with
+    nothing under it is a verdict in a document built to be forwarded."""
+    from app.services.readout import exec_readout
+
+    _engagement_with_milestone(client, "Atlas", due="2026-01-01")
+    md = exec_readout(actor="tester")["markdown"]
+    assert "Atlas" in md and "What changed" not in md
+
+
+def test_a_readout_dates_shipped_work_on_the_team_day(client, fresh_db, monkeypatch):
+    """closed_at is UTC. A close in the evening west of UTC reads as the next
+    day in a document that leaves the team."""
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import engagements
+    from app.services.readout import exec_readout
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    monkeypatch.setattr(fresh_db, "today", lambda: date(2026, 8, 12))
+    eid = engagements.create_engagement("Atlas", actor="tester")["id"]
+    fresh_db.execute(
+        "UPDATE engagements SET status = 'closed', closed_at = '2026-08-12T02:00:00+00:00'"
+        " WHERE id = ?",
+        (eid,),
+    )
+    assert "- 'Atlas' (2026-08-11)" in exec_readout(actor="tester")["markdown"]
+
+
+def test_a_readout_names_nobody_beside_stale_work(client, fresh_db):
+    """The markdown is built to be forwarded, and a name beside stale work
+    judges a person in front of readers outside the team."""
+    from app.services import engagements, portfolio, users, work
+    from app.services.readout import exec_readout
+    from app.services.slas import STALE_WIP_DAYS
+
+    users.ensure_user("ava")
+    eid = engagements.create_engagement("Atlas", actor="tester")["id"]
+    tid = work.create_task("old wip", assignee="ava", engagement_id=eid, actor="tester")["id"]
+    work.update_task(tid, status="in_progress", actor="tester")
+    old = (datetime.now(UTC) - timedelta(days=STALE_WIP_DAYS + 2)).isoformat(timespec="seconds")
+    fresh_db.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (old, tid))
+    assert "(@ava)" in str(portfolio.engagement_health()[0]["receipts"])
+    md = exec_readout(actor="tester")["markdown"]
+    assert "old wip" in md and "ava" not in md
+
+
 def test_health_red_on_two_overdue_with_stale_and_silence_receipts(client, fresh_db):
     from datetime import datetime, timedelta
 
@@ -172,6 +253,129 @@ def test_a_void_task_is_not_open_work(client, fresh_db):
     fresh_db.execute("UPDATE tasks SET updated_at = '2026-01-01T00:00:00+00:00'")
     quiet = next(h for h in client.get("/api/portfolio/health").json() if h["name"] == "Quiet")
     assert quiet["health"] == "green", quiet["receipts"]
+
+
+def test_a_wait_on_a_void_task_is_over(client, fresh_db):
+    """Dropped work blocks nothing. Read as open, it keeps the engagement
+    yellow until somebody clears the link by hand."""
+    from app.services import portfolio, work
+
+    m = _engagement_with_milestone(client, "Atlas", due=_days_ahead(30))
+    dropped = work.create_task("dropped", actor="tester")["id"]
+    waits = work.create_task("waits", milestone_id=m["id"], actor="tester")["id"]
+    work.update_task(waits, waiting_on=f"task:{dropped}", actor="tester")
+    assert "waiting on" in str(portfolio.engagement_health()[0]["receipts"])
+    work.update_task(dropped, status="void", actor="tester")
+    assert portfolio.engagement_health()[0]["receipts"] == []
+
+
+def test_health_quotes_an_overdue_crew_milestone_to_its_crew_only(fresh_db):
+    """Each receipt quotes a title, so it takes the reader's own tier: the crew
+    sees why the engagement is yellow, and the readout, with no reader, does
+    not name the row."""
+    from app.services import crews, engagements, portfolio, scope, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    engagements.create_engagement("Atlas", actor="ava")
+    work.create_milestone(
+        "crew cutover",
+        project="Atlas",
+        due_date="2026-01-01",
+        actor="ava",
+        visibility="crew",
+        crew_id=crew,
+    )
+    for viewer, shown in (
+        (scope.Viewer("ava", True), True),
+        (scope.Viewer("bo", True), False),
+        (scope.NOBODY, False),
+    ):
+        receipts = str(portfolio.engagement_health(viewer)[0]["receipts"])
+        assert ("crew cutover" in receipts) is shown, viewer.name
+
+
+def test_health_ages_work_from_team_midnight(client, fresh_db, monkeypatch):
+    """updated_at is a UTC instant. Compared with a bare date, work that has
+    waited the full time in New York reads as fresh. Compared by its first ten
+    characters, work from after the cutoff reads as silent."""
+    from datetime import date, time
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import portfolio, work
+    from app.services.slas import SILENCE_DAYS, STALE_WIP_DAYS
+
+    zone = ZoneInfo("America/New_York")
+    monkeypatch.setattr(config, "TZ", zone)
+    as_of = date(2026, 8, 20)
+    m = _engagement_with_milestone(client, "Atlas", due="2026-12-01")
+    tid = work.create_task("wip", milestone_id=m["id"], actor="tester")["id"]
+    work.update_task(tid, status="in_progress", actor="tester")
+
+    def receipts(days: int, hours: int) -> str:
+        midnight = datetime.combine(as_of - timedelta(days=days), time(), zone)
+        moved = (midnight + timedelta(hours=hours)).astimezone(UTC).isoformat(timespec="seconds")
+        fresh_db.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (moved, tid))
+        return " ".join(portfolio.engagement_health(as_of=as_of)[0]["receipts"])
+
+    assert "in progress >" in receipts(STALE_WIP_DAYS, -2)
+    assert "in progress >" not in receipts(STALE_WIP_DAYS, 1)
+    day = (as_of - timedelta(days=SILENCE_DAYS + 1)).isoformat()
+    assert f"no task activity since {day}" in receipts(SILENCE_DAYS, -2)
+    assert "no task activity" not in receipts(SILENCE_DAYS, 1)
+
+
+def test_the_flow_numbers_use_team_days(fresh_db, monkeypatch):
+    """Sunday evening in New York is Monday in UTC. Counted there, a finished
+    task moves to the next week's bar, unplanned work reads as carried over,
+    and stale work reads as fresh."""
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import portfolio, work
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    monkeypatch.setattr(fresh_db, "today", lambda: date(2026, 8, 12))
+    done = work.create_task("sunday evening", actor="tester")["id"]
+    work.update_task(done, status="done", actor="tester")
+    fresh_db.execute(
+        "UPDATE tasks SET created_at = '2026-08-05T15:00:00+00:00',"
+        " completed_at = '2026-08-10T01:00:00+00:00' WHERE id = ?",
+        (done,),
+    )
+    stale = work.create_task("old wip", actor="tester")["id"]
+    work.update_task(stale, status="in_progress", actor="tester")
+    # 22:00 on the 4th in New York, and the cutoff is midnight on the 5th
+    fresh_db.execute(
+        "UPDATE tasks SET updated_at = '2026-08-05T02:00:00+00:00' WHERE id = ?", (stale,)
+    )
+
+    flow = portfolio.flow_metrics()
+    assert flow["throughput_by_week"] == {"2026-W32": 1}
+    assert flow["interrupts"]["unplanned"] == 1
+    assert flow["interrupts"]["carried_over"] == 0
+    assert [t["id"] for t in flow["stale_wip"]] == [stale]
+
+
+def test_the_forecast_names_no_scoped_milestone_and_no_scoped_wait(fresh_db):
+    """Every teammate reads this list, and the daily job stores it. A private
+    task can link to a workspace milestone, so its wait takes its own filter."""
+    from app.services import blockers, engagements, portfolio, work
+
+    engagements.create_engagement("Atlas", actor="ava")
+    shown = work.create_milestone("open", project="Atlas", due_date="2030-01-01", actor="ava")["id"]
+    work.create_milestone(
+        "hidden", project="Atlas", due_date="2030-01-01", actor="ava", visibility="private"
+    )
+    blocker = blockers.raise_blocker("vendor", owner="ava", actor="ava")["id"]
+    task = work.create_task("mine", milestone_id=shown, actor="ava", visibility="private")["id"]
+    work.update_task(task, waiting_on=f"blocker:{blocker}", actor="ava")
+
+    forecasts = portfolio.slip_forecast()["forecasts"]
+    assert [(f["milestone_id"], f["waiting_on"]) for f in forecasts] == [(shown, [])]
 
 
 def test_slip_counts_team_days(client, fresh_db, monkeypatch):

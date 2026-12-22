@@ -314,6 +314,16 @@ def test_the_tick_fires_every_due_routine_and_survives_one_failure(people, fresh
     assert [len(_tasks(fresh_db, rid)) for rid in ids] == [1, 0, 1]
 
 
+def test_the_tick_lands_on_the_wall_clock():
+    """An interval counts from each process's own start, so a 07:00 routine
+    fires up to five minutes late, at a different minute after each restart."""
+    from app.services import jobs
+
+    spec = next(s for s in jobs.JOBS if s.name == "routines")
+    fired = jobs.fire_key(spec, datetime(2026, 10, 19, 7, 2, tzinfo=UTC))
+    assert datetime.fromisoformat(fired).minute == 0
+
+
 def test_a_restart_fires_a_missed_time_once_and_records_only_counts(people, fresh_db):
     from app.services import jobs
 
@@ -463,6 +473,79 @@ def test_an_edit_cannot_empty_a_field_or_bend_a_date(people):
     # due_days is the one field an edit may clear
     routines.update_routine(rid, {"due_days": 2}, actor="mira")
     routines.update_routine(rid, {"due_days": None}, actor="mira")
+
+
+def test_a_title_leaves_room_for_the_date(people, fresh_db):
+    """Each task title gains the date. A title saved at the full length is
+    refused at the firing, and the routine pauses."""
+    from app.services import routines, work
+
+    longest = work.TITLE_LEN - len(" (2026-10-05)")
+    with pytest.raises(ValueError, match=f"longer than {longest} characters"):
+        _routine(title="x" * (longest + 1))
+    rid = _routine(title="x" * longest)["id"]
+    assert routines.fire_due(rid, _due(fresh_db, rid)) == "fired"
+
+
+def test_a_schedule_edit_counts_from_now(people, fresh_db, pin_now):
+    """The old time is due when the edit lands. Kept, it fires a time that the
+    new schedule does not have."""
+    from app.services import routines
+
+    rid = _routine()["id"]
+    now = pin_now(routines, _due(fresh_db, rid) + timedelta(hours=1))
+    routines.update_routine(rid, {"at_time": "07:30"}, actor="mira")
+    assert _due(fresh_db, rid) > now
+    assert routines.fire_due(rid, now) == ""
+
+
+def test_an_edit_records_the_field_names_not_the_text(people, fresh_db):
+    """The ledger outlives the routine, and a delete removes the text."""
+    from app.services import routines
+
+    rid = _routine()["id"]
+    routines.update_routine(rid, {"title": "ZZBODYZZ"}, actor="mira")
+    row = fresh_db.query_one("SELECT detail FROM activity WHERE action = 'update_routine'")
+    assert "title" in row["detail"] and "ZZBODYZZ" not in row["detail"]
+
+
+def test_a_second_pause_keeps_the_first_reason(people, fresh_db):
+    """Overwritten, the page says that a person paused it and hides why the
+    routine stopped."""
+    from app.services import crews, routines
+
+    rid = _routine(visibility="crew", crew_id=people["crew"])["id"]
+    crews.update_crew(people["crew"], active=False, actor="mira")
+    assert routines.fire_due(rid, _due(fresh_db, rid)) == "paused"
+    routines.pause_routine(rid, actor="mira")
+    assert _row(fresh_db, rid)["paused_reason"] == "crew_inactive"
+
+
+def test_a_routine_whose_agent_is_gone_does_not_resume(people, fresh_db):
+    """Resumed, it is refused at its next firing and pauses again."""
+    from app.services import routines, users
+
+    rid = _routine(agent="scout")["id"]
+    users.set_active("scout", False, actor="mira")
+    assert _row(fresh_db, rid)["status"] == "paused"
+    with pytest.raises(ValueError, match="That agent cannot take routine work"):
+        routines.resume_routine(rid, actor="mira")
+    assert _row(fresh_db, rid)["status"] == "paused"
+
+
+def test_a_routine_renamed_before_the_locks_waits_for_the_next_tick(people, fresh_db, monkeypatch):
+    """A firing reads the names, then locks them. If a rename lands between,
+    it holds the wrong identities, and a rename of the new one can deadlock
+    with it."""
+    from app.services import routines
+
+    rid = _routine()["id"]
+    now = _due(fresh_db, rid)
+    monkeypatch.setattr(routines, "_names", lambda _rid: ("bo", ""))
+    assert routines.fire_due(rid, now) == ""
+    assert _tasks(fresh_db, rid) == []
+    monkeypatch.undo()
+    assert routines.fire_due(rid, now) == "fired"
 
 
 def test_a_deactivated_crew_pauses_with_its_own_reason(people, fresh_db):

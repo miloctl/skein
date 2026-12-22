@@ -899,6 +899,57 @@ def test_late_persistence_failure_releases_session_and_execution_slot(client, mo
     assert shared_chat_agents.wait_for_idle(2)
 
 
+def test_a_failed_settle_leaves_a_timed_out_turn_its_session(client, monkeypatch):
+    """The turn thread is still in the model session. A release here lets the
+    next queued call write the same session under it."""
+    from app import config
+    from app.agents import team_agent
+    from app.services import shared_chat_agents
+
+    agent = sorted(personas.bench_slugs())[0]
+    room, mira = create_room(client)
+    add_agent(client, room["id"], mira, agent)
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "AGENT_RUN_SECONDS", 0.05)
+    release = threading.Event()
+
+    class FakeAgent:
+        event_loop_metrics = SimpleNamespace(
+            accumulated_usage={}, accumulated_metrics={}, cycle_count=1
+        )
+        model = SimpleNamespace(get_config=lambda: {"model_id": "test-model"})
+
+        def __call__(self, prompt):
+            del prompt
+            release.wait(5)
+            return "late answer"
+
+    monkeypatch.setattr(team_agent, "build_agent", lambda *_args, **_kwargs: FakeAgent())
+    real_settle = shared_chat_agents._settle
+    settled = threading.Event()
+    calls: list[str] = []
+
+    def settle(*args, **kwargs):
+        calls.append(args[1])
+        if len(calls) == 1:
+            raise RuntimeError("database fault")
+        real_settle(*args, **kwargs)
+        settled.set()
+
+    monkeypatch.setattr(shared_chat_agents, "_settle", settle)
+    lock = shared_chat_agents._session_lock(room["id"], agent)
+    post_message(
+        client, room["id"], mira, f"@{agent} take long", "settle-fault", invoke_agent=agent
+    )
+    try:
+        assert settled.wait(3)
+        assert lock.locked()
+    finally:
+        release.set()
+    assert shared_chat_agents.wait_for_idle(3)
+    assert not lock.locked()
+
+
 def test_real_turn_uses_workspace_tools_and_forces_requester_attributed_review(client, monkeypatch):
     from app import config
     from app.agents import team_agent
@@ -2101,6 +2152,11 @@ def test_prompt_body_is_bounded_and_keeps_the_newest_message(client, monkeypatch
     assert body == expected
     assert len(body) <= shared_chat_agents._MAX_TRANSCRIPT_CHARS
     assert body.count(marker) == 1
+
+    # a cap that every row fits only without the marker omits nothing
+    whole = separator.join(rendered)
+    monkeypatch.setattr(shared_chat_agents, "_MAX_TRANSCRIPT_CHARS", len(whole))
+    assert _shared_prompt_body(shared_chat_agents._prompt(run)) == whole
 
 
 def test_claim_scan_reaches_runnable_work_after_one_hundred_locked_rows(client):

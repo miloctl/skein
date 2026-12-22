@@ -124,6 +124,46 @@ def test_accept_degrades_when_the_engagement_name_collides_in_a_race(fresh_db, m
     assert intake.list_requests()[0]["status"] == "accepted"
 
 
+def test_a_lost_name_race_keeps_the_verdict_and_no_title_in_the_ledger(fresh_db, monkeypatch):
+    """The real failed insert aborts the transaction, so without a savepoint
+    the verdict is lost with it. Its message quotes the name, which here is a
+    private title, and a ledger row cannot be deleted."""
+    from app.services import engagements, intake, users
+
+    users.ensure_user("ava")
+    engagements.create_engagement("Quiet merger", actor="bo")
+    r = intake.submit_request("Quiet merger", actor="ava", visibility="private")["id"]
+    real = fresh_db.query_one
+
+    def blind_precheck(sql, params=()):
+        return None if "lower(name) = lower(?)" in sql else real(sql, params)
+
+    monkeypatch.setattr(fresh_db, "query_one", blind_precheck)
+    out = intake.disposition_request(r, "accepted", "yes", actor="ava")
+    assert out["engagement_created"] is False
+    assert "quiet merger" in out["note"].lower()
+
+    row = fresh_db.query_row("SELECT status FROM intake_requests WHERE id = ?", (r,))
+    assert row["status"] == "accepted"
+    logged = fresh_db.query_row(
+        "SELECT detail FROM activity WHERE action = 'accept_without_engagement'"
+    )
+    assert "merger" not in logged["detail"].lower()
+
+
+def test_a_requester_who_cannot_read_the_request_does_not_block_its_verdict(fresh_db):
+    """The agent tool takes any name as the requester. The notice quotes the
+    title, so it is skipped, and the decision still lands."""
+    from app.services import intake, users
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    r = intake.submit_request("Quiet merger", requester="bo", actor="ava", visibility="private")
+    out = intake.disposition_request(r["id"], "declined", "not now", actor="ava")
+    assert out["status"] == "declined"
+    assert _unread_for(fresh_db, "bo", "%merger%") is None
+
+
 def test_an_experiment_without_a_timebox_is_refused_before_it_is_accepted(fresh_db):
     """The status write came first and the name-collision catch swallowed the
     validation error: the request was accepted for good with no engagement,

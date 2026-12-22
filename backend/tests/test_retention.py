@@ -87,6 +87,57 @@ def test_retention_prune(fresh_db):
     assert fresh_db.query_row("SELECT COUNT(*) AS n FROM notifications")["n"] == 1
 
 
+def test_the_prune_claims_the_team_day(fresh_db, monkeypatch):
+    """East of UTC+4 the UTC day at the 04:00 firing is the previous one, and
+    a startup catch-up can hold that key already: the night is skipped."""
+    from datetime import date
+
+    from app.services.retention import prune
+
+    monkeypatch.setattr(fresh_db, "today", lambda: date(2031, 5, 6))
+    prune(actor="tester")
+    claim = fresh_db.query_row("SELECT run_key FROM job_runs WHERE job = 'retention-prune'")
+    assert claim["run_key"] == "2031-05-06"
+
+
+def test_a_forge_delivery_receipt_is_never_pruned(fresh_db):
+    """forge.py still reads the receipts from before forge_receipts. Without
+    one, an old delivery sent again moves its task again."""
+    from app.services.retention import prune
+
+    fresh_db.execute(
+        "INSERT INTO job_runs (job, run_key, created_at) VALUES ('forge-delivery', 'd-1', ?)",
+        (_iso_hours_ago(24 * 400),),
+    )
+    prune(actor="tester")
+    assert fresh_db.query_one("SELECT 1 FROM job_runs WHERE run_key = 'd-1'")
+
+
+def test_a_team_notice_goes_when_it_is_settled_or_everyone_read_it(fresh_db):
+    """A settled notice leaves every unread list, so nobody can dismiss it and
+    only read_at can end it. An open one waits for its last reader."""
+    from app.services import notifications, users
+    from app.services.retention import prune
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    old = _iso_hours_ago(24 * 400)
+    ids = {
+        message: fresh_db.execute(
+            'INSERT INTO notifications ("user", message, created_at)'
+            " VALUES ('team', ?, ?) RETURNING id",
+            (message, old),
+        )
+        for message in ("Review needed: #7", "read by all", "read by one")
+    }
+    notifications.mark_read_matching("Review needed: #7")
+    for name, message in (("ava", "read by all"), ("bo", "read by all"), ("ava", "read by one")):
+        notifications.mark_read(name, ids[message])
+    prune(actor="tester")
+    left = fresh_db.query("SELECT message FROM notifications")
+    assert [row["message"] for row in left] == ["read by one"]
+
+
 def test_prune_logs_a_sentence_not_a_payload(fresh_db):
     """The activity detail renders verbatim in the My Day feed, so a
     reader on the landing page saw a raw dict: {"forecast_snapshots": 0,
@@ -355,8 +406,10 @@ def test_a_cost_row_loses_its_requester_name_after_a_year(fresh_db):
         )
 
     assert prune(actor="tester")["usage_log"] == 1
-    rows = fresh_db.query("SELECT requested_by, cost_usd FROM usage_log ORDER BY created_at")
+    rows = fresh_db.query("SELECT * FROM usage_log ORDER BY created_at")
     assert [(r["requested_by"], r["cost_usd"]) for r in rows] == [("", 0.5), ("ava", 0.5)]
+    # a default thread's id is a hash of the name, so it names the person too
+    assert [r["thread_id"] for r in rows] == ["", "room"]
 
 
 def test_the_idle_prune_takes_one_chat_s_sessions_and_nobody_else_s(fresh_db):

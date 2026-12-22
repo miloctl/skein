@@ -682,6 +682,8 @@ def test_attention_carries_the_chat_badge_number(client):
     dana = auth("dana")
     invitation = invite(client, room["id"], mira, "dana")
     assert client.get("/api/attention", headers=dana).json()["chats"] == 1  # the invitation
+    # a typed name cannot open a shared chat, so its badge counts none
+    assert client.get("/api/attention", headers={"X-User": "dana"}).json()["chats"] == 0
 
     accept(client, dana, invitation["id"])
     post_message(client, room["id"], mira, "hello dana", "badge-key")

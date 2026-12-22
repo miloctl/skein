@@ -43,6 +43,33 @@ def test_a_system_actor_is_not_a_stakeholder(client):
     assert "scheduler" not in parties
 
 
+def test_a_teammate_who_left_is_not_a_stakeholder(client):
+    """Their old threads under a vendor heading judge a former teammate."""
+    users.ensure_user("mira")
+    promises.add_promise("the handover", to_whom="mira", actor="ava")
+    users.set_active("mira", False, actor="ava")
+    assert stakeholders.open_threads(scope.Viewer("ava", True)) == []
+
+
+def test_a_bare_initial_is_not_a_stakeholder(client):
+    promises.add_promise("something", to_whom="J", actor="ava")
+    assert stakeholders.open_threads(scope.Viewer("ava", True)) == []
+
+
+def test_the_cap_keeps_the_newest_threads(client, monkeypatch):
+    """The card carries a count that reads as complete. Without an order, the
+    cap drops the thread from this week."""
+    for party in ("Globex", "Acme"):
+        promises.add_promise("the redlines", to_whom=party, actor="ava")
+        client.post("/api/intake", json={"title": party})
+        client.post("/api/questions", json={"question": party})
+    db.execute("UPDATE intake_requests SET requester = title")
+    db.execute("UPDATE questions SET asked_by = question")
+    monkeypatch.setattr(stakeholders, "_LIMIT", 1)
+    threads = stakeholders.open_threads(scope.Viewer("ava", True))
+    assert [(t["party"], len(t["items"])) for t in threads] == [("Acme", 3)]
+
+
 def test_a_settled_thread_drops_off(client):
     pid = promises.add_promise("the redlines", to_whom="Acme", actor="ava")["id"]
     assert stakeholders.open_threads(scope.Viewer("ava", True))

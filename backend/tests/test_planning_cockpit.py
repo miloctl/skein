@@ -63,6 +63,49 @@ def test_last_week_carryover_is_only_unfinished_work(fresh_db, pinned_clock):
     assert "shipped" not in titles
 
 
+def test_a_scored_request_still_waits_for_the_meeting(fresh_db):
+    """A score is not a disposition. Without scored requests here, scoring one
+    removes it from the page that asks for the decision."""
+    from app.services import intake
+
+    waiting = intake.submit_request("Port the billing job", actor="ava")["id"]
+    intake.score_request(waiting, 3, 3, 3, 3, actor="ava")
+    decided = intake.submit_request("Rename the repo", actor="ava")["id"]
+    intake.disposition_request(decided, "declined", "not now", actor="ava")
+
+    assert [r["id"] for r in planning.cockpit()["intake"]] == [waiting]
+
+
+def test_the_health_moves_cover_a_week_and_omit_a_first_score(fresh_db):
+    """The card says "last week". With one day of history it misses a change
+    from Wednesday. An engagement with no color a week ago has not moved, and
+    the first week after an install lists the whole portfolio."""
+    from datetime import timedelta
+
+    from app.services import engagements
+
+    moved = engagements.create_engagement("Atlas", actor="ava")["id"]
+    engagements.create_engagement("Borealis", actor="ava")
+    for days, color in ((8, "red"), (1, "green")):
+        fresh_db.execute(
+            "INSERT INTO health_snapshots (day, engagement_id, health, status, created_at)"
+            " VALUES (?, ?, ?, 'active', ?)",
+            ((db.today() - timedelta(days=days)).isoformat(), moved, color, db.now()),
+        )
+
+    changes = planning.cockpit()["health_changes"]
+    assert [(c["id"], c["from"]) for c in changes] == [(moved, "red")]
+
+
+def test_the_awaiting_card_holds_only_what_others_promised(fresh_db):
+    """A promise that the team made is work to do, not work to wait for."""
+    from app.services import promises
+
+    promises.add_promise("send the deck", "the board", actor="ava")
+    theirs = promises.add_promise("send the key", "Orbit", direction="received", actor="ava")
+    assert [p["id"] for p in planning.cockpit()["awaiting"]] == [theirs["id"]]
+
+
 def test_the_route_answers(client):
     body = client.get("/api/planning").json()
     assert body["week"]["week"]
@@ -162,9 +205,12 @@ def test_person_names_never_leave_through_an_egressing_caller(fresh_db):
     ensure_user("ava", kind="human")
     t = work.create_task("long runner", assignee="ava", actor="tester")
     work.update_task(t["id"], status="in_progress", actor="tester")
+    # stale, or the stale list is empty and its names are not checked
+    fresh_db.execute("UPDATE tasks SET updated_at = '2026-01-01T00:00:00+00:00'")
 
     # the planning surface still names people
     assert [w["person"] for w in portfolio.flow_metrics()["wip_by_person"]] == ["ava"]
+    assert [t["assignee"] for t in portfolio.flow_metrics()["stale_wip"]] == ["ava"]
 
     # the agent tool does not, and its stale list carries no assignee column
     tool = json.loads(get_flow_metrics())
