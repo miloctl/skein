@@ -450,8 +450,15 @@ def _sweep_stale_decisions_locked() -> list[dict]:
         from .notifications import notify
 
         # The message quotes the title, so a scoped decision tells its decider
-        # and never "team".
-        if d["decided_by"] or d["visibility"] == scope.WORKSPACE:
+        # and never "team". The decider is checked again here, because a person
+        # can leave the crew after the decision was filed.
+        decider_reads = d["decided_by"] and scope.can_read(
+            d["visibility"],
+            d["crew_id"],
+            scope.Viewer.for_actor(d["decided_by"]),
+            d["created_by"],
+        )
+        if decider_reads or d["visibility"] == scope.WORKSPACE:
             notify(
                 d["decided_by"] or "team",
                 lambda source: (

@@ -34,6 +34,7 @@ keeps its existing `minimum_core` and needs no change.
 - The engagement page lists that engagement's overdue promises in "What this needs". Before, only the manager queue did. Open work on that page is now cut to 50 rows after the workplace rules apply, so a list with a hidden task still shows "50+".
 - A crew task that is due and has no owner now shows on the My Day of each crew member, and a private one on its author's. Before, it was on nobody's My Day.
 - A second exec readout on the same day keeps its "What changed since" section. Before, it compared itself with the first one, which it replaces, and the section disappeared.
+- The notice about a decision past its review-by date no longer goes to a decider who left the decision's crew. The notice quotes the title.
 
 ### Operations
 
