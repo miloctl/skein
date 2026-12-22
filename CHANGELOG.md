@@ -22,6 +22,9 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Operations
 
+- Only `SKEIN_AGENT_REVIEW=0` turns the agent review gate off. Before, every value except `1` turned it off, so a deployment that set `true`, `yes` or `on` applied agent writes with no review and showed no message. If your deployment sets a value other than `0` or `1`, agent writes now wait in Approvals. Check the writes that agents made while it was set.
+
+
 ## 0.6.19 - 2026-11-11
 
 ### Contracts

@@ -1094,10 +1094,9 @@ def provider_key() -> str:
 # boundary (an unset auth mode refuses every request, a secretless webhook is
 # closed). Autonomy is granted per (agent, entity) through the authority
 # matrix, after a record exists, never assumed. SKEIN_AGENT_REVIEW=0 is the
-# deliberate opt-out.
-# `or`, not a getenv default: the conftest idiom pins a setting with "" to
-# keep backend/.env out of the suite, and "" must mean the default, not off.
-AGENT_REVIEW = (os.getenv("SKEIN_AGENT_REVIEW") or "1") == "1"
+# deliberate opt-out, and the ONLY value that opts out: compared with "1"
+# instead, a deployment that sets `true` writes with no review and no message.
+AGENT_REVIEW = os.getenv("SKEIN_AGENT_REVIEW", "").strip() != "0"
 
 # With SKEIN_REVIEW_SEPARATION=1, the person a proposal came from cannot
 # approve it, so an approval always costs a second pair of eyes. Off by
