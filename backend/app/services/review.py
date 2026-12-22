@@ -2784,7 +2784,6 @@ def _trust_by_pair(wanted: set[tuple[str, str]]) -> dict[tuple[str, str], dict]:
         trust_blocked,
         trust_scores,
     )
-    from .users import is_agent
 
     # Why no streak CAN form, when none can. remedy=False: the setting is the
     # operator's to change, not the reviewer's.
@@ -2793,10 +2792,6 @@ def _trust_by_pair(wanted: set[tuple[str, str]]) -> dict[tuple[str, str], dict]:
     judged = _judged_pairs(_authority_cutoff())
     out: dict[tuple[str, str], dict] = {}
     for t in trust_scores(wanted):
-        # AGENT proposers only: a person's approval rate is not for the roster
-        # to see.
-        if not is_agent(t["agent"]):
-            continue
         # Every verdict on this pair came from a routine
         # (delegation.ROUTINE_JOIN), so the card would state "0 of 0 approved".
         if not t["proposed"]:
