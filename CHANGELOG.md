@@ -30,6 +30,7 @@ keeps its existing `minimum_core` and needs no change.
 - The portfolio health that an agent or an MCP client reads no longer names the person beside a stale task, as the readout already did. The dashboard still names them.
 - The forecast card on Insights no longer counts private and crew milestones in its number of finished milestones.
 - My data lists, exports and deletes your own private records when they are linked to a project or a crew that you can no longer read. Before, it hid them, and no other page showed them. The export leaves out the id of the linked record. A deployment with workplace rules still applies them here.
+- The manager queue lists two more findings: an external promise due in the next 7 days, and a high share of resolved blockers that escalated first. Before, it left them out as repeats of rows that it does not contain. A stalled review queue leaves the manager queue when the old proposals are settled, also when a new proposal waits.
 
 ### Operations
 

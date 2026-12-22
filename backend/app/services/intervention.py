@@ -79,10 +79,8 @@ def _order(kind: str, *, age: int = 0, reach: int = 0) -> tuple[int, int, int]:
 # row no arm emits is lost from this queue.
 _RESTATED_BY_A_RAW_ARM = frozenset(
     {
-        "promise_due",  # section 3 emits the promise itself
         "decision_decay",  # section 6 emits the decision itself
         "aging_wip",  # section 7 emits the task itself
-        "escalation_spike",  # section 2 emits each escalated blocker
     }
 )
 
@@ -127,8 +125,19 @@ def finding_label(rule_id: str) -> str:
 # when the queue is built. A rule about a window (rejection_spike) does not
 # belong here: it stays true of its window.
 def _review_stall_still_true(finding: dict) -> bool:
-    row = db.query_one("SELECT COUNT(*) AS n FROM pending_changes WHERE status = 'pending'")
-    return (row or {}).get("n", 0) > 0
+    from .insights import _r_review_stall
+
+    return bool(_r_review_stall())
+
+
+def _promise_still_ahead(finding: dict) -> bool:
+    # Section 3 emits an overdue promise itself, so its finding stays out.
+    row = db.query_one(
+        "SELECT 1 FROM promises WHERE id = ? AND status = 'open' AND due_date >= ?"  # noqa: S608 - module constant
+        f" AND {scope.WORKSPACE_ONLY}",
+        (finding["receipt"].get("promise_id", 0), db.today().isoformat()),
+    )
+    return row is not None and finding["severity"] != "high"
 
 
 def _question_still_open(finding: dict) -> bool:
@@ -141,6 +150,7 @@ def _question_still_open(finding: dict) -> bool:
 
 
 _RECHECK = {
+    "promise_due": _promise_still_ahead,
     "review_stall": _review_stall_still_true,
     "question_aging": _question_still_open,
 }

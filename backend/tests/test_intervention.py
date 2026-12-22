@@ -299,6 +299,67 @@ def test_an_overdue_promise_is_one_row_that_only_the_team_can_owe(client, fresh_
     assert [(r["entity"], r["entity_id"]) for r in named] == [("promise", given["id"])]
 
 
+def test_a_promise_due_soon_is_in_the_queue_until_it_is_settled(client, fresh_db):
+    """The overdue arm lists only a promise past its date. With every
+    promise_due finding out of the queue, one due this week is on no manager
+    surface until it is late."""
+    from datetime import timedelta
+
+    from app import db
+    from app.services import insights, promises
+
+    soon = (db.today() + timedelta(days=3)).isoformat()
+    pid = promises.add_promise("board demo", to_whom="acme", due_date=soon, actor="tester")["id"]
+    insights.run_findings()
+
+    def listed():
+        return [
+            r["condition"]
+            for r in intervention.interventions(scope.Viewer("tester", True), limit=50)
+            if "board demo" in r["title"]
+        ]
+
+    assert len(listed()) == 1
+    promises.update_promise(pid, "kept", actor="tester")
+    assert listed() == []
+
+
+def test_a_share_of_escalated_resolutions_reaches_the_queue(client, fresh_db):
+    """The rule counts blockers that are already resolved, and the blocker arm
+    lists open ones, so no other row states this finding."""
+    from app import db
+    from app.services import blockers, insights
+
+    for i in range(6):
+        blockers.raise_blocker(f"outage {i}", owner="tester", actor="tester")
+    fresh_db.execute(
+        "UPDATE blockers SET status = 'resolved', resolved_at = ?, escalated_at = ?",
+        (db.now(), db.now()),
+    )
+    insights.run_findings()
+    titles = [r["title"] for r in intervention.interventions(scope.Viewer("tester", True))]
+    assert any("escalated before anyone cleared them" in t for t in titles)
+
+
+def test_a_settled_review_stall_leaves_with_a_fresh_proposal_waiting(client, fresh_db):
+    """One new proposal is not a stall. A recheck that counts any pending row
+    keeps "older than 72h" in the queue after the team cleared the old ones."""
+    from app.services import insights, review
+
+    old = review.propose_change("task", "create", {"title": "old one"}, actor="agent-x")["id"]
+    fresh_db.execute("UPDATE pending_changes SET created_at = '2020-01-01T00:00:00+00:00'")
+    insights.run_findings()
+    review.propose_change("task", "create", {"title": "new one"}, actor="agent-x")
+
+    def stalled():
+        rows = intervention.interventions(scope.Viewer("tester", True))
+        return any("review queue is stalled" in r["title"] for r in rows)
+
+    assert stalled()
+    review.reject_change(old, "cleared", actor="tester")
+    assert not stalled()
+
+
 def test_a_task_in_two_arms_is_one_row(client, fresh_db):
     """Unassigned, due and not moved is both work with no owner and stale work.
     Twice in the list, it also gives React two rows with one key."""
