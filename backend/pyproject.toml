@@ -145,6 +145,9 @@ addopts = "-n auto"
 # a bare `pytest` otherwise also collects mutants/tests/ whenever the
 # mutation cache exists, and the copies fail on their moved paths
 testpaths = ["tests"]
+# an assert that fails in a test's own thread is only a warning by default, and
+# the test passes
+filterwarnings = ["error::pytest.PytestUnhandledThreadExceptionWarning"]
 
 [tool.vulture]
 paths = ["app", "seed.py", "../cli/skein_cli.py"]

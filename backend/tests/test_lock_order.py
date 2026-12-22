@@ -189,24 +189,8 @@ def test_the_prune_writes_shared_tables_in_rename_order(fresh_db, monkeypatch):
     assert shared == sorted(shared, key=rank.__getitem__), shared
 
 
-@pytest.mark.parametrize("entity", ["delegation", "authority"])
-def test_an_approval_claims_the_agent_name_before_any_row(fresh_db, monkeypatch, entity):
-    """users.rename_user takes the identity lock, then rewrites the task and
-    the proposal that name the agent. An approval that holds either row first
-    and claims the name second deadlocks with it."""
-    from app.services import review, scope
-
-    users.ensure_user("ava", kind="human")
-    users.ensure_agent_identity("scout")
-    payload = {
-        "delegation": {
-            "task_id": work.create_task("t", actor="ava")["id"],
-            "agent": "scout",
-            "sponsor": "ava",
-        },
-        "authority": {"agent": "scout", "entity": "note", "level": "review"},
-    }[entity]
-    change = review.propose_change(entity, "create", payload, actor="scout", origin="agent")
+def _claims_and_writes(monkeypatch) -> list[str]:
+    """Identity locks, row holds and row writes, in statement order."""
     order: list[str] = []
     row_lock = re.compile(r"FROM (\w+) WHERE id = \? FOR UPDATE$|^UPDATE (\w+) SET")
 
@@ -230,6 +214,28 @@ def test_an_approval_claims_the_agent_name_before_any_row(fresh_db, monkeypatch,
         real_lock(namespace, name)
 
     monkeypatch.setattr(db, "name_lock", lock_spy)
+    return order
+
+
+@pytest.mark.parametrize("entity", ["delegation", "authority"])
+def test_an_approval_claims_the_agent_name_before_any_row(fresh_db, monkeypatch, entity):
+    """users.rename_user takes the identity lock, then rewrites the task and
+    the proposal that name the agent. An approval that holds either row first
+    and claims the name second deadlocks with it."""
+    from app.services import review, scope
+
+    users.ensure_user("ava", kind="human")
+    users.ensure_agent_identity("scout")
+    payload = {
+        "delegation": {
+            "task_id": work.create_task("t", actor="ava")["id"],
+            "agent": "scout",
+            "sponsor": "ava",
+        },
+        "authority": {"agent": "scout", "entity": "note", "level": "review"},
+    }[entity]
+    change = review.propose_change(entity, "create", payload, actor="scout", origin="agent")
+    order = _claims_and_writes(monkeypatch)
     review.approve_change(
         change["id"],
         actor="ava",
@@ -239,3 +245,98 @@ def test_an_approval_claims_the_agent_name_before_any_row(fresh_db, monkeypatch,
     )
     assert "pending_changes" in order, order
     assert order[0] == "identity:scout", order
+
+
+def test_a_delegation_claims_the_agent_name_then_holds_the_task(fresh_db, monkeypatch):
+    """The same cycle as above, from the direct door. The hold comes before
+    the read it protects: the event at the end carries the tier read here."""
+    from app.services import delegation
+
+    users.ensure_user("ava", kind="human")
+    users.ensure_agent_identity("scout")
+    tid = work.create_task("t", actor="ava")["id"]
+    order = _claims_and_writes(monkeypatch)
+    held = _row_locks(monkeypatch)
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    assert order[0] == "identity:scout", order
+    assert ("tasks", tid) in held, held
+
+
+def test_an_authority_change_claims_the_agent_name_first(fresh_db, monkeypatch):
+    from app.services import delegation
+
+    users.ensure_agent_identity("scout")
+    order = _claims_and_writes(monkeypatch)
+    delegation.set_authority("scout", "note", "forbidden", actor="ava")
+    assert order[:1] == ["identity:scout"], order
+
+
+def test_a_claim_holds_its_task_before_it_reads_the_status(fresh_db, monkeypatch):
+    """Two workers that both read `todo` would both claim the task."""
+    from conftest import _delegated_task
+
+    from app.services import delegation
+
+    tid = _delegated_task(fresh_db)
+    held = _row_locks(monkeypatch)
+    delegation.claim_task(tid, actor="scout")
+    assert held[:1] == [("tasks", tid)], held
+
+
+def test_a_send_back_holds_its_task(fresh_db, monkeypatch):
+    """The delegate read decides the wake. Without the hold, a reassignment
+    that lands before the enqueue wakes an agent that lost the task."""
+    from conftest import _delegated_task
+
+    from app.services import delegation, review, scope
+
+    tid = _delegated_task(fresh_db)
+    pid = delegation.submit_completion(tid, "done", actor="scout")["proposal_id"]
+    held = _row_locks(monkeypatch)
+    review.reject_change(
+        pid,
+        "use pg17",
+        actor="mira",
+        strong=True,
+        viewer=scope.Viewer("mira", True),
+        send_back=True,
+    )
+    assert ("tasks", tid) in held, held
+
+
+def test_a_rename_claims_both_names_in_sorted_order(fresh_db, monkeypatch):
+    """Two opposing renames that each claim their own name first deadlock."""
+    users.ensure_user("zoe", kind="human")
+    order = _claims_and_writes(monkeypatch)
+    users.rename_user("zoe", "abe", actor="ops")
+    assert order[:2] == ["identity:abe", "identity:zoe"], order
+
+
+@pytest.mark.parametrize("claim", ["ensure_user", "claim_content_identity"])
+def test_a_name_is_locked_before_the_read_that_decides_it(fresh_db, monkeypatch, claim):
+    """No unique index covers the folded name, and an owner check is a read
+    followed by a write. Without the lock, two callers both pass the read."""
+    steps: list[str] = []
+    real_query, real_lock = db.query, db.name_lock
+
+    def query_spy(sql, params=()):
+        if "FROM users" in sql:
+            steps.append("read")
+        return real_query(sql, params)
+
+    def lock_spy(namespace, name):
+        steps.append(f"lock:{name}")
+        real_lock(namespace, name)
+
+    if claim == "claim_content_identity":
+        users.ensure_user("bard", kind="human")
+        monkeypatch.setattr(users, "_content_machine_claims", lambda: {"bard": "bard"})
+    monkeypatch.setattr(db, "query", query_spy)
+    monkeypatch.setattr(db, "name_lock", lock_spy)
+    if claim == "ensure_user":
+        users.ensure_user("Mira")
+        assert steps[:2] == ["lock:mira", "read"], steps
+    else:
+        with pytest.raises(ValueError, match="requires an agent row"):
+            users.claim_content_identity("bard")
+        assert steps[:2] == ["lock:bard", "read"], steps

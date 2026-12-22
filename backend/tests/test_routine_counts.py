@@ -73,6 +73,21 @@ def test_routine_acceptances_build_no_streak(team, fresh_db):
     assert (row["recent_streak"], row["last_verified_verdict"]) == (0, "")
 
 
+def test_routine_verdicts_alone_make_no_approval_record(team, fresh_db):
+    """The card would state "0 of 0 approved" beside the acceptance."""
+    from app.services import delegation, review, routines, scope
+
+    rid = routines.create_routine(
+        {"title": "Sweep", "weekdays": "1", "at_time": "07:00", "agent": "scout"}, actor="mira"
+    )["id"]
+    _accept(_fire(fresh_db, rid))
+    task_id = _fire(fresh_db, rid)
+    delegation.claim_task(task_id, actor="scout")
+    delegation.submit_completion(task_id, "done", actor="scout")
+    (row,) = review.list_changes("pending", scope.Viewer("mira", True))
+    assert row["record"] is None
+
+
 def test_the_season_readout_reads_hand_work_and_shows_routines_apart(team, fresh_db):
     from app.services import delegation, review, routines, work
 

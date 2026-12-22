@@ -5043,7 +5043,13 @@ def test_removed_tool_review_can_be_settled_without_retired_capability(fresh_db)
     ) == {"status": "rejected"}
 
 
-def test_removed_identity_owning_module_does_not_strand_its_oidc_review(fresh_db):
+@pytest.mark.parametrize("another_module_stays", [False, True])
+def test_removed_identity_owning_module_does_not_strand_its_oidc_review(
+    fresh_db, another_module_stays
+):
+    """A module that stays reads groups too, so the refresh of a requester
+    with no directory fails as an outage, and an outage keeps the stored
+    approver group."""
     from app.services import review, users
 
     def old_policy(request: PolicyInput):
@@ -5102,10 +5108,18 @@ def test_removed_identity_owning_module_does_not_strand_its_oidc_review(fresh_db
         )
     )
 
+    remaining = SkeinModule(
+        module_id="acme.other",
+        version="1.0.0",
+        extension_api="1.0",
+        minimum_core="0.2.0",
+        maximum_core_exclusive="0.7.0",
+        policies=(PolicyContribution("acme.other.policy", lambda _request: None),),
+    )
     rejected = review.reject_change(
         queued.review_id,
         actor="current-manager",
-        policy_registry=ExtensionRegistry.build(()),
+        policy_registry=ExtensionRegistry.build((remaining,) if another_module_stays else ()),
     )
 
     assert rejected["status"] == "rejected"

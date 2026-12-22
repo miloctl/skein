@@ -412,6 +412,49 @@ def test_trust_scores_names_the_last_verified_rejection(client):
     assert row["last_verified_verdict"] == "rejected"
 
 
+def test_an_authority_level_keeps_the_agents_owner(fresh_db):
+    from app.services import delegation, users
+
+    users.ensure_agent_identity("indexer", owner="service:indexer")
+    delegation.set_authority("indexer", "note", "forbidden", actor="mira")
+    row = fresh_db.query_one("SELECT identity_owner FROM users WHERE name = 'indexer'")
+    assert row["identity_owner"] == "service:indexer"
+
+
+def test_an_ambiguous_agent_name_takes_no_authority(fresh_db):
+    """Levels key on the exact name, so with two rows that fold to one name
+    a `forbidden` on the first leaves the second free."""
+    from app.services import delegation
+
+    for name in ("scribe", "Scribe"):
+        fresh_db.execute(
+            "INSERT INTO users (name, kind, identity_owner, created_at)"
+            " VALUES (?, 'agent', 'generic-agent', ?)",
+            (name, fresh_db.now()),
+        )
+    with pytest.raises(ValueError, match="conflicting roster ownership"):
+        delegation.set_authority("scribe", "note", "forbidden", actor="mira")
+
+
+def test_a_demotion_is_filed_once(client, fresh_db):
+    """While one is pending, and for 28 days after a human declines it."""
+    from app.services import delegation, review, users
+
+    users.ensure_user("scribe", kind="agent")
+    delegation.set_authority("scribe", "note", "notify", actor="mira")
+    headers = _strong(client)
+    for i in range(3):
+        p = review.propose_change(
+            "note", "create", {"topic": f"bad{i}", "content": "c"}, actor="scribe"
+        )
+        client.post(f"/api/review/{p['id']}/reject", json={"note": "off"}, headers=headers)
+    filed = delegation.review_authority()["proposals"][0]["proposal_id"]
+    assert delegation.review_authority()["filed"] == 0
+    r = client.post(f"/api/review/{filed}/reject", json={"note": "keep it"}, headers=headers)
+    assert r.status_code == 200, r.text
+    assert delegation.review_authority()["filed"] == 0
+
+
 def test_authority_half_life(client, fresh_db):
     from app.services.delegation import set_authority
     from app.services.insights import run_findings

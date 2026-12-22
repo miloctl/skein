@@ -425,11 +425,8 @@ def test_concurrent_machine_claims_cannot_overwrite_each_other(fresh_db):
 def test_concurrent_replica_boots_reserve_content_identities_once(fresh_db):
     """Two replicas starting together must both survive startup.
 
-    reserve_content_identities runs in the lifespan, and both replicas read
-    "this name is absent" before either inserts. Measured with a plain
-    INSERT: three of four boots died of UniqueViolation inside the lifespan,
-    which is a crash-loop on the multi-replica deployment the PostgreSQL move
-    exists to allow."""
+    The identity locks and the ON CONFLICT insert each prevent the race, so
+    this fails only when both are gone."""
     import threading
 
     from app.services import users
@@ -563,3 +560,53 @@ def test_deactivation_keeps_personal_mcp_rows_through_the_grace(fresh_db, monkey
     assert [row["name"] for row in mcp_servers.list_for("ava")] == ["notes"]
     users.set_active("ava", True, actor="ops")
     assert [row["name"] for row in mcp_servers.list_for("ava")] == ["notes"]
+
+
+def test_a_merge_folds_rows_both_halves_hold(fresh_db):
+    """Two rows for one person usually hold the same things. Each table here
+    is unique per person, so an unfolded pair fails the whole merge."""
+    from app.services import chat_threads, delegation, notifications, users
+
+    for name in ("mira", "mira-w"):
+        users.ensure_user(name)
+        chat_threads.create_folder(name, "Pricing")
+    notifications.notify("team", "Office closed Friday", tier="digest", link="/")
+    note = fresh_db.query_one("SELECT id FROM notifications WHERE \"user\" = 'team'")["id"]
+    for name in ("mira", "mira-w"):
+        notifications.mark_read(name, note)
+    users.rename_user("mira-w", "mira", actor="system", expected_merge=True, consented=True)
+    assert chat_threads.list_folders("mira") == ["Pricing"]
+    reads = fresh_db.query('SELECT "user" FROM notification_reads')
+    assert [r["user"] for r in reads] == ["mira"]
+
+    for name, level in (("scout", "forbidden"), ("scout-b", "notify")):
+        users.ensure_user(name, kind="agent")
+        delegation.set_authority(name, "note", level, actor="mira")
+    users.rename_user("scout-b", "scout", actor="mira", expected_merge=True)
+    assert delegation.authority_level("scout", "note") == "forbidden"
+
+
+def test_a_second_deactivation_keeps_the_first_erase_date(fresh_db):
+    """The erase job counts from deactivated_at. A repeat that moved the
+    date would keep a departed person's private data for longer."""
+    from app.services import users
+
+    users.ensure_user("bo")
+    users.set_active("bo", False, actor="ops")
+    first = "2026-01-01T00:00:00+00:00"
+    fresh_db.execute("UPDATE users SET deactivated_at = ? WHERE name = 'bo'", (first,))
+    users.set_active("bo", False, actor="ops")
+    row = fresh_db.query_one("SELECT deactivated_at FROM users WHERE name = 'bo'")
+    assert row["deactivated_at"] == first
+
+
+def test_deactivation_drops_the_live_mcp_connections(fresh_db, monkeypatch):
+    """A connection holds the person's unsealed token."""
+    from app.agents import mcp_tools
+    from app.services import users
+
+    dropped: list[str] = []
+    monkeypatch.setattr(mcp_tools, "forget_owner", dropped.append)
+    users.ensure_user("bo")
+    users.set_active("bo", False, actor="ops")
+    assert dropped == ["bo"]
