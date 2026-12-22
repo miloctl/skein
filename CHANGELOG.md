@@ -37,6 +37,7 @@ keeps its existing `minimum_core` and needs no change.
 - The notice about a decision past its review-by date no longer goes to a decider who left the decision's crew. The notice quotes the title.
 - An edit of a blocker's owner now takes a name from the roster, as a new blocker does, and refuses any other. Before, a typo was stored, and the escalation notice reached nobody. The escalation sweep no longer deadlocks with a write that holds two of the same tasks.
 - The event list reads `from_date` as a day or a time on the team's clock, for `GET /api/events` and the `list_events` agent tool. Before, it compared the value with UTC, so a list from today lost the early morning east of UTC and showed the evening before west of it.
+- The close panel no longer promises a lesson when an engagement was closed before, or when a lesson for it already waits in Approvals. In each case with no lesson, it states only that closing drafts none. Before, it gave "not workspace-wide" as the reason every time.
 
 ### Operations
 

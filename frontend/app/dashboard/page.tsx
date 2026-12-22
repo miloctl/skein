@@ -1128,7 +1128,7 @@ export default function Dashboard() {
                       <span className="mt-0.5 block text-ink-3">
                         {planDiff.drafts_lesson
                           ? "Closing drafts a lesson from this, for somebody to approve on Review. Editing the playbook file stays a human job."
-                          : "This engagement is not workspace-wide, so closing drafts no lesson."}
+                          : "Closing drafts no lesson from this."}
                       </span>
                     </span>
                   ) : null}

@@ -388,8 +388,12 @@ def test_reopening_and_closing_again_files_one_lesson(client):
     )
     engagements.update_engagement(eid, status="closed", conclusion="partial", actor="ava")
     engagements.update_engagement(eid, status="active", actor="ava")
+    # Settled, so only the first close stops the second draft.
+    [draft] = [p for p in review.list_changes("pending") if p["entity"] == "lesson"]
+    review.reject_change(draft["id"], "known", actor="ava")
+    assert playbooks.close_out_diff(eid)["drafts_lesson"] is False
     engagements.update_engagement(eid, status="closed", conclusion="partial", actor="ava")
-    assert len([p for p in review.list_changes("pending") if p["entity"] == "lesson"]) == 1
+    assert not [p for p in review.list_changes("pending") if p["entity"] == "lesson"]
 
 
 def test_a_close_drafts_nothing_beside_a_lesson_that_already_waits(client):
@@ -409,6 +413,7 @@ def test_a_close_drafts_nothing_beside_a_lesson_that_already_waits(client):
         },
         actor="scout",
     )["id"]
+    assert playbooks.close_out_diff(eid)["drafts_lesson"] is False
     engagements.update_engagement(eid, status="closed", conclusion="partial", actor="ava")
     pending = [p["id"] for p in review.list_changes("pending") if p["entity"] == "lesson"]
     assert pending == [waiting]

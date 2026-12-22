@@ -568,7 +568,7 @@ def close_out_diff(
     # {} means that there was no playbook.
     efrag, ep = scope.visible_filter(viewer, "engagements")
     eng = db.query_one(
-        f"SELECT visibility, project_class FROM engagements WHERE id = ? AND {efrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
+        f"SELECT visibility, project_class, closed_at FROM engagements WHERE id = ? AND {efrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
         (engagement_id, *ep),
     )
     if not eng:
@@ -688,11 +688,28 @@ def close_out_diff(
         "added_tasks": added,
         "skipped_rituals": skipped_rituals,
     }
-    # Two conditions for a draft: engagements._playbook_lesson files for the
-    # workspace tier alone, and _variance_lesson can have nothing to fix. The
-    # name does not change whether a lesson exists.
-    diff["drafts_lesson"] = eng_tier == scope.WORKSPACE and bool(_variance_lesson(diff, "x")[0])
+    # The conditions of engagements._playbook_lesson, or the close panel
+    # promises a lesson that nobody files. The name does not change whether a
+    # lesson exists.
+    diff["drafts_lesson"] = (
+        eng_tier == scope.WORKSPACE
+        and not eng["closed_at"]
+        and bool(_variance_lesson(diff, "x")[0])
+        and not lesson_waits(engagement_id)
+    )
     return diff
+
+
+def lesson_waits(engagement_id: int) -> bool:
+    """Whether a lesson for this engagement is pending, whoever proposed it."""
+    return (
+        db.query_one(
+            "SELECT 1 FROM pending_changes WHERE entity = 'lesson' AND status = 'pending'"
+            " AND payload LIKE ?",
+            (f'%"engagement_id": {engagement_id},%',),
+        )
+        is not None
+    )
 
 
 def _listing(items: list[str], show: int = 3) -> str:

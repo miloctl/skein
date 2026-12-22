@@ -403,13 +403,7 @@ def _playbook_lesson_locked(engagement_id: int, *, actor: str) -> int:
     lesson, recommendation = playbooks._variance_lesson(diff, eng["name"])
     if not lesson:
         return 0
-    # One draft for each engagement. A pending lesson that someone else
-    # proposed for it counts too.
-    if db.query_one(
-        "SELECT id FROM pending_changes WHERE entity = 'lesson' AND status = 'pending'"
-        " AND payload LIKE ?",
-        (f'%"engagement_id": {engagement_id},%',),
-    ):
+    if playbooks.lesson_waits(engagement_id):
         return 0
     prop = review.propose_change(
         "lesson",
