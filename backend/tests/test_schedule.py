@@ -285,6 +285,31 @@ def test_an_event_year_outside_four_digits_is_refused_so_the_list_keeps_answerin
     assert client.get("/api/events").status_code == 200
 
 
+@pytest.mark.parametrize(
+    ("zone", "in_day", "before"),
+    [
+        ("America/Los_Angeles", "2026-10-01T00:30", "2026-09-30T18:00"),
+        ("Asia/Tokyo", "2026-10-01T08:00", "2026-09-30T23:30"),
+    ],
+)
+def test_from_date_is_a_day_on_the_teams_clock(fresh_db, monkeypatch, zone, in_day, before):
+    """starts_at is UTC. Compared with the date as text, a list from 1 October
+    loses that morning east of UTC, and shows the evening before west of it."""
+    from app.services import schedule
+
+    _team_zone(monkeypatch, zone)
+    for title, start in (
+        ("in", in_day),
+        ("before", before),
+        ("all day", "2026-10-01"),
+        ("day before", "2026-09-30"),
+    ):
+        schedule.schedule_event(title, start, actor="ava")
+    assert {e["title"] for e in schedule.list_events("2026-10-01")} == {"in", "all day"}
+    # A time is on the team's clock too, as in starts_at.
+    assert [e["title"] for e in schedule.list_events(in_day)] == ["in"]
+
+
 def test_a_bad_time_part_on_from_date_is_refused(fresh_db):
     """The prefix check accepted any tail: "2026-10-01T99" compared as a
     string and answered [] as if nothing was planned."""

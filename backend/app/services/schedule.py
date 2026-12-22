@@ -362,9 +362,15 @@ def list_events(
             ) from exc
     frag, vp = scope.visible_filter(viewer, "events")
     if from_date:
+        # starts_at is UTC with a time, and the team's own date without one.
+        start = _canon("from_date", from_date)
+        if len(start) == 10:
+            start = db.local_event_window(date.fromisoformat(start))[0]
         rows = db.query(
-            f"SELECT * FROM events WHERE starts_at >= ? AND {frag} ORDER BY starts_at LIMIT ?",  # noqa: S608 - scope.visible_filter emits only bound marks
-            (from_date, *vp, limit),
+            f"SELECT * FROM events WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
+            " AND starts_at >= CASE WHEN length(starts_at) > 10 THEN ? ELSE ? END"
+            " ORDER BY starts_at LIMIT ?",
+            (*vp, start, from_date, limit),
         )
     else:
         rows = db.query(

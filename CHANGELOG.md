@@ -36,6 +36,7 @@ keeps its existing `minimum_core` and needs no change.
 - A second exec readout on the same day keeps its "What changed since" section. Before, it compared itself with the first one, which it replaces, and the section disappeared.
 - The notice about a decision past its review-by date no longer goes to a decider who left the decision's crew. The notice quotes the title.
 - An edit of a blocker's owner now takes a name from the roster, as a new blocker does, and refuses any other. Before, a typo was stored, and the escalation notice reached nobody. The escalation sweep no longer deadlocks with a write that holds two of the same tasks.
+- The event list reads `from_date` as a day or a time on the team's clock, for `GET /api/events` and the `list_events` agent tool. Before, it compared the value with UTC, so a list from today lost the early morning east of UTC and showed the evening before west of it.
 
 ### Operations
 
