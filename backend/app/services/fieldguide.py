@@ -41,8 +41,8 @@ def _act(user: str, action: str, like: str = "") -> bool:
 
 
 def _guided_first_week_predates(user: str, since: str) -> bool:
-    # Only evidence from before the card shipped is a backfill. A blanket silent
-    # mark also suppresses the one-time notice for every person who finishes now.
+    # Silent only for evidence from before the card shipped: a blanket mark
+    # hides the notice from everyone who finishes now.
     cutoff = db.local_midnight_utc(date.fromisoformat(since))
     viewer = scope.Viewer.for_actor(user)
     standup_visible, standup_params = scope.visible_filter(viewer, "standups")
@@ -55,10 +55,8 @@ def _guided_first_week_predates(user: str, since: str) -> bool:
     )
 
 
-# id -> first-use test. None = tied only via mark() (read-only features write
-# nothing to detect against). Detail-string predicates are pinned by tests in
-# test_fieldguide.py - if a service changes its activity wording, the test
-# breaks loudly instead of the knot silently going untieable.
+# id -> first-use test. None = tied only by mark(). tests/test_fieldguide.py
+# pins the activity wordings these match.
 PREDICATES: dict[str, Callable[[str], bool] | None] = {
     "capture": lambda u: _act(u, "capture"),
     "standup": lambda u: _has("SELECT 1 FROM standups WHERE author = ?", (u,)),
@@ -67,9 +65,7 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
     ),
     "first_watch": None,
     "todays_three": None,
-    # trailing % : update_task's detail carries a channel suffix when a machine
-    # wrote it (work.py's `note`), and an anchored pattern would silently stop
-    # tying the day any human-actor caller passes one
+    # Trailing %: update_task's detail can carry a suffix (work.py's `note`).
     "task_done": lambda u: _act(u, "complete_task") or _act(u, "update_task", "#% done%"),
     "task_peek": None,
     "threads": lambda u: _has("SELECT 1 FROM comments WHERE created_by = ?", (u,)),
@@ -84,25 +80,17 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
         "SELECT 1 FROM notes WHERE (author = ? OR created_by = ?) AND topic LIKE 'convention%'",
         (u, u),
     ),
-    # tied by the Notes page's own mark route: authoring a note proves
-    # nothing, because every plain capture writes one and already ties
-    # `capture`, so the card that announces the page would never be shown
+    # Tied by the page's own mark route: a plain capture writes a note too.
     "notes": None,
-    # tied by the Calendar page's own mark route, for the reason `notes` is:
-    # scheduling an event proves nothing, because the agent tools and every
-    # playbook ritual write events without the page
+    # The same: agent tools and playbooks write events without the page.
     "calendar": None,
-    # tied by the board read's mark (routes/api.py::get_task_board): a move is
-    # a plain task PATCH, and the ledger cannot tell which page sent it
+    # Tied by get_task_board: the ledger cannot tell which page sent a move.
     "board": None,
     "routine": lambda u: _act(u, "create_routine"),
-    # a repository file leaves no row: the tier=workspace read that only
-    # `skein context --write` sends marks it (routes/api.py::get_context_pack)
+    # Only `skein context --write` sends tier, and get_context_pack marks it.
     "repo_pack": None,
-    # a row the person wrote that names its meeting, from pasted notes or a
-    # link in the meeting panel. created_by, so an agent's approved create,
-    # which the review applies as the agent (review.approve_change), does
-    # not tie it for the person who asked
+    # created_by, so an agent's approved create does not tie it for the person
+    # who asked (review.approve_change applies as the agent).
     "meeting_links": lambda u: _has(
         " UNION ALL ".join(
             f"SELECT 1 FROM {table} WHERE created_by = ? AND event_id IS NOT NULL"  # noqa: S608 - tables from schedule.LINKED
@@ -112,8 +100,7 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
     ),
     "search": None,
     "browser_signin": lambda u: _act(u, "create_browser_session"),
-    # a theme write is not activity-logged (users.py: a slider drag would
-    # flood the ledger), so the row itself is the evidence
+    # set_theme writes no activity row, so the profile row is the evidence.
     "theme": lambda u: _has("SELECT 1 FROM users WHERE name = ? AND theme <> ''", (u,)),
     "timeaway": lambda u: _act(u, "add_absence"),
     "intake": lambda u: _has(
@@ -121,16 +108,12 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
     ),
     "promise": lambda u: _has("SELECT 1 FROM promises WHERE created_by = ?", (u,)),
     "growth": lambda u: _act(u, "set_growth_interests"),
-    # a chat_threads row means a message reached POST /api/chat, which claims
-    # the id before anything else runs (chat_threads.claim_thread) - so a turn
-    # that dies after the claim ties this too. Still the right probe:
-    # tool_usage's 'chat' surface would tie on merely opening the page.
+    # A row means a message reached POST /api/chat (chat_threads.claim_thread).
+    # tool_usage's `chat` surface ties on a page load.
     "chat": lambda u: _has("SELECT 1 FROM chat_threads WHERE owner = ?", (u,)),
-    # A saved thread proves no older-page use. routes/chat.py marks only a
-    # successful nonempty page with a before cursor, never an initial read.
+    # routes/chat.py marks a nonempty page with a `before` cursor.
     "chat_history": None,
-    # A search is a read that leaves no row. routes/chat.py marks it only when
-    # a search returned a result.
+    # routes/chat.py marks a search that returned a result.
     "chat_search": None,
     "shared_chat": lambda u: _has(
         "SELECT 1 FROM chat_members member JOIN chat_threads thread"
@@ -138,19 +121,13 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
         " WHERE member.person = ? AND thread.kind = 'shared'",
         (u,),
     ),
-    # Both features are reads. Their routes mark first use because no existing
-    # record can distinguish opening page help or speaking to this persona.
+    # Both leave no record of their own, so their routes mark them.
     "page_help": None,
     "bosun": None,
-    # one row per flock turn, written when the turn closes - a cancelled turn
-    # ties it too, which is right: the person called a flock and it flew
     "flocks": lambda u: _has('SELECT 1 FROM flock_traces WHERE "user" = ?', (u,)),
-    # tied by the chat route when a capture-prefixed turn actually writes -
-    # the write lands under the AGENT's name, so no actor predicate can find it
+    # routes/chat.py marks it: the write carries the AGENT's name.
     "chat_capture": None,
-    # tied by the chat route when a consulted specialist actually spoke. No
-    # query works: a consult's spend is a usage_log row under the specialist's
-    # slug, and `/as` writes exactly the same row
+    # routes/chat.py marks it: `/as` writes the same usage_log row.
     "consult": None,
     "activity_feed": None,  # read-only page - tied by mark() on the feed route
     "recent_summary_review": lambda u: _has(
@@ -166,16 +143,13 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
     "ingest": lambda u: _act(u, "ingest_notes"),
     "delegate": lambda u: _act(u, "delegate_task"),
     "mention": lambda u: _has("SELECT 1 FROM mention_log WHERE mentioned_by = ?", (u,)),
-    # never ties, and says so in knots.yaml (`ties: never`). A team-wide query
-    # would tie this card for people who never used it - the opposite of first
-    # use - and services/forge.py deliberately keeps the pusher out of the
-    # ledger, so there is no honest per-person signal to key on either.
+    # Never ties (knots.yaml `ties: never`): services/forge.py names no pusher,
+    # and a team-wide query ties people who never used it.
     "forge": None,
     "remote-tools": lambda u: _has(
         "SELECT 1 FROM mcp_servers WHERE scope = 'personal' AND owner = ?", (u,)
     ),
-    # reviewed_override=0 on a task_completion verdict means the reviewer WAS
-    # the sponsor at verdict time - the loop closed the designed way
+    # reviewed_override = 0: the reviewer was the sponsor.
     "sponsor_verdict": lambda u: _has(
         "SELECT 1 FROM pending_changes WHERE entity = 'task_completion' AND reviewed_by = ?"
         " AND status IN ('approved', 'rejected') AND reviewed_override = 0",
@@ -185,40 +159,32 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
         "SELECT 1 FROM standups WHERE author = ? AND TRIM(blockers) != ''", (u,)
     ),
     "finding_converted": lambda u: _act(u, "disposition_finding", "% converted"),
-    # terminal statuses only - update_promise also logs an open→open no-op
+    # Terminal only: update_promise also logs an open -> open edit.
     "settle": lambda u: any(
         _act(u, "update_promise", f"#% {s}") for s in ("kept", "missed", "withdrawn")
     ),
     "resolve_blocker": lambda u: _act(u, "resolve_blocker"),
-    # task_id: capture and standups never set it, and an agent's blocker names
-    # the agent, so a person's blocker filed against a task (the task panel's
-    # form, or a REST or command client that sends task_id) ties this card
+    # task_id: capture and standups never set it.
     "task_blocker": lambda u: _has(
         "SELECT 1 FROM blockers WHERE created_by = ? AND task_id IS NOT NULL", (u,)
     ),
     "close_engagement": lambda u: _act(u, "update_engagement", "#% closed"),
-    # the brief is a READ, and reads leave no ledger row - but the reader who
-    # got there followed a link somebody had to make, so the honest signal is
-    # the engagement existing at all under their name
+    # A read leaves no row, so the engagement under their name is the signal.
     "engagement_brief": lambda u: _has(
         "SELECT 1 FROM engagements WHERE created_by = ? OR lead = ?", (u, u)
     ),
-    # the queue is a read too. Acting on one of its rows is not: a disposition,
-    # a reconfirm or a resolve are all writes this person made after reading it
+    # A read too. These are the writes a person makes from it.
     "needs_a_call": lambda u: (
         _act(u, "disposition_finding")
         or _act(u, "reconfirm_decision")
         or _act(u, "resolve_blocker")
     ),
-    # a read with no write at all, and no honest per-person signal - the panel
-    # records nothing. Named here rather than omitted, because an absent key
-    # fails the registry test and a None says the decision was made.
+    # A read: its route marks it.
     "provenance": None,
     "project_memory": lambda u: _has(
         "SELECT 1 FROM memories WHERE created_by = ? AND engagement_id IS NOT NULL", (u,)
     ),
-    # a memory proposal filed under the person's own name: a share, a
-    # `/remember team:`, or an engagement memory (an agent's logs as the agent)
+    # The person's own proposal: an agent's logs as the agent.
     "team_memory": lambda u: _act(u, "propose_change", "% create memory"),
     "share_record": lambda u: (
         _act(u, "share_with_team") or _act(u, "share_absence") or _act(u, "share_growth_interests")
@@ -226,12 +192,10 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
     "one_on_one_pairing": lambda u: _act(u, "propose_pairing") or _act(u, "accept_pairing"),
     "chat_attachment": lambda u: _act(u, "upload_file"),
     "my_data": lambda u: _act(u, "export_my_data") or _act(u, "delete_private_record"),
-    # mark-only: the document write is signed by the AGENT, so the ledger
-    # carries no per-person row. routes/api.py::get_artifact marks it when
-    # a person opens a document on Reports.
+    # The AGENT signs the write. get_artifact marks it when a person opens the
+    # document.
     "agent_document": None,
-    # an agent's write logs the agent as actor, so only a person's own
-    # document, save or restore ties this card
+    # An agent's write logs the agent, so only a person's own ties this.
     "document_revisions": lambda u: (
         _act(u, "create_document") or _act(u, "edit_document") or _act(u, "restore_document")
     ),
@@ -250,14 +214,11 @@ PREDICATES: dict[str, Callable[[str], bool] | None] = {
     "reasoning_level": lambda u: _act(u, "set_reasoning_level"),
     "agent_pause": lambda u: _act(u, "set_agent_automation"),
     "playbook_closeout": lambda u: _act(u, "playbook_closeout"),
-    # only the MANUAL backup logs an actor (services/admin.py::backup) -
-    # the 03:00 scheduled run must not tie this for anybody
+    # The scheduled run passes no actor, so only a manual backup ties this.
     "backup": lambda u: _act(u, "backup"),
-    # the ledger row, not the allocations table: a deleted allocation takes
-    # its created_by with it, and the tie is about having used the control
+    # The ledger row: a deleted allocation takes its created_by with it.
     "allocate": lambda u: _act(u, "allocate"),
-    # trailing % like task_done: update_task's detail carries a channel
-    # suffix when a machine wrote it (work.py's `note`)
+    # Trailing %, as in task_done.
     "void_task": lambda u: _act(u, "update_task", "#% void%"),
 }
 
@@ -288,16 +249,13 @@ def registry() -> list[dict]:
         ties = k.get("ties", "predicate")
         if ties not in ("predicate", "mark", "never"):
             raise ValueError(f"knot '{kid}' has unknown ties '{ties}'")
-        # a card with no predicate must say how it DOES tie, or it becomes an
-        # unsatisfiable nag: unadopted() would report it forever and the
-        # weekly suggestion would keep offering it to everyone
+        # Or unadopted() reports it forever, and every week can suggest it.
         if PREDICATES[kid] is None and ties == "predicate":
             raise ValueError(
                 f"knot '{kid}' has no predicate, so it must declare ties:"
                 " 'mark' (a route calls fieldguide.mark) or 'never'"
             )
-        # and the reverse: `ties: never` on a card that HAS a predicate would
-        # quietly hide a real feature from the zero-adoption sweep
+        # Or a real feature leaves the zero-adoption sweep.
         if PREDICATES[kid] is not None and ties != "predicate":
             raise ValueError(f"knot '{kid}' has a predicate, so ties must be 'predicate'")
         for field in ("feature", "knot", "pitch", "how", "link", "since"):
@@ -312,9 +270,7 @@ def registry() -> list[dict]:
         ):
             raise ValueError(f"knot '{kid}' link must be an in-app path")
         db.validate_date("since", str(k["since"]), allow_clear=False)
-        # suggestion exclusion keys on role, grouping keys on set - a card
-        # with one but not the other would be pushed as a weekly suggestion
-        # despite sitting behind the manager toggle
+        # Suggestions exclude by role, the page groups by set.
         if (k["set"] == "manager") != (k.get("role") == "manager"):
             raise ValueError(f"knot '{kid}': set 'manager' and role 'manager' must travel together")
     orphans = set(PREDICATES) - seen
@@ -390,12 +346,9 @@ def _tied(person: str) -> dict[str, dict]:
     }
 
 
-# hint() rides My Day and the nav menu, so detect() would otherwise run on
-# nearly every page load - 1-2 queries per untied knot, some LIKE scans over
-# activity. Within the TTL, hint() reuses the last sweep's rows; guide() and
-# unadopted() always sweep, so the guide page itself is never stale.
-# Process-local like ratelimit; the conftest autouse reset clears it so a
-# sweep against one test's database cannot suppress the next test's.
+# hint() runs on nearly every page load, so within the TTL it reuses the last
+# sweep. guide() and unadopted() always sweep. Process-local, and the conftest
+# reset clears it between test databases.
 DETECT_TTL_SECONDS = 15 * 60
 _last_detect: dict[str, float] = {}
 
@@ -420,8 +373,7 @@ def detect(person: str) -> int:
         try:
             hit = pred(person)
         except Exception:
-            # a predicate broken by schema drift must be loud in logs but
-            # must not take the guide (or the findings run) down with it
+            # One broken predicate must not stop the guide or the findings run.
             log.exception("field-guide predicate %s crashed", k["id"])
             continue
         if hit:
@@ -434,8 +386,7 @@ def detect(person: str) -> int:
                 " ON CONFLICT DO NOTHING",
                 (person, k["id"], 1 if seeding or silent else 0, db.now()),
             )
-    # stamped at the END: a sweep that raised above must not buy hint() 15
-    # minutes of silence on the strength of a sweep that never ran
+    # Last: a sweep that raised must not silence hint() for 15 minutes.
     _last_detect[person] = time.monotonic()
     return n
 
@@ -443,21 +394,16 @@ def detect(person: str) -> int:
 def mark(person: str, knot: str) -> None:
     """Direct tie for read-only features (search, /ask) - fire-and-forget,
     must never break the request it rides on."""
-    # savepoint INSIDE the suppress: mark() runs within a caller's ambient
-    # transaction (routes/api.py marks during a read_transaction), and a failed
-    # statement aborts the whole transaction - suppressing the error without
-    # rolling back to a savepoint kills every statement the caller runs after
-    # this one (CLAUDE.md).
+    # The savepoint is inside the suppress: a hidden database error aborts the
+    # caller's transaction without one.
     with contextlib.suppress(Exception), db.savepoint():
-        # FIRST: the tied-row read decides whether this mark is the silent seed.
-        # Without the person lock, two first marks can both classify themselves
-        # as old history and neither reaches the newly-tied strip.
+        # FIRST: the tied-row read decides the silent seed, and two first marks
+        # without the lock both read "none".
         db.name_lock(db.LOCK_FIELD_GUIDE, person)
         cards = {card["id"]: card for card in registry()}
         card = cards.get(knot)
         if card is None or card.get("ties", "predicate") != "mark":
-            # A route typo or a client-selected predicate id must not mint false
-            # progress that detect() would never have found for this person.
+            # Only a `mark` card: a route typo must not mint progress.
             log.debug("mark() called with non-mark knot %r", knot)
             return
         if not _is_active_human(person):
@@ -466,9 +412,7 @@ def mark(person: str, knot: str) -> None:
             "SELECT 1 FROM feature_unlocks WHERE person = ? AND kind = 'tied'", (person,)
         )
         if not has_unlock:
-            # Materialize old predicate evidence before this direct mark decides
-            # whether the person is a silent seed; otherwise old work appears new
-            # on the next guide read.
+            # Old evidence first, or it shows as new on the next guide read.
             detect(person)
             has_unlock = _has(
                 "SELECT 1 FROM feature_unlocks WHERE person = ? AND kind = 'tied'", (person,)
@@ -526,7 +470,6 @@ def _suggestion(cards: list[dict], tied: set[str], dismissed: set[str]) -> dict 
         if k["id"] not in tied
         and k["id"] not in dismissed
         and k.get("role") != "manager"
-        # a card that never ties would be offered every week forever
         and k.get("ties") != "never"
     ]
     if not candidates:
@@ -554,8 +497,7 @@ def hint(person: str) -> dict:
     ids = {k["id"] for k in cards}
     return {
         "suggestion": _suggestion(cards, set(tied), dismissed),
-        # intersect with the registry - a retired card must not leave a
-        # veteran at "27 of 26 tied"
+        # A retired card must not count.
         "tied_count": len(set(tied) & ids),
         "total": _tieable(cards),
     }
@@ -581,16 +523,13 @@ def guide(person: str) -> dict:
             "link": k["link"],
             "role": k.get("role", ""),
             "tied": t is not None,
-            # local_day: first_at is a UTC timestamp, and this date is read
-            # by the person who earned it. A [:10] slice is the UTC day, and
-            # buckets evening work under tomorrow for a team behind UTC.
+            # The team's day: [:10] is the UTC day.
             "tied_on": db.local_day(t["first_at"]) if t else "",
         }
         cards.append(card)
         if t and not t["seen"]:
             newly.append({"id": k["id"], "feature": k["feature"], "knot": k["knot"]})
-    # scoped to the rows just shown - an unlock landing mid-request (a
-    # concurrent mark() or the findings sweep) must not be swallowed unseen
+    # Only the rows just shown: an unlock that lands mid-request stays unseen.
     for n in newly:
         db.execute(
             "UPDATE feature_unlocks SET seen = 1 WHERE person = ? AND kind = 'tied' AND knot = ?",
@@ -600,11 +539,9 @@ def guide(person: str) -> dict:
         "cards": cards,
         "newly_tied": newly,
         "suggestion": _suggestion(registry_cards, set(tied), dismissed) if named else None,
-        # registry intersection - a retired card must not yield "27 of 26"
         "tied_count": len(set(tied) & {c["id"] for c in cards}),
         "total": _tieable(registry_cards),
-        # false = the roster hasn't met this name yet (or it's anonymous/agent)
-        # - the UI can explain the all-untied page instead of implying deficit
+        # False for a name the roster does not know, an agent or anonymous.
         "known": named,
     }
 
@@ -625,8 +562,6 @@ def unadopted(grace_days: int = UNADOPTED_GRACE_DAYS) -> list[dict]:
     for k in registry():
         if str(k["since"]) >= cutoff:
             continue
-        # a card that never ties has no adoption signal to report - listing it
-        # would print a zero-adoption nag every day that nobody can satisfy
         if k.get("ties") == "never":
             continue
         if not _has("SELECT 1 FROM feature_unlocks WHERE knot = ? AND kind = 'tied'", (k["id"],)):

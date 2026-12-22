@@ -38,9 +38,8 @@ def remember(
         ratelimit.check("memory", actor)
     with db.transaction():
         tier, crew = scope.resolve_write(visibility, crew_id, actor=actor)
-        # the engagement is resolved through the WRITER's filter, not trusted
-        # from the caller: a memory filed against an engagement somebody cannot
-        # read would be recalled into every conversation about it
+        # Through the writer's own filter: every conversation about the
+        # engagement recalls this memory.
         if engagement_id:
             efrag, ep = scope.visible_filter(scope.Viewer.for_actor(actor), "engagements")
             if not db.query_one(
@@ -68,9 +67,8 @@ def remember(
                 source_id[:80],
             ),
         )
-        # an addressed memory keeps its text out of the ledger whatever its
-        # tier: the ledger feeds every teammate's activity view for agent
-        # actors, and a ledger row can never be removed
+        # Ids only for an addressed memory, whatever its tier: teammates read
+        # the ledger, and a ledger row is permanent.
         db.log_activity(
             actor,
             "remember",
@@ -78,8 +76,7 @@ def remember(
         )
         index_record("memory", mid, topic or content[:60], content)
         if source_kind == "memory" and source_id.isdigit() and not user:
-            # an approved share (propose_team_memory) moves the sharer's own
-            # memory to the team: kept, their agent recalled the fact twice
+            # an approved share moves the sharer's own memory to the team
             from .search import deindex_record
 
             if db.execute_rowcount(
@@ -92,9 +89,8 @@ def remember(
 def get_memory(
     memory_id: int, viewer: scope.Viewer = scope.NOBODY, *, user: str = ""
 ) -> dict | None:
-    # Both recall axes apply: tools/memory.py puts this body into a proposal
-    # summary before the gate, so a tier-only check discloses another person's
-    # targeted workspace memory to the requesting agent.
+    # Both recall axes: tools/memory.py quotes this body in a proposal summary,
+    # so a tier check alone shows one person's memory to another.
     frag, vp = scope.visible_filter(viewer, "memories")
     return db.query_one(
         f"SELECT * FROM memories WHERE id = ? AND \"user\" IN (?, '') AND {frag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -111,27 +107,26 @@ def forget(memory_id: int, *, actor: str, origin: str = "human", requester: str 
     (services/erasure.py)."""
     from .search import deindex_record
 
-    # one transaction: a row delete that commits without its index delete
-    # leaves the memory's full content queryable through search
+    # one transaction: the forgotten text must not stay in search_index, where
+    # nothing deletes it later
     with db.transaction():
         row = db.query_one("SELECT * FROM memories WHERE id = ? FOR UPDATE", (memory_id,))
-        # The agent remains the ledger actor on approval. Ownership comes from
-        # the authenticated requester's name, never the reviewer or the payload
-        # (services/review.py supplies its stored requested_by).
+        # Ownership comes from the authenticated requester (services/review.py
+        # passes the stored requested_by), never from the reviewer or the
+        # payload.
         if not row or (row["user"] and row["user"] != (requester or actor)):
             raise scope.missing("memories", memory_id)
         scope.assert_editable("memories", row, actor, verb="forget")
         db.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
         deindex_record("memory", memory_id)
-        # Recording the body here copies the forgotten content into the immutable ledger.
+        # ids only: the ledger is permanent
         db.log_activity(actor, "forget", f"#{memory_id}")
     return {"id": memory_id, "deleted": True}
 
 
 RECALL_CANDIDATES = 200
-# GET /api/memories is the only surface that lists memories and offers to
-# delete one. recall()'s default of 10 left every older memory steering
-# conversations from a row nobody could reach.
+# GET /api/memories is the one surface that lists memories and offers to delete
+# one. A row past its limit steers prompts, and no person can reach it.
 BROWSE_LIMIT = 500
 
 
@@ -164,31 +159,24 @@ def recall(
       which is the whole reason the column exists.
     """
     frag, vp = scope.visible_filter(viewer, "memories")
-    # `user IN (?, '')`: an empty user is a memory addressed to the whole team,
-    # which every branch must keep returning. The predicate is unconditional:
-    # with no person (`user=""`, the unattended runner and any tool call with
-    # no requester) it narrows to the team-wide rows, where dropping it
-    # answered one caller out of everybody's targeted memories.
+    # Unconditional: with no person (the unattended runner) it narrows to the
+    # team's own rows. Without it that caller reads every person's memories.
     owner, op = (" AND \"user\" IN (?, '')", [user])
     if engagement_id is None:
         eng, ep2 = "", []
     elif engagement_id:
-        # NULL (the team's own) plus this engagement's, never another's
         eng, ep2 = " AND (engagement_id IS NULL OR engagement_id = ?)", [engagement_id]
     else:
         eng, ep2 = " AND engagement_id IS NULL", []
     if query:
         from .search import fallback_terms, search
 
-        # memory rows only, filtered in the search itself: taken from the top
-        # hits across every entity, 25 matching tasks left no memory at all.
-        # RECALL_CANDIDATES bounds the rows the owner and engagement filter
-        # below can still drop.
+        # Memory rows only, in the search itself, or matching tasks take every
+        # slot. The wide limit is for the rows that the owner and engagement
+        # filters drop below.
         hits = search(query, limit=RECALL_CANDIDATES, viewer=viewer, entity="memory", reader=user)
         if not hits:
-            # a reworded question ("renewal date for the vendor contract")
-            # never matches a memory as a phrase; the same any-word fallback
-            # /ask uses finds it by its words
+            # a reworded question matches by its words, never as a phrase
             words = fallback_terms(query)
             if words:
                 hits = search(
@@ -361,24 +349,17 @@ def propose_engagement_memory(
     if not eng:
         raise scope.missing("engagements", engagement_id)
     if eng["visibility"] == scope.PRIVATE:
-        # `review._governing_tier` resolves a create's readability from the
-        # payload's tier plus the table's author column (scope.CLASSIFIED).
-        # For `memories` that column is `user`, the person a memory is
-        # ADDRESSED TO rather than its writer, and this payload names no
-        # `user` - so a private proposal resolves to "nobody may read this",
-        # including the person who filed it. The row would sit pending forever
-        # with no surface able to approve or reject it.
+        # review._declared_tier takes the reader of a private memory from
+        # `user`, and this payload names none. Nobody could read the proposal,
+        # so nobody could settle it.
         raise ValueError(
-            # '"only you"', never the wire word `private`: docs/LEXICON.md
-            # gives exactly one surface permission to print a tier's stored
-            # value, and it is scope.resolve_write's malformed-field refusal.
-            # This sentence is the same shape scope.assert_readable_by uses.
+            # never the stored word `private` (docs/LEXICON.md, the three
+            # tiers)
             '"only you" means one reader, so no second person can review a'
             " memory filed against it. Move the engagement to a crew, or"
             " remember the fact for the team instead."
         )
     if eng["visibility"] == scope.CREW:
-        # only members read a crew row
         members = db.query("SELECT person FROM crew_members WHERE crew_id = ?", (eng["crew_id"],))
         _refuse_without_a_second_reviewer(
             [m["person"] for m in members],
@@ -398,23 +379,14 @@ def propose_engagement_memory(
             "engagement_id": engagement_id,
             "source_kind": "chat",
             "source_id": thread_id,
-            # the ENGAGEMENT's tier, threaded by hand - a parent-to-child
-            # crossing like the ones `scope.inherit` lists. Without the pair the
-            # proposal is workspace by default: `review._governing_tier` finds
-            # no parent row for a create, so every reader sees the summary and
-            # any of them may approve it, and `remember` then indexes the body
-            # for search at the workspace tier. A crew engagement's memory
-            # would reach the whole roster twice over.
+            # The engagement's tier, by hand. Without the pair every person can
+            # approve the proposal, and `remember` indexes the text for the
+            # whole roster.
             "visibility": eng["visibility"],
             "crew_id": eng["crew_id"] or 0,
         },
-        # scope.detail, and notify_team gated on the tier - the pair
-        # `delegation.submit_completion` uses, for the same reason. The summary
-        # is served by GET /api/review and by my_day's pending_reviews, and
-        # `propose_change` ALSO posts it to the 'team' notification feed, which
-        # carries no tier and reaches every roster member. Without both halves
-        # a crew engagement's NAME and eighty characters of its memory reached
-        # somebody who cannot read either.
+        # Both are second guards: propose_change sends no team notice for a
+        # crew row, and only the crew's readers list the proposal.
         summary=scope.detail(
             eng["visibility"],
             f"remember for engagement #{engagement_id}",

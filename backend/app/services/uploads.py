@@ -22,11 +22,9 @@ from PIL import Image, UnidentifiedImageError
 from .. import config, db
 from . import artifact_files, handoff
 
-# Exactly the formats strands' ContentBlock accepts (strands/types/media.py),
-# so nothing reaches a provider that the provider cannot parse. SVG is absent
-# ON PURPOSE and must stay absent: it carries script, and it is the one image
-# type that would put the exfiltration channel components/thread.tsx closes
-# back into a surface that renders it.
+# Exactly the formats strands' ContentBlock accepts (strands/types/media.py).
+# SVG must stay absent: it is the one image type that carries script and remote
+# links.
 DOCUMENTS = {
     "pdf": "application/pdf",
     "csv": "text/csv",
@@ -47,10 +45,8 @@ IMAGES = {
 # what a person types, mapped to the format name the model API uses
 ALIASES = {"jpg": "jpeg", "htm": "html", "markdown": "md", "text": "txt"}
 
-# A document a person attaches, not a report our own generator wrote, so this
-# is its own number rather than handoff.MAX_ARTIFACT_BYTES. The whole file is
-# held in memory twice on the way through (the request body, then the model
-# payload), and one worker serves the request.
+# Not handoff.MAX_ARTIFACT_BYTES: the whole file is in memory twice, as the
+# request body and as the model payload.
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 # Per person, across every upload they still own. Deleting is what frees it.
 QUOTA_BYTES = 100 * 1024 * 1024
@@ -100,9 +96,7 @@ def _verified_image_format(data: bytes, claimed: str) -> str:
     found = ALIASES.get(found, found)
     if found not in IMAGES:
         raise ValueError(f"an image must be one of {', '.join(sorted(IMAGES))}.")
-    # The NAME loses to the bytes, so `claimed` is deliberately unused past
-    # this point: a .png holding a gif is stored and served as a gif, and the
-    # extension a caller chose never decides the stored Content-Type.
+    # The bytes win: a .png that holds a gif is stored and served as a gif.
     return found
 
 
@@ -123,8 +117,7 @@ def save_upload(filename: str, data: bytes, *, owner: str) -> dict:
     """
     ext = _extension(filename)
     if ext not in IMAGES and ext not in DOCUMENTS:
-        # the rejected name is never echoed: it is caller-controlled text that
-        # would land in a log and in a teammate's error surface (CLAUDE.md)
+        # The rejected name is caller text, so it is never echoed.
         raise ValueError(
             "that file type cannot be attached. Attach one of: "
             f"{', '.join(sorted(DOCUMENTS) + sorted(IMAGES))}."
@@ -146,9 +139,8 @@ def save_upload(filename: str, data: bytes, *, owner: str) -> dict:
     root.mkdir(parents=True, exist_ok=True)
 
     with db.transaction():
-        # FIRST in the transaction, and before the quota read: the quota
-        # decides whether this insert happens, and a read holds nothing on its
-        # own, so two uploads racing each other both saw room and both took it.
+        # FIRST, before the quota read: two uploads that race otherwise both
+        # see room.
         db.name_lock(db.LOCK_UPLOAD, owner)
         used = used_bytes(owner)
         if used + len(data) > QUOTA_BYTES:
@@ -157,11 +149,9 @@ def save_upload(filename: str, data: bytes, *, owner: str) -> dict:
                 " Open Settings, then delete an attached file."
             )
         title = safe_title(filename)
-        # The row is inserted before the file exists, because the FILE IS
-        # NAMED AFTER THE ROW ID - a server-generated name is what makes a
-        # crafted filename unable to choose a path. The path column is filled
-        # in the same transaction, so a crash between the two rolls the row
-        # back rather than leaving one that points nowhere.
+        # The row first, because the file is named after its id: a crafted
+        # filename cannot choose a path. One transaction, so a crash leaves no
+        # row that points nowhere.
         aid = db.execute(
             "INSERT INTO artifacts (kind, title, path, created_by, created_at,"
             " visibility, mime, size) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -213,8 +203,7 @@ def _contained_path(row: dict) -> Path:
     try:
         path = Path(row["path"]).resolve()
     except ValueError as e:
-        # a NUL byte in the stored path - pathlib's own message would cross the
-        # API boundary as our error text
+        # pathlib's own message must not reach the caller.
         raise db.NotFound(f"no attached file #{row['id']}") from e
     if not path.is_relative_to(root):
         raise db.NotFound(f"no attached file #{row['id']}")
@@ -224,10 +213,8 @@ def _contained_path(row: dict) -> Path:
 def upload_bytes(row: dict) -> bytes:
     """The stored file, with the same containment the artifact reader applies."""
     path = _contained_path(row)
-    # Past the containment check it is OUR state, never something a caller
-    # sent, so it stays a 500 and shows up in the error rate - the same split
-    # handoff.read_artifact makes. is_file() is False for a FIFO as well as
-    # for an absent path, and read_bytes on a FIFO blocks this worker for good.
+    # Our state, so a 500 (handoff.read_artifact makes the same split).
+    # is_file(), not exists(): a read of a FIFO blocks this worker for good.
     if not path.is_file():
         raise handoff.ArtifactUnreadable(
             f"attached file #{row['id']} has no file on disk."
@@ -276,27 +263,20 @@ def delete_upload(artifact_id: int, owner: str) -> dict:
     and nothing an agent does needs it.
     """
     with db.transaction():
-        # the same lock save_upload takes, in the same order: this changes
-        # what used_bytes returns, so an upload racing a delete must not read
-        # the quota mid-change
+        # The lock save_upload takes: a delete changes what used_bytes returns.
         db.name_lock(db.LOCK_UPLOAD, owner)
         row = owned_upload(artifact_id, owner)
         path = _contained_path(row)
         db.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
-        # AFTER COMMIT: unlinking inside the transaction destroys the file for
-        # good if anything later in it raises, leaving the row restored and
-        # pointing at nothing. The row is the record, so the file goes only
-        # once the row's removal is final.
-        #
-        # It accepts a file that is already gone (a restored database beside an
-        # empty volume): that is exactly the row somebody needs to delete to
-        # free a stuck quota.
+        # AFTER COMMIT: a rollback otherwise restores a row whose file is gone.
+        # A file already missing is accepted, or that row holds its quota for
+        # good.
         artifact_files.delete_after_commit(path)
-        # A chat session holds the file as a pointer (agents/session_store.py),
-        # but the model's answers and a written summary can quote it, and
-        # neither names the file. So every session of the owner's own chats
-        # that points at it goes: the chat stays, and its next turn starts
-        # fresh. The pointer text is fixed, so the search is exact.
+        # The model's answers and a summary can quote the file without its
+        # name, so every session of the owner's solo chats that holds its
+        # pointer goes, and the chats stay. Only a text file leaves a pointer:
+        # a PDF or an image leaves its name alone
+        # (agents/session_store.py::_stored_block).
         db.execute(
             "DELETE FROM sessions WHERE session_id IN ("
             " SELECT DISTINCT m.session_id FROM session_messages m"

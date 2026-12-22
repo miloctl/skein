@@ -27,16 +27,12 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
     until = db.local_midnight_utc(today + timedelta(days=1))
     items: list[dict] = []
 
-    # Health that MOVED. `health_changes` compares against the most recent
-    # snapshot at or before `since`, so a colour that has been red all month
-    # is correctly silent here - it is not news, and the manager queue is
-    # where a standing condition belongs.
+    # Only moves. A color that stands still belongs to the manager queue
+    # (intervention.py).
     for moved in health_changes(engagement_health(viewer, as_of=today), start):
         worse = _WORSE.get((moved["from"] or "", moved["to"]))
-        # a FIRST score of green is not news. Every engagement is unscored
-        # until the daily snapshot job has run once, so without this the first
-        # brief on a fresh deployment is a list of every green engagement -
-        # the exact wall of already-true rows this surface exists to avoid.
+        # Every engagement is unscored before the first daily snapshot, so a
+        # first green is not news.
         if not moved["from"] and moved["to"] == "green":
             continue
         items.append(
@@ -59,8 +55,8 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
             }
         )
 
-    # Eligibility and subject deduplication precede the cap. Otherwise old or
-    # system findings can hide every eligible row while the preview says quiet.
+    # The filter and the dedupe come before the cap, or old and system findings
+    # hide the new ones and the summary still reads quiet.
     from .insights import ADOPTION_RULE
     from .intervention import _SYSTEM_AUDIENCE
 
@@ -69,9 +65,8 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
         " f.id, f.rule_id, f.subject, f.severity, f.message, f.created_at"
         " FROM findings f WHERE f.created_at >= ? AND f.created_at < ?"
         " AND NOT (f.rule_id = ANY(?))"
-        # By finding id, never by subject: resolved and converted do not
-        # suppress a re-fire (insights._suppressed), so a subject-wide
-        # exclusion here hides the row Insights lists.
+        # By finding id, not by subject: a resolved subject can fire again
+        # (insights._suppressed).
         " AND NOT EXISTS (SELECT 1 FROM finding_dispositions d WHERE d.finding_id = f.id)"
         " AND NOT EXISTS (SELECT 1 FROM findings old WHERE old.rule_id = f.rule_id"
         " AND old.subject = f.subject AND old.created_at < ?)"
@@ -84,10 +79,9 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
         " WHEN 'low' THEN 2 ELSE 3 END, created_at, id LIMIT ?",
         (*window, ADOPTION_RULE, FINDING_CAP + 1),
     )
-    # Unused field-guide cards fold into one row outside the cap. A new install
-    # files one finding for every unused card at once, and as separate rows they
-    # made the first week's summary incomplete, which cannot be marked reviewed.
-    # One finding per card means the field guide's size bounds this read.
+    # One row for all unused field-guide cards, outside the cap: a new install
+    # files one finding per card, and a truncated summary cannot be marked
+    # reviewed.
     adoption = db.query(
         "SELECT id, severity, subject FROM " + eligible + " WHERE rule_id = ?"  # noqa: S608 - fixed SQL, values bound
         " ORDER BY created_at, id",
@@ -128,8 +122,8 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
                 "rule_id": ADOPTION_RULE,
                 "severity": "low",
                 "direction": "new",
-                # The name keeps each line readable in chat /delta, which prints
-                # receipts alone. quoted() keeps refs from parsing it as a link.
+                # The feature name tells the receipts apart. quoted() keeps
+                # refs from parsing the name as a link.
                 "receipts": [
                     refs.receipt(
                         f"finding #{f['id']} ({f['severity']}):"
@@ -141,8 +135,8 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
             }
         )
 
-    # A promise crosses its due date at the next team midnight. Using start
-    # as the due-date floor drops promises that became overdue on the first day.
+    # A promise is overdue from the day after its due date, so the first day of
+    # the window needs the due date before it.
     for p in db.query(
         f"SELECT id, promise, to_whom, due_date FROM promises"  # noqa: S608 - module constant
         f" WHERE status = 'open' AND direction = 'given' AND {scope.WORKSPACE_ONLY}"
@@ -162,15 +156,10 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
             }
         )
 
-    # Work this reader sponsors that an agent finished asking about. The
-    # sponsor is notified once at submission; this is the standing answer to
-    # "is anything waiting on my verdict", which a dismissed notification
-    # otherwise took away for good.
     tfrag, tp = scope.visible_filter(viewer, "tasks", alias="t")
     for c in db.query(
-        # the task carries the tier and this quotes its TITLE, so the join side
-        # takes its own filter - being the sponsor is not the same fact as
-        # being able to read the row, and only one of them governs a title
+        # The task's own filter too: the row quotes its title, and a sponsor
+        # can lose the right to read it.
         "SELECT p.id, p.entity_id, t.title FROM pending_changes p"  # noqa: S608 - scope.visible_filter emits only bound marks
         f" JOIN tasks t ON t.id = p.entity_id AND {tfrag}"
         " WHERE p.entity = 'task_completion' AND p.status = 'pending'"
@@ -215,8 +204,8 @@ def brief(user: str, viewer: scope.Viewer = scope.NOBODY) -> dict:
 def acknowledge(user: str, snapshot: dict, snapshot_id: str, revision: int) -> dict:
     """Save only the authorized fingerprint, never a source timestamp or body."""
     if snapshot["truncated"]:
-        # ValueError, not Conflict: a refresh returns the same incomplete
-        # summary, so 409 names a retry that cannot succeed.
+        # Not a Conflict: a refresh returns the same incomplete summary, so a
+        # 409 names a retry that cannot succeed.
         raise ValueError(
             "The summary is incomplete. It cannot be marked reviewed."
             " Open Insights to work through the findings."
@@ -255,9 +244,7 @@ def acknowledge(user: str, snapshot: dict, snapshot_id: str, revision: int) -> d
     return {"snapshot_id": snapshot_id, "review_revision": revision + 1, "reviewed": True}
 
 
-# Which way a health move went. `None` for a first score: an engagement that
-# never had a colour did not get worse, and calling it worse would invent a
-# previous state the snapshot never held.
+# A first score is absent: it has no earlier color to be worse or better than.
 _WORSE = {
     ("green", "yellow"): True,
     ("green", "red"): True,

@@ -8,51 +8,40 @@ from .. import config, db
 from . import policy_context, scope
 from .scope import WORKSPACE_ONLY
 
-# a date, or a date-prefixed ISO timestamp - both compare correctly against
-# the stored starts_at strings
 DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ].*)?$")
 
 
 def _canon(label: str, value: str) -> str:
-    # normalize at write time: fromisoformat accepts space separators and
-    # offsets, but the ICS builder (and string comparisons) only survive
-    # the plain YYYY-MM-DDTHH:MM shape - store exactly that, in UTC
+    # Stored as YYYY-MM-DDTHH:MM in UTC: the ICS builder and every text
+    # comparison need that one shape.
     try:
         dt = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         raise ValueError(
             f"{label} must be an ISO timestamp (for example 2026-07-24T15:00)"
         ) from None
-    # Both bounds protect every READER, not only this write. strftime %Y does
-    # not zero-pad a year under 1000 on glibc, so a typo like 0026 stored as
-    # "26-10-20T15:00" - and db.local_wall refuses that in every list, so one
-    # row made GET /api/events answer 400 for everyone. astimezone overflows
-    # past year 9999, at this conversion in a zone west of UTC and at
-    # local_wall's in a zone east of it.
+    # A year under 1000 is stored unpadded, and one past 9999 overflows.
+    # db.local_wall then refuses the row, and every event list answers 400.
     if not 1000 <= dt.year <= 9000:
         raise ValueError(f"{label} must be in a year from 1000 to 9000")
     if len(value) == 10:
         return value  # date-only stays a date: an all-day VEVENT, not midnight
-    # no offset means the TEAM's clock: the calendar's datetime-local field,
-    # playbook rituals and the agent tools all send one. Stored as typed, it
-    # reads as UTC in every reader that converts (db.local_wall)
+    # No offset means the team's clock: the calendar form, the playbooks and
+    # the agent tools send local time.
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=config.TZ)
     return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
 
 
 def _check_span(starts_at: str, ends_at: str) -> None:
-    # an ICS client drops or misplaces an event whose DTEND precedes DTSTART,
-    # or whose start is a date and whose end is a time
+    # An ICS client drops or misplaces an event whose end precedes its start or
+    # is of the other kind.
     if ends_at and (len(ends_at) != len(starts_at) or ends_at <= starts_at):
         raise ValueError("ends_at must be after starts_at, and of the same kind (date or time)")
 
 
 def _check_engagement(engagement_id: int, actor: str, *, tier: str, crew_id: int | None) -> None:
-    # the same guard add_promise puts on its own engagement link: unchecked,
-    # a bad id raises IntegrityError (a 500 from a value the caller sent) and
-    # a readable-looking id lets an event attach to another crew's private
-    # engagement
+    # Filtered, so a hidden engagement reads like an absent one.
     efrag, ep = scope.visible_filter(scope.Viewer.for_actor(actor), "engagements")
     engagement = db.query_one(
         f"SELECT visibility, crew_id FROM engagements WHERE id = ? AND {efrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -60,9 +49,8 @@ def _check_engagement(engagement_id: int, actor: str, *, tier: str, crew_id: int
     )
     if engagement is None:
         raise ValueError(scope.missing_text("engagements", engagement_id))
-    # the rule a task keeps: every policy reader drops an event whose
-    # engagement it cannot read, so a narrower engagement hides the event from
-    # its own readers, and the rows linked to it stay wider than it
+    # Every policy reader drops an event whose engagement it cannot read, so a
+    # narrower engagement hides the event from its own readers.
     scope.assert_relationship_contains(
         engagement["visibility"], engagement["crew_id"], tier, crew_id, child_label="event"
     )
@@ -144,9 +132,8 @@ def update_event(
     from .search import index_record
 
     with db.transaction():
-        # FOR UPDATE first: the merged start/end check below reads the stored
-        # half, and a concurrent edit of the other half would pass both checks
-        # and store an end before its start
+        # Held before the read: the span check below uses the stored half of
+        # the times.
         row = db.query_one("SELECT * FROM events WHERE id = ? FOR UPDATE", (event_id,))
         if not row:
             raise scope.missing("events", event_id)
@@ -196,7 +183,7 @@ def update_event(
             new["title"],
             f"{new['description']} {new['attendees']} {new['starts_at']}",
         )
-        # field names only, never the text: the ledger outlives the event
+        # The field names only: the ledger outlives the event.
         db.log_activity(
             actor,
             "update_event",
@@ -205,11 +192,10 @@ def update_event(
     return {"id": event_id, "updated": list(fields)}
 
 
-# kind -> (table, title column): the kinds the capture grammar files
-# (services/capture.py::PATTERNS), which is what comes out of a meeting.
-# 044_event_links.sql gives each table its event_id. A kind added here needs that
-# column first, and sharing._PARENTS lists the tables again: without its
-# entry a row shares to the roster while its meeting stays narrower.
+# The kinds the capture grammar files (services/capture.py::PATTERNS). A new
+# kind needs the event_id column (044_event_links.sql) and an entry in
+# sharing._PARENTS, or its row shares to the roster while its meeting stays
+# narrower.
 LINKED = {
     "note": ("notes", "topic"),
     "task": ("tasks", "title"),
@@ -257,8 +243,8 @@ def link_item(event_id: int, kind: str, item_id: int, *, actor: str = "system") 
     """Record that an existing row came out of a meeting."""
     table = _linked_table(kind)
     with db.transaction():
-        # the event, then the row: review.approve_change holds a create's
-        # parents in that order, and the reverse order deadlocks against it
+        # The event, then the row: review.approve_change holds them in that
+        # order, and the reverse deadlocks with it.
         policy_context.hold_resource("event", event_id)
         row = db.query_one(f"SELECT * FROM {table} WHERE id = ? FOR UPDATE", (item_id,))  # noqa: S608 - table from LINKED
         if not row:
@@ -353,22 +339,18 @@ def list_events(
     from_date: str = "", limit: int = 50, viewer: scope.Viewer = scope.NOBODY
 ) -> list[dict]:
     if from_date:
-        # a string compare against a garbage value returns [], which reads as
-        # "no events" - a silent wrong answer. Every write path validates
-        # dates strictly, so this read must too. Shape alone is not enough:
-        # "9999-99-99" matches the pattern and is still not a date.
+        # A text comparison with a malformed value returns [], which reads as
+        # "no events".
         head = from_date[:10]
         if not DATE_PREFIX_RE.match(from_date):
             raise ValueError("from_date must be YYYY-MM-DD or an ISO timestamp")
         try:
             date.fromisoformat(head)
             if len(from_date) > 10:
-                # the pattern accepts any tail; "2026-10-01T99" compared as a
-                # string and answered [] as if nothing was planned
                 parsed = datetime.fromisoformat(from_date)
                 if parsed.tzinfo is not None:
-                    # compared as text against the naive stored form, an
-                    # offset sorted every same-day event out
+                    # The stored form carries no offset, and the comparison is
+                    # text.
                     raise ValueError(
                         "from_date must not carry a time zone offset. Give the team's local time."
                     )
@@ -402,17 +384,14 @@ def with_local(row: dict) -> dict:
     }
 
 
-# A six-week month grid. Every kind below costs one scoped query per call, and
-# a wider window is a report, not a calendar.
+# Six weeks, the largest month grid.
 CALENDAR_MAX_DAYS = 42
 # Per kind. The query asks for one row more, and a kind that returns it is
-# named in `truncated`: a grid that drops rows without saying so reads as
-# "nothing else is due".
+# named in `truncated`.
 CALENDAR_LIMIT = 500
 
-# An end that can be drawn: the same kind as the start and after it. Rows
-# written before schedule_event checked the end can hold neither (ics_feed
-# drops their DTEND for the same reason). NULL falls back to the start below.
+# Rows written before schedule_event checked the end can hold one before the
+# start or of the other kind. NULL falls back to the start.
 _DRAWN_END = (
     "(CASE WHEN length(ends_at) = length(starts_at) AND ends_at > starts_at THEN ends_at END)"
 )
@@ -455,10 +434,9 @@ def calendar_range(
     def permitted(entity: str, rows: list[dict]) -> list[dict]:
         return policy_context.filter_resource_rows(entity, rows, viewer, resource_filter)
 
-    # OVERLAP, not start-in-window: a meeting that began before the first day
-    # and runs into it belongs on the grid. A timed row compares against the
-    # team-day window in naive UTC; a date-only row compares as dates, and its
-    # end is exclusive, as DTEND;VALUE=DATE is in the ICS feed (RFC 5545).
+    # Overlap, not start-in-window: a meeting that runs into the range belongs
+    # on the grid. An all-day end is exclusive, as in the ICS feed (RFC 5545).
+    #
     # shortcut: `starts_at < ?` has no lower bound, so this reads every event
     # before the window end, if events reach six figures, add a span cap or a
     # range index.
@@ -473,9 +451,8 @@ def calendar_range(
     frag, vp = scope.visible_filter(viewer, "tasks")
     mine = " AND assignee = ?" if assignee else ""
     tasks = db.query(
-        # the link columns stay out: a task's milestone and engagement ids
-        # are redacted per reader elsewhere (work.redact_task_relationships),
-        # and a calendar needs none of them
+        # The link ids stay out: work.redact_task_relationships hides them per
+        # reader, and this read does not call it.
         "SELECT id, title, due_date, assignee, status, priority, visibility, crew_id"  # noqa: S608 - scope.visible_filter emits only bound marks
         f" FROM tasks WHERE status NOT IN ('done', 'void') AND due_date >= ? AND due_date <= ?"
         f" AND {frag}{mine} ORDER BY due_date, id LIMIT ?",
@@ -495,9 +472,9 @@ def calendar_range(
         " ORDER BY due_date, id LIMIT ?",
         (start, end, *vp, CALENDAR_LIMIT + 1),
     )
-    # Time away plans the future, so another person's window shows only from
-    # today on; a past one is judging them (docs/INSIGHTS.md, the
-    # anti-surveillance rule). Your own windows show at any date.
+    # Another person's past window judges them (docs/INSIGHTS.md, the
+    # anti-surveillance rule), so it shows only from today on. Your own shows
+    # at any date.
     today = db.today().isoformat()
     frag, vp = scope.visible_filter(viewer, "absences")
     readable = db.query(
@@ -506,10 +483,9 @@ def calendar_range(
         " ORDER BY starts_on, person LIMIT ?",
         (end, start, *vp, viewer.name, today, CALENDAR_LIMIT + 1),
     )
-    # A window the viewer cannot read but whose dates its owner shared: the
-    # same rows portfolio.capacity_ahead shows every signed-in user, masked
-    # the same way. The kind reads "away", and the note and the row id stay
-    # with the row's own tier.
+    # Windows the viewer cannot read but whose dates the owner shared, masked
+    # as portfolio.capacity_ahead masks them: the kind reads "away", and the
+    # note and the row id stay out.
     shared = capped(
         "time_away",
         db.query(
@@ -533,7 +509,6 @@ def calendar_range(
                 },
             )
         ]
-    # the two halves share one cap, the one every other kind has
     away = capped(
         "time_away",
         permitted("absence", capped("time_away", readable))
@@ -547,8 +522,8 @@ def calendar_range(
             for r in shared
         ],
     )
-    # capped BEFORE the policy filter: a kind whose query reached its LIMIT
-    # has rows past it, and a filter that then drops a few must not hide that
+    # Capped before the policy filter: a filter that drops a few rows must not
+    # hide that the query reached its LIMIT.
     return {
         "start": start,
         "end": end,
@@ -595,8 +570,8 @@ def get_event(event_id: int, viewer: scope.Viewer = scope.NOBODY) -> dict | None
 def cancel_event(event_id: int, *, actor: str = "system", origin: str = "human") -> dict:
     from .search import deindex_record
 
-    # one transaction: a row delete that commits without its index delete
-    # leaves the cancelled event citable by search and /ask
+    # One transaction, or the text of a cancelled event stays in the search
+    # index and in every backup.
     with db.transaction():
         row = db.query_one("SELECT * FROM events WHERE id = ?", (event_id,))
         if not row:
@@ -654,15 +629,14 @@ def _ics_dt_lines(prop: str, iso: str) -> list[str]:
     if re.fullmatch(r"\d{8}", value):
         return [f"{prop};VALUE=DATE:{value}"]
     if re.fullmatch(r"\d{8}T\d{6}", value):
-        # Z: stored times are UTC. Without it the time floats, and each
-        # calendar client shows it at that wall time in its own zone
+        # Z: without it the time floats, and each client shows it in its own
+        # zone.
         return [f"{prop}:{value}Z"]
     return []  # malformed stored timestamp: drop the property, not the feed
 
 
-# How far back the feed reaches. The table keeps every event, and an
-# unbounded ORDER BY starts_at LIMIT fills the feed with the oldest ones, so
-# new meetings stop appearing once the history is long.
+# Without a floor, the LIMIT fills the feed with the oldest events and new
+# meetings stop appearing.
 ICS_LOOKBACK_DAYS = 90
 
 
@@ -687,8 +661,7 @@ def ics_feed() -> str:
         start = _ics_dt_lines("DTSTART", e["starts_at"])
         if not start:
             continue
-        # rows written before the write path checked the end can still hold
-        # one before the start, or of the other kind: leave DTEND out
+        # The rows _DRAWN_END describes: leave DTEND out.
         end = e["ends_at"] or ""
         valid_end = len(end) == len(e["starts_at"]) and end > e["starts_at"]
         lines += [
@@ -728,10 +701,8 @@ def ics_feed() -> str:
             f"UID:promise-{c['id']}@skein",
             stamp,
             *start,
-            # the direction is in the WORD: a received promise on a calendar
-            # labelled "promised:" reads as the reader's own commitment, and
-            # this feed renders inside somebody's mail client beside real
-            # meetings
+            # The word carries the direction: in a mail client, "promised:" on
+            # a received promise reads as the reader's own.
             f"SUMMARY:{_ics_escape(('awaiting: ' if c['direction'] == 'received' else 'promised: ') + c['promise'][:80])}",
             "END:VEVENT",
         ]
@@ -739,14 +710,12 @@ def ics_feed() -> str:
     return "\r\n".join(_ics_fold(line) for line in lines) + "\r\n"
 
 
-# A meeting older than this with no outcome recorded is worth asking about.
-# Hours, not days: a morning meeting must be answerable the same afternoon,
-# while the room is still in memory.
+# Hours, not days: a morning meeting is asked about the same afternoon.
 OUTCOME_ASK_AFTER_HOURS = 4
-# how far back My Day looks for an unanswered meeting. Past this the ask is
-# archaeology (meetings_awaiting_outcome states why it needs a lower bound).
+# How far back My Day asks about a meeting.
 OUTCOME_ASK_LOOKBACK_DAYS = 7
-# How long a recurring meeting has to produce nothing before it is a finding.
+# Weeks without an outcome before a recurring meeting is a finding
+# (insights.py), and the least number of meetings that finding needs.
 OUTCOME_SILENT_WEEKS = 3
 
 
@@ -780,30 +749,15 @@ def meetings_awaiting_outcome(viewer: scope.Viewer = scope.NOBODY) -> list[dict]
     frag, vp = scope.visible_filter(viewer, "events")
     now = datetime.now(UTC)
     cutoff = (now - timedelta(hours=OUTCOME_ASK_AFTER_HOURS)).strftime("%Y-%m-%dT%H:%M")
-    # A date-only row sorts BEFORE every timestamp on its own day
-    # ('2026-08-09' < '2026-08-09T04:00'), so the four-hour guard does nothing
-    # for an all-day block: it enters the window at 04:00 UTC, during the day
-    # it covers. _canon keeps an all-day VEVENT date-only on purpose, so there
-    # is no start time to add four hours to.
-    #
-    # The predicate below asks TODAY OR LATER, not `!= today`. Equality alone
-    # compares a team-local date against a naive-UTC window, so in any zone
-    # west of about UTC-5 the UTC day rolls over while the local day has not -
-    # and tomorrow's all-day block enters the window for the last hours of
-    # every evening.
+    # A date-only row sorts before every timestamp of its own day, so an
+    # all-day block passes the cutoff during the day it covers. The predicate
+    # drops today OR LATER on the team's day, not only today: west of UTC the
+    # UTC day turns first, and tomorrow's block passes too.
     today_local = db.today().isoformat()
-    # A lower bound, or every meeting in the table's whole history lands on
-    # My Day - `outcome_status` defaults to 'pending' (001_baseline.sql) and
-    # nothing backfills it. A meeting nobody wrote up inside a week
-    # is not going to be written up now.
-    #
-    # `created_at <= starts_at` below drops the rows that were never a meeting
-    # anybody sat in. A playbook ritual is scheduled at a fixed hour on the
-    # kickoff DAY (playbooks/*.yaml `time:`), so instantiating one in the
-    # afternoon writes a 09:00 event in the past, and without this predicate
-    # the rule asks what came out of it. Writing a meeting down after the fact
-    # is the other case, and it needs no ask either: whoever types it in knows
-    # what it produced.
+    # The floor: outcome_status defaults to 'pending', so without it every past
+    # meeting lands on My Day. `created_at <= starts_at` drops an event written
+    # after its own start, such as a playbook ritual created the same
+    # afternoon.
     floor = (now - timedelta(days=OUTCOME_ASK_LOOKBACK_DAYS)).strftime("%Y-%m-%dT%H:%M")
     rows = db.query(
         f"SELECT * FROM events WHERE outcome_status = 'pending'"  # noqa: S608 - scope.visible_filter emits only bound marks

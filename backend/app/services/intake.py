@@ -24,11 +24,9 @@ def _can_read(row: dict, person: str) -> bool:
     return True
 
 
-# The same bound routes/api.py::IntakeIn declares, enforced HERE because this
-# is the only write path. Capture's `req:` prefix accepts 10,000 characters and
-# hands the whole body through as `detail`, past IntakeIn, so without this check
-# a captured request stores a row the REST door refuses to accept - the
-# create/edit asymmetry the bounded-input census exists to close
+# The bound that routes/api.py::IntakeIn declares, enforced here too: capture's
+# `req:` prefix accepts 10,000 characters and sends the whole body as `detail`,
+# past IntakeIn. A longer row is one that the REST door refuses
 # (tests/test_bounded_routes.py).
 DETAIL_LEN = 4000
 
@@ -55,7 +53,8 @@ def submit_request(
     if not title.strip():
         raise ValueError("request title is required")
     ts = db.now()
-    # inside the transaction: services/scope.py::resolve_write says why
+    # Inside the transaction, or the crew row lock that resolve_write takes
+    # ends before the insert.
     with db.transaction():
         tier, crew = scope.resolve_write(visibility, crew_id, actor=actor or requester)
         if event_id:
@@ -141,8 +140,8 @@ def score_request(
     if not current:
         raise scope.missing("intake_requests", request_id)
     scope.assert_editable("intake_requests", current, actor, verb="score")
-    # scoring must not be a back door out of a terminal disposition - a
-    # declined request re-entering triage could be accepted a second time
+    # Without this, a declined request that somebody scores returns to triage
+    # and can be accepted a second time.
     if current["status"] not in ("submitted", "scored"):
         raise ValueError(
             f"request #{request_id} is {current['status']} - dispositioned"
@@ -220,10 +219,9 @@ def _disposition(
     )
     db.log_activity(actor, "disposition_intake", f"#{request_id} {disposition}")
     row = db.query_one("SELECT * FROM intake_requests WHERE id = ?", (request_id,))
-    # the requester is a FREE field on the agent tool path, so it is not always
-    # the author - and this message quotes the request title. Skipped, not
-    # refused: the disposition is the decision, and a reader who cannot see the
-    # request must not be able to block someone else from making it.
+    # The agent tool passes any `requester`, and this message quotes the title.
+    # Skipped, not refused: a requester who cannot see the request must not
+    # block the decision.
     if row and row["requester"] and row["requester"] != actor and _can_read(row, row["requester"]):
         from .notifications import notify
 
@@ -242,12 +240,9 @@ def _disposition(
         from .engagements import create_engagement
 
         try:
-            # db.savepoint(), because the IntegrityError below is CAUGHT: a
-            # failed statement aborts the whole transaction, so without it
-            # every later statement - including the ledger flush at commit -
-            # raises InFailedSqlTransaction, and the disposition this function
-            # already wrote rolls back with it. The caller then gets a 500 for
-            # the one case this catch exists to turn into a note.
+            # The IntegrityError below is caught, and a failed statement aborts
+            # the whole transaction. Without the savepoint the disposition
+            # rolls back too, and the caller gets a 500.
             with db.savepoint():
                 create_engagement(
                     name=row["title"],
@@ -260,26 +255,21 @@ def _disposition(
                     kill_criteria=kill_criteria,
                     actor=actor,
                     origin=origin,
-                    # the engagement's name IS the request's title and its
-                    # summary IS the request's detail, so a workspace
-                    # engagement here republishes a scoped request in full,
-                    # and indexes it
+                    # The engagement repeats the request's title and detail, so
+                    # it takes the request's tier. A workspace engagement here
+                    # publishes a scoped request.
                     visibility=row["visibility"],
                     crew_id=row["crew_id"] or 0,
                 )
         except (ValueError, db.IntegrityError) as exc:
-            # a name collision must not read as "work has started" - say so.
-            # ValueError is the collision: create_engagement takes the name
-            # lock (engagements._hold_name) before its lower(name) pre-check,
-            # so two accepts landing together serialize and the second gets
-            # ValueError. It also covers a bad kind or crew. IntegrityError is
-            # the backstop for ux_engagements_name_nocase: uncaught it is a
-            # 500 for a caller-supplied name, which the 4xx rule forbids.
-            # scope.detail, not the raw exception: a unique-violation message
-            # quotes the key, and that key is the request's own title. The
-            # ledger is hash-chained, so a scoped title written here has no
-            # delete and no redaction - the caller still gets the full reason
-            # in `note` below.
+            # A name collision is a ValueError, because create_engagement holds
+            # the name before it checks. IntegrityError is the backstop from
+            # ux_engagements_name_nocase, and uncaught it is a 500 for a name
+            # that the caller sent.
+            #
+            # scope.detail, not the raw error: a unique violation quotes the
+            # request's own title, and a hash-chained ledger row has no delete.
+            # The caller gets the full reason in `note`.
             db.log_activity(
                 actor,
                 "accept_without_engagement",

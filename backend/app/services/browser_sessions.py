@@ -180,8 +180,8 @@ def _insert(
             now.isoformat(),
         ),
     )
-    # The caller holds this owner's identity lock. Pruning only this owner
-    # cannot deadlock against a different owner's logout or login.
+    # Under this owner's identity lock. To prune another owner's rows here can
+    # deadlock with that owner's logout or sign-in.
     db.execute(
         "DELETE FROM browser_sessions WHERE token_hash IN ("
         " SELECT token_hash FROM browser_sessions WHERE user_id = ?"
@@ -195,8 +195,7 @@ def _insert(
 def _lock_human(human: dict) -> dict:
     db.name_lock(db.LOCK_IDENTITY, users.fold(human["name"]))
     current = _human(db.query_one("SELECT * FROM users WHERE id = ?", (human["id"],)))
-    # A rename can finish before the lock. Taking the new name now reverses
-    # rename_user's sorted lock order, so retry rather than hold the wrong name.
+    # Retry: the new name's lock, taken now, reverses rename_user's order.
     if current["name"] != human["name"]:
         raise SessionUnavailable(retry_after=1)
     return current
@@ -249,8 +248,7 @@ def _tokens(tokens: dict, previous: dict | None = None) -> dict:
         raise SessionUnavailable()
     if not isinstance(refresh, str) or len(refresh) > 64 * 1024:
         raise SessionUnavailable()
-    # kept for sign-out at the provider (oidc.logout_url). A refresh response
-    # can omit it, and the one from sign-in still names this provider session.
+    # A refresh can omit it, and sign-out needs it (oidc.logout_url).
     id_token = tokens.get("id_token", (previous or {}).get("id_token", ""))
     if not isinstance(id_token, str) or len(id_token) > 64 * 1024:
         raise SessionUnavailable()
@@ -413,8 +411,8 @@ def _refresh(cookie: str, row: dict, *, mode: str) -> BrowserIdentity:
         if claims is None:
             if not tokens["refresh_token"]:
                 raise SessionInvalid()
-            # A configuration change after lease acquisition must not redirect the
-            # saved refresh credential. Completion repeats this check after network I/O.
+            # A configuration change must not redirect the saved refresh
+            # credential. Completion repeats this check after the network I/O.
             _row(cookie, mode)
             replacement = _tokens(
                 oidc.exchange(
@@ -444,8 +442,8 @@ def _refresh(cookie: str, row: dict, *, mode: str) -> BrowserIdentity:
     with db.transaction():
         _lock_human(human)
         current, human = _row(cookie, mode)
-        # Logout and deactivation delete the row. CAS also rejects a replaced or
-        # elapsed lease so a delayed response cannot restore older authority.
+        # The UPDATE below matches on the lease: a delayed response must not
+        # restore a session that logout deleted or a later lease replaced.
         if current["client_binding"] != row["client_binding"]:
             raise SessionInvalid()
         _claims(claims, original=row)
@@ -471,8 +469,8 @@ def authenticate(cookie: str, *, mode: str) -> BrowserIdentity:
     row, human = _row(cookie, mode)
     if row["kind"] == "api-key":
         return BrowserIdentity(human["name"], (), "api-key")
-    # Route transaction dependencies must resolve identity first. Even a valid
-    # access token can need a JWKS fetch, so no provider call can run under it.
+    # Even a valid access token can need a JWKS fetch, and no provider call can
+    # run inside a transaction.
     if db.in_transaction():
         raise SessionUnavailable(retry_after=1)
     if row["access_expires_at"] <= datetime.now(UTC).timestamp():
@@ -486,7 +484,7 @@ def authenticate(cookie: str, *, mode: str) -> BrowserIdentity:
         raise SessionUnavailable() from None
     except oidc.OIDCError:
         # A token can expire while its signing keys are fetched. Refresh only
-        # at its stored expiry, never to recover an invalid signature early.
+        # at its stored expiry: a bad signature alone must not start one.
         if row["access_expires_at"] <= datetime.now(UTC).timestamp():
             return _refresh(cookie, row, mode=mode)
         raise SessionInvalid() from None

@@ -82,9 +82,9 @@ def week_close(*, actor: str = "scheduler", force: bool = False) -> dict:
     today = db.today()
     week = f"{today.isocalendar().year}-W{today.isocalendar().week:02d}-close"
     with db.transaction():
-        # The job claim and artifact are one unit. Without this lock, a repeat can
-        # see the claim before the first request writes its report, and a forced
-        # pair can race the artifact path's check-then-insert.
+        # The lock covers the claim and the report: without it a repeat reads
+        # the claim before the report exists, and a forced pair races the
+        # artifact's check-then-insert.
         db.name_lock(db.LOCK_JOB, f"week_close:{week}")
         if not _claim_week("week_close", week, force):
             return {
@@ -98,8 +98,8 @@ def week_close(*, actor: str = "scheduler", force: bool = False) -> dict:
 def _week_close_run(today: date, week: str, actor: str) -> dict:
     horizon = (today + timedelta(days=7)).isoformat()
     due_promises = db.query(
-        # direction = 'given': the close-out asks what the team owes and has
-        # not settled. A received promise is chased by its own hourly job.
+        # What the team owes. promises.chase_received watches the received
+        # ones.
         f"SELECT id, promise, to_whom, due_date FROM promises"  # noqa: S608 - scope filters emit only bound marks
         f" WHERE status = 'open' AND direction = 'given' AND {WORKSPACE_ONLY}"
         " AND due_date IS NOT NULL AND due_date <= ? ORDER BY due_date",
@@ -110,10 +110,8 @@ def _week_close_run(today: date, week: str, actor: str) -> dict:
         " AND updated_at < ? ORDER BY updated_at",
         ((datetime.now(UTC) - timedelta(days=7)).isoformat(timespec="seconds"),),
     )
-    # NOBODY, like every other query in this job: the week-close artifact is
-    # workspace-tier and its body also reaches job_outcomes.detail. A
-    # proposal's `summary` quotes its target row, so an unfiltered read here
-    # publishes a crew row's text to the roster and to the export.
+    # NOBODY: the artifact and job_outcomes.detail (jobs._outcome_detail copies
+    # the markdown) reach every reader, and a summary quotes its target row.
     from .review import _readable
 
     stale_proposals = _readable(
@@ -144,9 +142,7 @@ def _week_close_run(today: date, week: str, actor: str) -> dict:
         (
             "Engagements stuck in 'closing' for 7+ days",
             [
-                # local_day: updated_at is UTC, and this line goes into a
-                # ritual artifact that leaves the team (services/readout.py
-                # makes the same conversion for the same reason)
+                # local_day: updated_at is UTC.
                 f"- #{e['id']} {wording.quoted(e['name'])} (since {db.local_day(e['updated_at'])})"
                 for e in stuck_closing
             ],
@@ -232,8 +228,7 @@ def _week_open_run(today: date, week: str, actor: str) -> dict:
     for h in humans:
         name = h["name"]
         promises = db.query(
-            # direction = 'given', like the close-out above: this brief tells a
-            # person what THEY owe
+            # What this person owes, not what they are owed.
             f"SELECT id, promise, due_date FROM promises"  # noqa: S608 - scope filters emit only bound marks
             f" WHERE status = 'open' AND direction = 'given' AND {WORKSPACE_ONLY}"
             " AND created_by = ? AND (due_date IS NULL OR due_date <= ?) ORDER BY due_date NULLS FIRST",
@@ -290,14 +285,12 @@ def _week_open_run(today: date, week: str, actor: str) -> dict:
             tier="digest",
             link="/",
         )
-    # promises carry only created_by (the recorder) - a promise an agent
-    # captured belongs to nobody in the loop above and must not go silent
+    # A promise that an agent recorded belongs to nobody in the loop above.
     agent_recorded = db.query(
         "SELECT c.id, c.promise, c.due_date FROM promises c"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         " JOIN users u ON u.name = c.created_by AND u.kind = 'agent'"
-        # 'given' only, like every other reader of this table: a RECEIVED
-        # promise needs no owner on this side, and the chaser
-        # (services/promises.py::chase_received) already watches it
+        # A received promise needs no owner here: promises.chase_received
+        # watches it.
         f" WHERE c.{WORKSPACE_ONLY} AND c.status = 'open' AND c.direction = 'given'"
         " AND (c.due_date IS NULL OR c.due_date <= ?)"
         " ORDER BY c.due_date NULLS FIRST",

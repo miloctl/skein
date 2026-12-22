@@ -4,9 +4,7 @@ correction history - run it before changing the rules (or a model prompt)."""
 
 from .. import db
 
-# pulse: the weekly one-question check - "did Skein reduce coordination
-# effort this week?" (up/down + optional note in correction). Team-aggregated
-# only; never displayed per person.
+# pulse: the weekly question. Its votes carry no author.
 KINDS = ("chat", "capture", "proposal", "finding", "pulse")
 VERDICTS = ("up", "down", "corrected")
 
@@ -30,10 +28,9 @@ def record_feedback(
         input_text = "weekly pulse"  # a pulse vote has no input text
     if verdict == "corrected" and not correction.strip():
         raise ValueError("a corrected verdict needs the correction")
-    # pulse votes are DESIGNED anonymous: no created_by, and the ledger gets
-    # neither actor nor verdict (on a 6-person team, actor-without-verdict is
-    # still deanonymizable against the tally). A documented narrowing of the
-    # provenance norm - the vote is honest only if it can't be attributed.
+    # A pulse vote stores no author, and the ledger names neither the voter nor
+    # the verdict: on a small team the voter alone is enough to match the
+    # tally.
     stored_by = "" if kind == "pulse" else actor
     fid = db.execute(
         "INSERT INTO feedback (kind, input, output, verdict, correction,"
@@ -128,8 +125,7 @@ def pulse_tally(weeks: int = 8) -> list[dict]:
 
     buckets: dict[str, dict] = {}
     for r in rows:
-        # local day, not substr(created_at) - the ISO week these roll into
-        # is rendered beside weekly.current_week(), which is local
+        # The team's week, as weekly.current_week() counts it.
         iso = date.fromisoformat(db.local_day(r["created_at"])).isocalendar()
         wk = f"{iso.year}-W{iso.week:02d}"
         b = buckets.setdefault(wk, {"week": wk, "up": 0, "down": 0})

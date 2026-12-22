@@ -348,8 +348,7 @@ def _crew_section(
 
 
 def latest_pack(crew_id: int = 0) -> dict | None:
-    # COALESCE, matching the baseline's index: the team pack stores crew_id NULL
-    # and `crew_id = 0` matches no row in SQL
+    # COALESCE: the team pack stores crew_id NULL
     return db.query_one(
         "SELECT * FROM context_packs WHERE COALESCE(crew_id, 0) = ?"
         " ORDER BY version DESC, id DESC LIMIT 1",
@@ -381,9 +380,8 @@ def _store_pack(body: str, *, actor: str, crew_id: int) -> dict:
         if last and last["content_hash"] == digest:
             stem, path = _pack_path(crew_id, int(last["version"]))
             if not path.is_file():
-                # Recheck AFTER the lock: two repairers can both observe the
-                # miss before either locks. Without this recheck, a later
-                # rollback deletes the file the first repairer committed.
+                # Again, after the lock: a second repairer that publishes and
+                # rolls back deletes the file that the first one committed.
                 db.name_lock(db.LOCK_ARTIFACT, f"pack:{crew_id}")
                 if not path.is_file():
                     artifact_files.publish(path, str(last["content"]).encode("utf-8"))
@@ -401,7 +399,7 @@ def _store_pack(body: str, *, actor: str, crew_id: int) -> dict:
             1,
         )
         try:
-            # The error is caught, so isolate it from the caller's transaction.
+            # caught below, and a failed statement aborts the transaction
             with db.savepoint():
                 db.execute(
                     "INSERT INTO context_packs (version, content, content_hash, created_by,"
@@ -423,8 +421,7 @@ def _store_pack(body: str, *, actor: str, crew_id: int) -> dict:
         stem, path = _pack_path(crew_id, version)
         artifact_files.publish(path, content.encode("utf-8"))
         db.log_activity(actor, "publish_context_pack", f"{stem} ({digest})")
-        # the file's name, never its path: the result reaches any caller of
-        # the publish route, and an absolute path maps the server's disk
+        # the name, never the path: an absolute path maps the server's disk
         return {"version": version, "hash": digest, "changed": True, "file": path.name}
 
 
@@ -470,9 +467,9 @@ def get_pack(
     The TEAM pack (crew_id = 0) is workspace content and stays open to every
     CurrentUser, which is why the bar lives here and not on the route.
     """
-    # membership, NOT assert_writable: that one also refuses a deactivated
-    # crew, and a DEACTIVATED crew's members must keep reading the pack they
-    # already have. NotFound, so a non-member cannot enumerate crew ids.
+    # Membership, not crews.assert_writable: that one refuses a deactivated
+    # crew, and its members keep the pack they have. NotFound hides which crew
+    # ids exist.
     if crew_id and crew_id not in viewer.crew_ids:
         raise db.NotFound(f"no context pack for crew #{crew_id}")
     last = latest_pack(crew_id)
@@ -529,9 +526,6 @@ def _first_publish(
         _assert_publishable(actor, crew_id, viewer)
         _store_pack(body, actor=actor, crew_id=crew_id)
         return None
-    # the same viewer: this call publishes, and publish_pack now gates on
-    # it. Passing NOBODY here would refuse the member who just passed the
-    # check in get_pack, on their own crew's first read.
     publish_pack(actor=actor, crew_id=crew_id, viewer=viewer)
     return None
 
@@ -546,19 +540,12 @@ def _served(
     digest = last["content_hash"]
     if resource_filter is not None:
         body = build_pack(crew_id, resource_filter, viewer)
-        # Compare against the STORED body, never a second live build: a
-        # denied row that has since left the live build (superseded, closed,
-        # pushed past a section LIMIT) is still inside the snapshot, and the
-        # live-build comparison handed that snapshot to the reader whose
-        # policy denies the row. The stored identity is safe only when the
-        # filtered projection IS the stored body.
+        # The stored body, never a second live build: a denied row that has
+        # left the live build is still inside the stored one.
         stored_body = re.sub(r"\n\n\*v\d+ · generated [^\n]*\*", "", content, count=1)
         if body != stored_body:
-            # A filtered projection is DIFFERENT content. Returning the stored
-            # version and created_at over it breaks "versions only bump when
-            # content changes": two readers on one version held two bodies,
-            # and a version-keyed cache kept the wrong one. Version 0 is the
-            # same identity the pre-publish filtered read already uses.
+            # Different content, so never the stored version: a cache keyed on
+            # the version keeps the wrong body.
             digest = hashlib.sha256(body.encode()).hexdigest()[:16]
             return {
                 "version": 0,

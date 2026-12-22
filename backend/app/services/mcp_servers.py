@@ -19,8 +19,8 @@ from . import credentials
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 SCOPE = "personal"
-# each connected server holds a background thread for the life of the
-# process, and rows are otherwise unbounded per person
+# Each connected server holds a background thread, and nothing else bounds the
+# rows of one person.
 LIMIT = 8
 
 
@@ -31,8 +31,7 @@ def server_id(owner: str, name: str) -> str:
 
 
 # Metadata services outside link-local, which the range checks below pass:
-# Alibaba Cloud's, and the IPv6 ones of AWS and Compute Engine. Their IPv4
-# ones answer on 169.254.169.254, which is link-local.
+# Alibaba Cloud's, and the IPv6 ones of AWS and Compute Engine.
 _METADATA = frozenset(
     ipaddress.ip_address(a) for a in ("100.100.100.200", "fd00:ec2::254", "fd20:ce::254")
 )
@@ -54,15 +53,14 @@ def check_url(url: str) -> None:
         raise ValueError(
             "The URL must not carry a user name or password. Put the token in the token field."
         )
-    # SSRF: the API pod opens this URL with a POST and hands the reply to a
-    # model. Loopback reaches this process and its neighbours, link-local
-    # reaches the cloud metadata service. Private ranges stay allowed: an
-    # MCP server on the cluster network is the main use. A host that
-    # resolves to nothing passes (it cannot be reached either), and the
-    # connect resolves again on its own, so a name that changes its answer
-    # between the two passes this check: the deployment's egress
-    # NetworkPolicy is the stronger control
-    # (deploy/k8s/overlays/example-prod/backend-egress.yaml is the model).
+    # SSRF: the API pod POSTs to this URL and hands the reply to a model.
+    # Loopback reaches this process, and link-local the cloud metadata service.
+    # Private ranges stay allowed, because an MCP server on the cluster network
+    # is the main use.
+    #
+    # The connect resolves the name again, so a name that changes its answer
+    # passes. The egress NetworkPolicy is the stronger control
+    # (deploy/k8s/overlays/example-prod/backend-egress.yaml).
     try:
         infos = socket.getaddrinfo(parts.hostname, port or 443, proto=socket.IPPROTO_TCP)
     except socket.gaierror:
@@ -72,10 +70,8 @@ def check_url(url: str) -> None:
         raise ValueError(_INVALID_URL) from None
     for info in infos:
         address = ipaddress.ip_address(info[4][0])
-        # ::ffff:127.0.0.1 is not loopback to the ipaddress module, and an
-        # AF_INET6 connect to it reaches IPv4 loopback. A 6to4 (2002::/16) or
-        # Teredo address embeds an IPv4 one the same way, and the module calls
-        # 2002:a9fe:a9fe:: private, so the metadata address passed as one.
+        # A mapped, 6to4 or Teredo address reaches the IPv4 one it embeds, and
+        # the ipaddress module calls 2002:a9fe:a9fe:: only private.
         teredo = getattr(address, "teredo", None)
         address = (
             getattr(address, "ipv4_mapped", None)
@@ -123,9 +119,8 @@ def add(person: str, name: str, url: str, token: str = "", *, actor: str) -> dic
     url = url.strip()
     check_url(url)
     # The URL is stored in plain text and travels in every backup, so a
-    # credential in its query string escapes the sealed token store. Refused
-    # here, not in check_url: that runs again at every connect, and a server
-    # added with a query string before this rule must keep connecting.
+    # credential must not hide in it. Not in check_url: that runs at every
+    # connect, and an older server with a query string must keep connecting.
     parts = urlsplit(url)
     if parts.query or parts.fragment:
         raise ValueError(
@@ -135,8 +130,8 @@ def add(person: str, name: str, url: str, token: str = "", *, actor: str) -> dic
     sealed = credentials.seal(token) if token else None
     now = db.now()
     with db.transaction():
-        # Deactivation holds this identity lock through credential deletion
-        # (users.set_active). A registration that waited on DNS must recheck it.
+        # users.set_active holds this lock. A registration that waited on DNS
+        # checks the owner again, or a deactivated person gains a credential.
         from .users import fold
 
         db.name_lock(db.LOCK_IDENTITY, fold(person))
@@ -216,10 +211,9 @@ def _entry(row: dict) -> tuple[str, dict]:
             else "",
             "derive": True,
             "tier": SCOPE,
-            # the row id as well as updated_at, which has one-second
-            # resolution: a delete and re-add of one name within a second
-            # keeps the time, and every stamp check in agents/mcp_tools.py
-            # would keep the deleted server's connection and credential
+            # The row id as well: updated_at has one-second resolution, and a
+            # delete and re-add within a second would keep the deleted server's
+            # connection and credential (agents/mcp_tools.py).
             "stamp": _stamp(row["id"], row["updated_at"]),
         },
     )

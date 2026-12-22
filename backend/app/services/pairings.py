@@ -19,8 +19,7 @@ from .. import db
 from .notifications import notify
 from .users import fold, is_agent, resolve_teammate
 
-# A subject who declined or ended a pair is not asked again, with a new
-# immediate notice, before this many days pass.
+# Days before a subject who declined or ended a pair can be asked again.
 REASK_DAYS = 7
 
 
@@ -33,10 +32,8 @@ def _teammate(name: str, actor: str) -> str:
     person = resolve_teammate(name, actor, "person", allow_team=False)
     if not person or fold(person) == fold(actor):
         raise ValueError("Name a teammate other than yourself.")
-    # resolve_teammate matches agent rows too. An agent reads through the
-    # gated tool surface and never pulls a brief, and an offer with an agent
-    # as the lead is accepted at once (propose), which records a consent no
-    # person gave.
+    # resolve_teammate matches agents too, and an offer to an agent lead is
+    # accepted at once, with no person's consent.
     if is_agent(person):
         raise ValueError(f"'{person}' is an agent identity. Name a person.")
     return person
@@ -58,8 +55,8 @@ def propose(person: str, *, actor: str, role: str) -> dict:
     lead, subject = (actor, other) if role == "lead" else (other, actor)
     now = db.now()
     with db.transaction():
-        # the open-pair check decides the insert: lock the pair's key first
-        # a JSON pair: no separator a roster name can contain can blur it
+        # Locked before the read that decides the insert. JSON, because a
+        # roster name can contain any separator.
         db.name_lock(db.LOCK_PAIRING, json.dumps([fold(lead), fold(subject)]))
         existing = _open_pair(lead, subject)
         if existing and (existing["status"] == "accepted" or role == "lead"):
@@ -187,8 +184,8 @@ def list_pairs(person: str) -> dict:
 def record_brief(lead: str, subject: str) -> None:
     """Refuse a brief the subject never accepted, and stamp the pull the
     subject sees. Your own brief needs no pair."""
-    # exact names: a legacy fold-duplicate ("Mira" and "mira", which rename
-    # exists to clean up) is another account and needs a pairing
+    # Exact names: a legacy fold-duplicate ("Mira" and "mira") is another
+    # account.
     if lead == subject:
         return
     with db.transaction():

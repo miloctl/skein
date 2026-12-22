@@ -27,8 +27,7 @@ AUTO_PAUSE_AFTER = 3
 ON_TIME = timedelta(minutes=10)
 MAX_ACTIVE_PER_OWNER = 25
 DUE_BATCH = 200
-# " (YYYY-MM-DD)" is appended to each task title, and the task title cap must
-# still hold (work.TITLE_LEN)
+# Room for " (YYYY-MM-DD)" on each task title (work.TITLE_LEN).
 _DATE_SUFFIX = 13
 _FIELDS = (
     "title",
@@ -132,18 +131,17 @@ def _validated(fields: dict, *, owner: str, tier: str, crew_id: int | None) -> d
     if len(at_time) != 5:
         raise ValueError("at_time must be a time shaped HH:MM")
     out["at_time"] = parsed.strftime("%H:%M")
-    # None means the default, never 0: `or 1` turned a sent 0 into 1
+    # None means the default. A sent 0 is refused.
     every = 1 if out.get("every_weeks") is None else out["every_weeks"]
     if not isinstance(every, int) or isinstance(every, bool) or not 1 <= every <= 4:
         raise ValueError("every_weeks must be a whole number from 1 to 4")
     out["every_weeks"] = every
     starts_on = str(out.get("starts_on") or db.today().isoformat())
-    # the shared YYYY-MM-DD guard: date.fromisoformat alone takes "20261005"
-    # and "2026-W41-1", which the form's date input cannot show
+    # date.fromisoformat alone takes "20261005" and "2026-W41-1", which the
+    # form's date input cannot show.
     db.validate_date("starts_on", starts_on, allow_clear=False)
     start = date.fromisoformat(starts_on)
-    # a start near date.max overflows next_occurrence's day walk, and the
-    # refusal must name the fix, not "value out of range"
+    # A start near date.max overflows next_occurrence's day walk.
     if start > db.today() + timedelta(days=366):
         raise ValueError("starts_on must be within the next year. Pick an earlier start date.")
     out["starts_on"] = starts_on
@@ -253,8 +251,8 @@ def _refuse_over_cap(owner: str) -> None:
 def create_routine(fields: dict, *, actor: str) -> dict:
     visibility = str(fields.get("visibility") or scope.WORKSPACE)
     with db.transaction():
-        # the owner lock guards the active count below: two creates both
-        # read 24 and both insert without it
+        # The owner's lock guards the count below: without it two creates both
+        # pass the cap.
         _identity_locks(actor, str(fields.get("agent") or ""))
         _refuse_inactive(actor)
         tier, cid = scope.resolve_write(visibility, int(fields.get("crew_id") or 0), actor=actor)
@@ -296,15 +294,13 @@ def update_routine(
         row = _readable(routine_id, actor, hold=True)
         _owner_only(row, actor)
         _refuse_renamed(row, probed)
-        # only due_days has a meaningful empty value: a null starts_on became
-        # today and moved the week parity, a null every_weeks became 1
+        # Only due_days has a meaningful empty value.
         nulled = sorted(k for k, v in fields.items() if v is None and k != "due_days")
         if nulled:
             raise ValueError(f"{', '.join(nulled)} cannot be empty. Send a value or leave it out.")
         merged = {k: row[k] for k in _FIELDS}
         merged.update({k: v for k, v in fields.items() if k in _FIELDS})
-        # the create's membership check, again: an owner removed from the
-        # crew must not keep writing text into its rows
+        # An owner who left the crew must not keep writing into its rows.
         crew = _crew_state(row)
         if crew:
             raise ValueError(_CREW_WORDS[crew][1].format(id=routine_id))
@@ -315,8 +311,7 @@ def update_routine(
         if not changed:
             raise ValueError("nothing to update")
         next_at = row["next_at"]
-        # a schedule edit counts from now: an old time never fires because
-        # someone changed the day
+        # A schedule edit counts from now, so an old time never fires.
         if row["status"] == "active" and any(k in _SCHEDULE for k in changed):
             next_at = _stamp(next_occurrence(clean, datetime.now(UTC)))
         sets = ", ".join(f"{k} = ?" for k in changed)
@@ -352,8 +347,7 @@ def _named(row: dict) -> str:
 def pause_routine(routine_id: int, *, actor: str) -> dict:
     with db.transaction():
         row = _readable(routine_id, actor, hold=True)
-        # a second pause keeps the first reason: overwriting nobody_finished
-        # with by_person hides why the routine stopped
+        # A second pause keeps the first reason.
         if row["status"] == "paused":
             return {"id": routine_id, "status": "paused"}
         _pause(routine_id, "by_person", by=actor)
@@ -413,8 +407,7 @@ def resume_routine(
         crew = _crew_state(row)
         if crew:
             raise ValueError(_CREW_WORDS[crew][1].format(id=routine_id))
-        # the agent can have gone since the save, and a resumed routine that
-        # refuses at every firing pauses itself again a moment later
+        # The agent can be gone since the save.
         clean = _validated(
             {k: row[k] for k in _FIELDS},
             owner=actor,
@@ -486,8 +479,8 @@ def fire_due(routine_id: int, now: datetime) -> str:
         if (
             not row
             or row["status"] != "active"
-            # a rename between the probe and the locks: these are not the
-            # identities this transaction holds, so the next tick fires it
+            # A rename between the probe and the locks: this transaction holds
+            # the wrong identities, so the next tick fires it.
             or row["created_by"] != owner
             or row["agent"] != agent
             or _moment(str(row["next_at"])) > now
@@ -522,8 +515,7 @@ def fire_due(routine_id: int, now: datetime) -> str:
             with db.savepoint():
                 task_id = _create(row, local_day, due_date)
         except (ValueError, PermissionError, db.NotFound):
-            # the refusal repeats at every tick until someone changes the
-            # routine, so it pauses instead of retrying
+            # The refusal repeats at every tick, so the routine pauses.
             log.info("routine #%s refused at its firing", routine_id)
             _pause(routine_id, "fire_refused")
             db.log_activity("scheduler", "skip_routine", f"routine #{routine_id} fire_refused")
@@ -575,8 +567,8 @@ def _create(row: dict, local_day: date, due_date: str) -> int:
     task_id = int(task["id"])
     db.execute("UPDATE tasks SET routine_id = ? WHERE id = ?", (row["id"], task_id))
     if row["agent"]:
-        # the owner is actor and sponsor, and origin 'human' queues the wake:
-        # the routine is the owner's standing consent (docs/intent/routines.md D2)
+        # Origin 'human' queues the wake: the routine is the owner's standing
+        # consent (docs/intent/routines.md D2).
         delegation.delegate_task(
             task_id,
             str(row["agent"]),

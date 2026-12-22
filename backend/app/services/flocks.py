@@ -25,14 +25,11 @@ from . import personas
 
 FLOCKS_DIR = config.STOCK_DIR / "flocks"
 
-# same charset as a persona slug: both name an agent head in chat, and
-# services/personas.py holds the matching pattern
+# a persona slug has this charset too (services/personas.py)
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
-# A flock turn is one model call per member plus an optional synthesis. The
-# ceiling is a cost ceiling, not a layout one: 5 members is 5x the spend of a
-# normal turn on one message, and nothing else in the product multiplies spend
-# by a number the operator writes in a file.
+# A cost ceiling: one message pays for one model call per member, plus the
+# synthesis.
 MIN_MEMBERS = 2
 MAX_MEMBERS = 4
 SCHEMA_VERSION = 1
@@ -77,10 +74,8 @@ def _parse(path: Path, bench: set[str]) -> dict | None:
     slug = path.stem
     if not _SLUG.match(slug) or content_subject_refusal(slug):
         return None
-    # a flock slug that is also a persona slug would merge two heads in every
-    # by-name rollup: synthesis logs usage under the FLOCK slug (routes/
-    # chat.py::_log_usage), so the flock's spend would land on the persona's
-    # row in /api/usage, and the persona's trust score would answer for it
+    # The synthesis logs its usage under the flock slug (routes/chat.py), so a
+    # shared slug puts the flock's spend on the persona's row in /api/usage.
     if slug in bench:
         return None
     try:
@@ -161,8 +156,7 @@ def get_flock(slug: str) -> dict:
         if f:
             return f
         raise ValueError(f"no flock '{slug}' - available: {_roster()}")
-    # the rejected value is NOT echoed: an off-charset slug is arbitrary
-    # caller text, and CLAUDE.md holds that an error never reflects it back
+    # arbitrary caller text, so it is not echoed
     raise ValueError(f"that is not a flock slug - available: {_roster()}")
 
 

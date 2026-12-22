@@ -13,9 +13,8 @@ from . import mentions, scope, wording
 BODY_LEN = 4000
 _TABLE = {"task": "tasks", "decision": "decisions", "blocker": "blockers"}
 KEY = {"task": "task_id", "decision": "decision_id", "blocker": "blocker_id"}
-# where a notice about the thread sends its reader (frontend/lib/entity-ref.ts
-# HREF): the task panel opens over any page, and a decision or a blocker row
-# is where its thread mounts
+# Where a notice opens the thread, spelled as frontend/lib/entity-ref.ts HREF
+# spells it: a fragment that no row carries opens the top of the page.
 _LINK = {
     "task": lambda pid, cid: f"?task={pid}#comment-{cid}",
     "decision": lambda pid, cid: f"/charter#charter-entry-{pid}",
@@ -40,8 +39,8 @@ def _check_body(body: str) -> str:
         raise ValueError("A comment needs text. Write the comment, then post it.")
     if len(body) > BODY_LEN:
         raise ValueError(f"The comment is longer than {BODY_LEN} characters. Write a shorter one.")
-    # agents read threads as context: the same refusal review._refuse_invisible
-    # gives, because a bidi override makes the text say what the reader did not see
+    # An agent reads threads as context, and a bidi override hides what the
+    # text says (review._refuse_invisible refuses it too).
     if wording.INVISIBLE.search(body):
         raise ValueError(
             "The comment has an invisible format character. Remove it, then try again."
@@ -57,8 +56,8 @@ def _where(row: dict) -> tuple[str, int]:
 
 
 def _detail(kind: str, pid: int, cid: int) -> str:
-    # ids at every tier, never scope.detail: it adds the body at the
-    # workspace tier, and the hash-chained ledger cannot drop it on delete
+    # ids only, never scope.detail: it adds the body at the workspace tier, and
+    # an author's delete cannot reach the ledger
     return f"{kind} #{pid} comment #{cid}"
 
 
@@ -84,14 +83,12 @@ def add_comment(
     if as_delegate:
         from ..agents.identity import refuse_when_consultative
 
-        # the gate is where force_review turns a write into a proposal, and
-        # this path never reaches it
+        # force_review acts in the gate, which this path skips
         refuse_when_consultative("comment on a delegated task")
         refuse_forbidden(actor, kind)
     with db.transaction():
-        # FIRST, and FOR UPDATE: the parent's tier decides the comment's, and
-        # a tier change between this read and the insert would file a comment
-        # wider than its thread (CLAUDE.md, "A read takes no lock")
+        # First, and held: the parent's tier decides the comment's. A share in
+        # between leaves a comment that the thread's new readers never see.
         parent = db.query_one(
             f"SELECT * FROM {table} WHERE id = ? FOR UPDATE",  # noqa: S608 - closed table map
             (pid,),
@@ -99,9 +96,8 @@ def add_comment(
         if not parent:
             raise scope.missing(table, pid)
         scope.assert_editable(table, parent, actor)
-        # re-checked under the lock: a reassignment between the tool's plain
-        # read and this insert would let an agent post, unreviewed, on a task
-        # it no longer holds
+        # Again, under the lock: a reassignment after the tool's read lets an
+        # agent post, unreviewed, on a task that it no longer holds.
         if as_delegate and (
             kind != "task"
             or parent["delegated_agent"] != actor
@@ -112,9 +108,8 @@ def add_comment(
                 " there directly."
             )
         tier, crew_id = scope.inherit(parent)
-        # No updated_at on the parent: a comment is talk, not work. A task
-        # that looks fresh because somebody asked "still alive?" stops the
-        # stale-work findings from firing on work that has stalled.
+        # No updated_at on the parent: a question about stalled work must not
+        # make it look fresh to the stale-work findings.
         cid = db.execute(
             "INSERT INTO comments (task_id, decision_id, blocker_id, created_by, origin, body,"
             " created_at, visibility, crew_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
@@ -139,7 +134,6 @@ def add_comment(
     return {"id": cid, "parent": kind, "parent_id": pid, "notified": notified, "woke": woke}
 
 
-# the named parties of each parent, read from rows every reader already sees
 _PARTIES = {
     "task": ("assignee", "sponsor"),
     "decision": ("created_by", "decided_by"),
@@ -179,11 +173,9 @@ def _tell_the_thread(
     )
     people = {str(parent.get(column) or "") for column in _PARTIES[kind]}
     people |= {str(row["created_by"]) for row in writers}
-    # folded: an assignee is free text, and "Dana" beside "dana" is one person
     skip = {users.fold(name) for name in (actor, *told)}
     for person in sorted(p for p in people if p and users.fold(p) not in skip):
-        # a person on the roster: an agent reads its own inbox, and `team`
-        # (every CI blocker's owner) or a system actor is nobody's name
+        # an agent reads its own inbox, and `team` is nobody's name
         if not users.is_human(person) or not users.is_active(person):
             continue
         if not scope.can_read(tier[0], tier[1], scope.Viewer.for_actor(person), actor):
@@ -257,8 +249,7 @@ def list_comments(
             "SELECT delegated_agent, visibility, crew_id FROM tasks WHERE id = ?", (pid,)
         )
         party = row if row is not None and row["delegated_agent"] == actor else None
-    # the parent through its own filter first, so an unreadable parent
-    # answers exactly like an absent one
+    # an unreadable parent answers like an absent one
     pfrag, pp = scope.visible_filter(viewer, table)
     if not party and not db.query_one(
         f"SELECT id FROM {table} WHERE id = ? AND {pfrag}",  # noqa: S608 - closed table map, bound marks
@@ -266,8 +257,7 @@ def list_comments(
     ):
         raise scope.missing(table, pid)
     frag, params = delegate_door(party) if party else scope.visible_filter(viewer, "comments")
-    # the newest page, oldest first: the wake prompt sends the agent here for
-    # the NEW comment, and a page that kept the oldest would drop exactly that one
+    # the newest page: the wake prompt sends the agent here for the new comment
     rows = db.query(
         "SELECT * FROM (SELECT id, created_by, origin, body, created_at, edited_at,"  # noqa: S608 - closed key map, bound marks
         f" deleted_at, deleted_by, visibility FROM comments WHERE {KEY[kind]} = ? AND {frag}"
@@ -375,8 +365,7 @@ def delete_comment(comment_id: int, *, actor: str) -> dict:
             "UPDATE comments SET body = '', deleted_at = ?, deleted_by = ? WHERE id = ?",
             (db.now(), actor, comment_id),
         )
-        # an approved agent comment keeps its words in the proposal it came
-        # from, which the approved list shows: the text goes there too
+        # its proposal holds the text too, and the approved list shows it
         db.execute(
             'UPDATE pending_changes SET payload = (payload::jsonb || \'{"body": ""}\')::text'
             " WHERE entity = 'comment' AND result_id = ?",
@@ -423,9 +412,8 @@ def unanswered_for(agent: str, task_ids: list[int], limit: int = 20) -> list[dic
     if not task_ids:
         return []
     marks = ",".join("?" * len(task_ids))
-    # the delegate's door (delegate_door), row by row: a comment narrower
-    # than its task stays out. A deleted answer is no answer, so the question
-    # it answered comes back.
+    # delegate_door, row by row: a comment narrower than its task stays out. A
+    # deleted answer is no answer, so its question comes back.
     rows = db.query(
         "SELECT c.id, c.task_id, c.created_by, c.body, c.created_at, c.edited_at"  # noqa: S608 - marks only
         " FROM comments c JOIN tasks t ON t.id = c.task_id"

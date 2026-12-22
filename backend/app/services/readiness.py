@@ -12,11 +12,10 @@ async def database_ready() -> bool:
     if config.DATABASE_ERROR:
         return False
     try:
-        # db.pool() has no networked checkout/reset callbacks. Adding one would
-        # block this event loop. A full or reconnecting pool must fail promptly.
+        # db.pool() has no networked checkout or reset callback: one blocks
+        # this event loop. A full or reconnecting pool must fail promptly.
         with db.pool().connection(timeout=0.01):
-            # A pooled socket can hide a changed password. The fresh connection's
-            # wall-clock deadline includes DNS, authentication and the query.
+            # A pooled socket hides a changed password.
             async with asyncio.timeout(2):
                 connection = await psycopg.AsyncConnection.connect(
                     config.DATABASE_URL, autocommit=True, connect_timeout=2
@@ -26,9 +25,8 @@ async def database_ready() -> bool:
                     cursor = await asyncio.shield(query)
                     return await cursor.fetchone() == (1,)
                 finally:
-                    # Psycopg cancellation opens a second socket, then waits for
-                    # the original query. Close first so neither can outlive the
-                    # deadline (tests/test_readiness.py's stalled protocol peer).
+                    # Close before cancel: psycopg's cancel opens a second
+                    # socket and waits for the query, past the deadline.
                     await connection.close()
                     query.cancel()
                     with suppress(asyncio.CancelledError, psycopg.Error):

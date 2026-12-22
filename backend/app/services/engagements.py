@@ -10,14 +10,14 @@ from .search import index_record
 
 STATUSES = ("proposed", "active", "closing", "closed")
 KINDS = ("delivery", "experiment")
-# closing an engagement requires an honest conclusion - "shipped" is evidence
-# of output, not of value; an invalidated experiment can be a success
+# An invalidated experiment can be a success, so "shipped" is no conclusion.
 CONCLUSIONS = ("achieved", "partial", "missed", "invalidated", "unmeasured", "stopped")
 
 
 def _hold_name(name: str) -> None:
-    # PostgreSQL lower() defines ux_engagements_name_nocase. Python folding
-    # differs for names such as İris, which otherwise take different locks.
+    # PostgreSQL lower(), because ux_engagements_name_nocase uses it. Python
+    # lower() differs for names such as İris, and two spellings then take
+    # different locks.
     folded = db.query_row("SELECT lower(?) AS name", (name,))["name"]
     db.name_lock(db.LOCK_ENGAGEMENT, folded)
 
@@ -81,12 +81,11 @@ def create_engagement(
     check_kind(kind, timebox_end)
     lead = _resolve_lead(lead, actor)
     ts = db.now()
-    # inside the transaction: services/scope.py::resolve_write says why
     _check_project_class(project_class)
     with db.transaction():
         _hold_name(name)
-        # Closed names stay reserved too, or usage rollups split across
-        # near-identical engagements that the open-list picker cannot see.
+        # Closed names stay reserved, or the usage rollup shows two rows for
+        # near-identical names.
         if db.query_one("SELECT id FROM engagements WHERE lower(name) = lower(?)", (name,)):
             raise ValueError("An engagement with that name already exists. Pick another name.")
         tier, crew = scope.resolve_write(visibility, crew_id, actor=actor)
@@ -114,12 +113,11 @@ def create_engagement(
                 crew,
             ),
         )
-        # Adoption preserves every audience and direct task relationship. An
-        # incompatible orphan stays unlinked for an explicit repair.
+        # An orphan milestone that this audience or a task's own link does not
+        # fit stays unlinked for a manual repair.
         viewer = scope.Viewer.for_actor(actor)
-        # FOR UPDATE before the task read below: the check reads each
-        # milestone's tasks, and a task create that held nothing could land
-        # between that read and the UPDATE (work.hold_task_parents).
+        # FOR UPDATE before the task read below: otherwise a task create lands
+        # between that read and the UPDATE (tests/test_task_parent_holds.py).
         for milestone in db.query(
             "SELECT * FROM milestones WHERE project = ? AND engagement_id IS NULL"
             " ORDER BY id FOR UPDATE",
@@ -220,8 +218,8 @@ def _update_engagement_locked(
         raise ValueError(f"conclusion must be one of {CONCLUSIONS}")
     db.validate_date("timebox_end", timebox_end)
     lead = _resolve_lead(lead, actor)
-    # REST/review policy already holds this row. A name-first service call
-    # deadlocks against that row-first path when both rename the same row.
+    # The row before the name: the REST and review policy checks already hold
+    # this row, and a name-first call deadlocks with them.
     current = db.query_one("SELECT * FROM engagements WHERE id = ? FOR UPDATE", (engagement_id,))
     if not current:
         raise scope.missing("engagements", engagement_id)
@@ -230,9 +228,7 @@ def _update_engagement_locked(
     renaming = bool(name and name != current["name"])
     if renaming:
         _hold_name(name)
-    # lower()-compared and id-excluded, matching create: the case-variant fork the
-    # create check closes must not reopen through rename. The id exclusion
-    # keeps re-casing an engagement's OWN name ("alpha" -> "Alpha") legal.
+    # The id exclusion lets an engagement change the case of its own name.
     if renaming and db.query_one(
         "SELECT id FROM engagements WHERE lower(name) = lower(?) AND id != ?",
         (name, engagement_id),
@@ -253,8 +249,6 @@ def _update_engagement_locked(
             ("lead", lead),
             ("conclusion", conclusion),
             ("outcome", outcome),
-            # extending a timebox on purpose is the answer to the
-            # experiment_overdue finding - it must be possible via the API
             ("timebox_end", timebox_end),
             ("kill_criteria", kill_criteria),
         ]
@@ -262,8 +256,6 @@ def _update_engagement_locked(
     }
     if not fields:
         raise ValueError("nothing to update")
-    # "-" clears any clearable field - same convention as tasks/milestones;
-    # a mis-set timebox must be removable, not only movable
     if fields.get("timebox_end") == "-" and current["kind"] == "experiment":
         raise ValueError(
             "experiments keep a timebox - move the date instead of clearing"
@@ -281,9 +273,7 @@ def _update_engagement_locked(
     if freshly_closed:
         fields["closed_at"] = db.now()  # re-closing must not re-fire ship-it
     sets = ", ".join(f"{k} = ?" for k in fields)
-    # rename propagation rides the same transaction AFTER all validation - a
-    # rejected PATCH must never leave milestones labeled with a name no
-    # engagement has
+    # After all validation, so a refused PATCH relabels no milestone.
     with db.transaction():
         if renaming:
             db.execute(
@@ -298,8 +288,8 @@ def _update_engagement_locked(
     if fields.keys() & {"name", "summary", "lead", "project_class"}:
         row = db.query_one("SELECT * FROM engagements WHERE id = ?", (engagement_id,))
         if row:
-            # the same body create_engagement indexes, or an edit drops words
-            # that search found before it
+            # The body that create_engagement indexes, or an edit drops words
+            # from search.
             index_record(
                 "engagement",
                 engagement_id,
@@ -307,20 +297,16 @@ def _update_engagement_locked(
                 f"{row['summary']} {row['project_class']} {row['lead']}",
             )
     if freshly_closed:
-        # the recap, the lesson and the playbook proposal belong to the FIRST
-        # close: closed_at survives a reopen, and a second close wrote a
-        # second lesson and a second Ship It notice
+        # The first close only: closed_at survives a reopen.
         lesson_proposal = None
         if not current["closed_at"]:
             _ship_it(engagement_id, actor=actor, origin=origin)
             if current["kind"] == "experiment":
                 _experiment_lesson(engagement_id, actor=actor, origin=origin)
             lesson_proposal = _playbook_lesson(engagement_id, actor=actor)
-        # closing over live work must be loud, not blocking: orphaned tasks
-        # silently stop counting anywhere once their engagement is closed
-        # WORKSPACE_ONLY, as _ship_it_locked counts: the notice goes to every
-        # roster member, and a count that included private tasks told them
-        # how much hidden work a colleague holds
+        # A close over open tasks is announced, not refused. WORKSPACE_ONLY:
+        # the notice goes to the whole roster, so its count must not show how
+        # much hidden work a colleague holds.
         open_tasks = db.query_one(
             f"SELECT COUNT(*) AS n FROM tasks WHERE {scope.WORKSPACE_ONLY}"  # noqa: S608 - scope constant
             " AND status NOT IN ('done', 'void')"
@@ -328,9 +314,8 @@ def _update_engagement_locked(
             " (SELECT id FROM milestones WHERE engagement_id = ?))",
             (engagement_id, engagement_id),
         )
-        # a scoped engagement's closure is not announced: its id, the fact
-        # of its close and its task count reached people who cannot read it.
-        # A hidden open task is still loud, to its own author alone.
+        # The team hears nothing about a scoped engagement's close. Each hidden
+        # open task is announced to its own author alone.
         from .notifications import notify
 
         for owner in db.query(
@@ -354,9 +339,8 @@ def _update_engagement_locked(
                 f" {'it' if open_tasks['n'] == 1 else 'them'}.",
                 tier="digest",
                 link="/dashboard",
-                # This count is derived from several task rows. It has no
-                # single authoritative source, so policy-aware readers treat
-                # it as unclassified instead of checking only the engagement.
+                # No source_entity: the count comes from several tasks, so a
+                # policy-aware reader treats it as unclassified.
             )
         if open_tasks and open_tasks["n"]:
             return {
@@ -395,9 +379,9 @@ def _playbook_lesson(engagement_id: int, *, actor: str) -> int:
     close must not fail because the lesson could not be drafted.
     """
     try:
-        # The lesson is optional, but its proposal, notice, ledger entry, and
-        # deferred effects are one unit. A caught failure must remove the
-        # whole unit before the engagement close commits.
+        # The lesson is optional, but its proposal, notice and ledger entry are
+        # one unit: a caught failure must remove all of them before the close
+        # commits.
         with db.savepoint():
             return _playbook_lesson_locked(engagement_id, actor=actor)
     except Exception:
@@ -419,10 +403,8 @@ def _playbook_lesson_locked(engagement_id: int, *, actor: str) -> int:
     lesson, recommendation = playbooks._variance_lesson(diff, eng["name"])
     if not lesson:
         return 0
-    # Reopening and re-closing must not file a second identical draft.
-    # `freshly_closed` already makes a repeated PATCH a no-op, but a
-    # reopen resets it, and two approvable copies of one lesson is two
-    # verdicts and two rows in the next kickoff note.
+    # One draft for each engagement. A pending lesson that someone else
+    # proposed for it counts too.
     if db.query_one(
         "SELECT id FROM pending_changes WHERE entity = 'lesson' AND status = 'pending'"
         " AND payload LIKE ?",
@@ -445,8 +427,8 @@ def _playbook_lesson_locked(engagement_id: int, *, actor: str) -> int:
         origin="agent",
         requested_by=actor,
     )
-    # the closer, not "system": this is what the field guide's
-    # `playbook_closeout` card reads to know the person has tied it
+    # Logged as the closer: the field guide's playbook_closeout card opens on
+    # this row (services/fieldguide.py).
     db.log_activity(actor, "playbook_closeout", f"#{engagement_id} -> proposal #{prop['id']}")
     return int(prop["id"])
 
@@ -465,8 +447,7 @@ def _experiment_lesson(engagement_id: int, *, actor: str, origin: str) -> None:
         project_class=eng["project_class"],
         actor=actor,
         origin=origin,
-        # the lesson text IS the engagement name, conclusion and outcome, and
-        # lessons reach the context pack, the handoff file and the FTS index
+        # The lesson quotes the engagement, so it takes the engagement's tier.
         visibility=eng["visibility"],
         crew_id=eng["crew_id"] or 0,
     )
@@ -493,27 +474,22 @@ def _ship_it_locked(engagement_id: int, *, actor: str, origin: str) -> None:
             )
             or {}
         ).get("d")
-        # same-day closes skip the duration - "- 0 days" reads as a bug
         days = f"{int(delta)} days" if delta else ""
-    # workspace rows only: the recap is one line for the whole team, and a
-    # crew or private row counted here is a row its readers cannot open
+    # Workspace rows only: every reader of the recap must be able to open what
+    # it counts.
     ws = f"'{scope.WORKSPACE}'"
     stats = {
         "milestones": db.query_row(
             f"SELECT COUNT(*) AS n FROM milestones WHERE visibility = {ws} AND engagement_id = ?",  # noqa: S608 - scope constant
             (engagement_id,),
         ),
-        # BOTH link paths - direct tasks.engagement_id and via milestones -
-        # the same predicate the open-task warning above uses; an engagement
-        # worked without milestones must not recap as zero
+        # Both link paths, as in the open-task count above.
         "tasks_done": db.query_row(
             f"SELECT COUNT(*) AS n FROM tasks t WHERE t.visibility = {ws} AND t.status = 'done'"  # noqa: S608 - scope constant
             " AND (t.engagement_id = ? OR t.milestone_id IN"
             " (SELECT id FROM milestones WHERE engagement_id = ?))",
             (engagement_id, engagement_id),
         ),
-        # scoped to THIS engagement's linked blockers - the recap must be honest
-        # (a time-window count silently absorbed unrelated blockers)
         "blockers_survived": db.query_row(
             "SELECT COUNT(*) AS n FROM blockers b JOIN tasks t ON t.id = b.task_id"  # noqa: S608 - scope constant
             f" WHERE b.visibility = {ws} AND b.status = 'resolved' AND (t.engagement_id = ? OR t.milestone_id IN"
@@ -522,11 +498,9 @@ def _ship_it_locked(engagement_id: int, *, actor: str, origin: str) -> None:
         ),
     }
     if eng["kind"] == "experiment":
-        # an invalidated hypothesis that finished on time is a success
         head = f"🧪 **Experiment concluded: {name}** - {eng['conclusion'] or 'unmeasured'}"
     else:
         head = f"🚢🪿 **Shipped: {name}**"
-    # zero-valued stats are noise in a celebration line - say only what happened
     parts = [
         f"{stats['milestones']['n']} milestones" if stats["milestones"]["n"] else "",
         f"{stats['tasks_done']['n']} tasks done" if stats["tasks_done"]["n"] else "",
@@ -539,13 +513,9 @@ def _ship_it_locked(engagement_id: int, *, actor: str, origin: str) -> None:
     from .collab import save_note
     from .notifications import notify
 
-    # origin threads through, like _experiment_lesson beside the call site:
-    # hardcoded "human", an engagement closed by the agent path writes a
-    # machine-generated note attributed to a person, in the same transaction
-    # where the lesson correctly records agent_verified
-    # the note takes the engagement's tier: its topic IS the engagement name
-    # and its body quotes it, so a workspace child republished a crew closure
-    # to the whole roster and put it in the FTS index besides
+    # The note quotes the engagement, so it takes the engagement's tier. It
+    # also takes the caller's origin, or an agent's close reads as a person's
+    # note.
     save_note(
         topic=f"shipped-{name}",
         content=recap,
@@ -555,9 +525,8 @@ def _ship_it_locked(engagement_id: int, *, actor: str, origin: str) -> None:
         visibility=eng["visibility"],
         crew_id=eng["crew_id"] or 0,
     )
-    # the note renders markdown; notifications land on plain-text surfaces.
-    # "team" is every person on the roster, so a scoped closure is not
-    # announced at all - the crew reads it on the note above.
+    # "team" is every person on the roster, so a scoped close is not announced.
+    # The crew reads the note above.
     if eng["visibility"] == scope.WORKSPACE:
         event = "concluded" if eng["kind"] == "experiment" else "shipped"
         notify(
@@ -584,10 +553,7 @@ def list_engagements(status: str = "", viewer: scope.Viewer = scope.NOBODY) -> l
             f"SELECT * FROM engagements WHERE {frag} ORDER BY status = 'closed', id DESC LIMIT 200",  # noqa: S608 - scope.visible_filter emits only bound marks
             tuple(vp),
         )
-    # One query for every engagement's allocations, not one per engagement:
-    # per engagement, a 200-row page costs 201 queries per GET /api/engagements.
-    # Placeholders are generated from the row count, never interpolated from
-    # caller input.
+    # One query for every row's allocations, not one per engagement.
     if not rows:
         return rows
     marks = ",".join("?" * len(rows))
@@ -622,15 +588,12 @@ def allocate(
         raise ValueError("person is required")
     db.validate_date("starts_on", starts_on, allow_clear=False)
     db.validate_date("ends_on", ends_on, allow_clear=False)
-    # capacity() tests `starts_on <= day <= ends_on`, so a reversed window is
-    # an allocation that counts on no day and still lists as staffing
     if starts_on and ends_on and ends_on < starts_on:
         raise ValueError("ends_on must not be before starts_on")
     if not 1 <= percent <= 100:
         raise ValueError("percent must be 1-100")
-    # filtered like every other link probe: unfiltered, it accepts a scoped id
-    # and refuses an absent one, and ids are sequential
-    # (services/scope.py::Viewer.for_actor names the attack)
+    # Filtered like every link probe: ids are sequential, so an unfiltered
+    # probe tells a caller which hidden engagements exist.
     afrag, ap = scope.visible_filter(scope.Viewer.for_actor(actor), "engagements")
     if not db.query_one(
         f"SELECT id FROM engagements WHERE id = ? AND {afrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -661,10 +624,9 @@ def deallocate(allocation_id: int, *, actor: str = "system") -> dict:
     """Delete one allocation. Without it allocations are append-only, and one
     fat-fingered percent permanently skews capacity, conflicts, and what-if
     staffing."""
-    # gated on the ENGAGEMENT, like allocate: `allocations` carries no tier of
-    # its own (scope.UNSCOPED), so without this any caller could walk
-    # allocation ids and delete staffing off an engagement they cannot read -
-    # and read its existence off the refusal while doing it.
+    # `allocations` has no tier of its own (scope.UNSCOPED), so its engagement
+    # decides. Without the join, any caller can delete staffing by id and read
+    # from the refusal which ids exist.
     dfrag, dp = scope.visible_filter(scope.Viewer.for_actor(actor), "engagements", "e")
     row = db.query_one(
         "SELECT a.person, a.engagement_id, a.percent FROM allocations a"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -760,9 +722,8 @@ def record_lesson(
     if not lesson.strip():
         raise ValueError("the lesson text is required")
     _check_project_class(project_class)
-    # filtered like the other link probes: an unfiltered probe accepts a
-    # scoped id and refuses an absent one, and it also let a non-reader attach
-    # a lesson to an engagement they cannot read
+    # Filtered, or a caller attaches a lesson to an engagement they cannot
+    # read, and learns which ids exist.
     lfrag, lp = scope.visible_filter(scope.Viewer.for_actor(actor), "engagements")
     if engagement_id and not db.query_one(
         f"SELECT id FROM engagements WHERE id = ? AND {lfrag}",  # noqa: S608 - scope.visible_filter emits only bound marks

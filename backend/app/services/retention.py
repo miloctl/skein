@@ -14,9 +14,7 @@ from pathlib import Path
 from .. import db
 from . import artifact_files, scope, wording
 
-# every key of `removed` needs an entry: a missing one raises KeyError while
-# building the feed sentence, which is louder and earlier than shipping a
-# table name to a reader
+# Every table in `removed` needs an entry, or prune raises KeyError.
 PRUNE_LABEL = {
     "forecast_snapshots": "forecast snapshot",
     "health_snapshots": "health snapshot",
@@ -39,22 +37,20 @@ READ_NOTIFICATION_DAYS = 90
 JOB_ROW_DAYS = 90
 EXTENSION_EVENT_DAYS = 90
 IDLE_SESSION_DAYS = 90
-# digests, old context-pack versions, and the text of settled proposals and
-# their remote tool calls: copies of records, made for one day's reader
+# Copies of records, made for one day's reader: digests, old context-pack
+# versions, and the text of settled proposals and their remote tool calls.
 DERIVED_COPY_DAYS = 180
-# an unattended run's session: scratch once the run wrote what it wrote
+# An unattended run's session is scratch once the run ends.
 RUNNER_SESSION_DAYS = 30
-# usage_log keeps its cost forever; the requester's name leaves after a year
+# usage_log keeps its cost forever. The requester's name leaves after a year.
 USAGE_NAME_DAYS = 365
-# the legacy export file: a full copy of the workspace tier that kept deleted
-# rows for as long as the next export took to replace it
+# The legacy export file is a full copy of the workspace tier, deleted rows
+# included.
 EXPORT_FILE_DAYS = 14
 
-# Every public table carries one recorded retention decision: pruned here
-# (PRUNE_LABEL), pruned by cascade with its parent (CASCADED), or kept with
-# the reason (KEPT). tests/test_retention.py enumerates the live schema
-# against these maps, so a new table fails CI until its migration author
-# records the decision - silence would default it to kept-forever unread.
+# Every public table carries one retention decision: PRUNE_LABEL (pruned here),
+# CASCADED (pruned with its parent) or KEPT (with the reason).
+# tests/test_retention.py checks these maps against the live schema.
 _USER_DELETED = "user-deleted content: removal is a person's decision, never an age prune"
 _CHAT_LIFECYCLE = "chat lifecycle owns deletion (delete_thread and folder operations)"
 _DERIVED = "derived from content: rebuilt on demand, rows leave with their entity"
@@ -103,8 +99,8 @@ KEPT = {
             "promises",
             "standups",
             "task_worklog",
-            # not CASCADED: that map names one parent per child, and a comment
-            # has three possible parents (core_migrations/046_comments.sql)
+            # Not CASCADED: that map names one parent per child, and a comment
+            # has three possible parents (core_migrations/046_comments.sql).
             "comments",
             "routines",
             "absences",
@@ -122,8 +118,7 @@ KEPT = {
     ),
 }
 # child table -> the pruned-or-kept parent whose ON DELETE CASCADE removes it.
-# The test verifies the cascade exists in the live schema, so this map cannot
-# claim a cleanup the database does not perform.
+# tests/test_retention.py checks that the cascade exists in the live schema.
 CASCADED = {
     "document_revisions": "artifacts",
     "extension_event_attempts": "extension_outbox",
@@ -134,8 +129,7 @@ CASCADED = {
     "session_multi_agents": "sessions",
     "session_offload": "sessions",
 }
-# The private schema's tables carry the same contract, enumerated separately
-# because information_schema scoping differs (tests/test_retention.py).
+# The same contract for the private schema's tables (tests/test_retention.py).
 PRIVATE_KEPT = {
     "notes": "owner-deleted (private_notes.delete_note), never age-pruned",
     "audit": "private write trail beside the notes, kept forever",
@@ -148,24 +142,12 @@ def _cutoff(days: int) -> str:
 
 @db.transaction()
 def prune(*, actor: str = "scheduler") -> dict:
-    # the TEAM day, matching the local 04:00 the scheduler fires on
-    # (config.TZ_NAME). Keyed on the UTC day, a zone more than 4 hours east
-    # of UTC computes the PREVIOUS day at 04:00 local: the key is already
-    # claimed, and the prune silently never runs.
+    # The TEAM day, the day of the local 04:00 firing. East of UTC+4 the UTC
+    # day at that hour is the previous one, so a startup catch-up can hold the
+    # key already, and that night's prune never runs.
     day = db.today().isoformat()
     if not db.claim_job("retention-prune", day):
         return {"skipped": "already pruned today", "status": "noop"}
-    # tool_usage is deliberately absent: one row per (day, user, surface), so
-    # a year of a ten-person team is a few thousand rows, and the adoption
-    # trend is the read it exists for - pruning it deletes the trend.
-    # usage_log rows are the platform's cost history (spend per thread and
-    # engagement over time), not derivable from anything else: only the
-    # requester's name leaves them, below.
-    # flock_traces is absent for the same reason: it carries the per-turn token
-    # counts that usage_log cannot reconstruct (usage rows key on thread +
-    # agent, so two flock turns in one thread are indistinguishable there). It
-    # is bounded in practice by the chat cap, and chat_threads.delete_thread
-    # removes a thread's traces with the thread.
     from .. import ratelimit
     from . import browser_sessions
 
@@ -175,22 +157,17 @@ def prune(*, actor: str = "scheduler") -> dict:
             "DELETE FROM forecast_snapshots WHERE created_at < ?",
             (_cutoff(FORECAST_SNAPSHOT_DAYS),),
         ),
-        # the same one-row-per-entity-per-day growth, and the same horizon:
-        # the readout compares back weeks, never years
         "health_snapshots": db.execute_rowcount(
             "DELETE FROM health_snapshots WHERE created_at < ?",
             (_cutoff(FORECAST_SNAPSHOT_DAYS),),
         ),
-        # This also expires capture idempotency receipts (`capture:<user>`),
-        # so an outbox row re-sent after the horizon files a duplicate -
-        # at-least-once, the safe direction, and old enough to notice.
-        # Forge redeliveries and annual firings outlive the telemetry horizon.
-        # Their small receipt rows grow permanently: pruning them permits an
-        # old event or an uncertain external effect to run again.
-        # An INTERVAL firing's key is a window number (jobs.fire_key) that
-        # is never computed again once the window passes, so its receipt is
-        # safe to prune; kept, a per-minute job wrote ~525k rows a year. A
-        # cron key is a timestamp an annual job recomputes for two periods.
+        # Capture receipts (`capture:<user>`) expire here too: an outbox row
+        # re-sent after the horizon files a duplicate, the safe direction.
+        #
+        # Forge deliveries and cron firings stay for good, or an old event or
+        # an uncertain external effect runs again: an annual job computes the
+        # same firing key all year. An interval firing's key is a window number
+        # (jobs.fire_key) and never comes back, so its receipt can go.
         "job_runs": db.execute_rowcount(
             "DELETE FROM job_runs WHERE created_at < ? AND job != 'forge-delivery'"
             " AND (job NOT LIKE 'fire:%' OR run_key ~ '^[0-9]+$')"
@@ -200,52 +177,40 @@ def prune(*, actor: str = "scheduler") -> dict:
         "job_outcomes": db.execute_rowcount(
             "DELETE FROM job_outcomes WHERE created_at < ?", (_cutoff(JOB_ROW_DAYS),)
         ),
-        # pending too: zero-composition dispatch leaves rows pending on
-        # purpose (a disabled extension's backlog survives re-enable), so on
-        # the core-only default deployment nothing else ever finalizes them
-        # and the table grew without bound.
+        # Pending too: with no subscriber composed, public/events.py leaves
+        # rows pending so that a disabled extension keeps its backlog, and
+        # nothing else removes them.
         "extension_outbox": db.execute_rowcount(
             "DELETE FROM extension_outbox"
             " WHERE status IN ('delivered', 'dead', 'pending') AND created_at < ?",
             (_cutoff(EXTENSION_EVENT_DAYS),),
         ),
-        # A model session replays everything its agent read on every later
-        # turn, a record deleted since included. An idle chat's sessions go
-        # and the chat stays: the next turn starts fresh, and a room agent
-        # re-reads the room from its join point (shared_chat_agents._prompt).
+        # A model session replays everything its agent read, a record deleted
+        # since included. The chat stays, and its next turn starts fresh.
         "sessions": _prune_idle_sessions()
-        # agent_runner and agent_wakeups name these; the date lives in the
-        # SDK's own session payload, since the table has no column for it
+        # agent_runner and agent_wakeups name these. The table has no date
+        # column, so the date comes from the SDK's session payload.
         + db.execute_rowcount(
             "DELETE FROM sessions WHERE session_id ~ '^(run|wake):[^:]+:'"
             " AND payload::jsonb ->> 'created_at' < ?",
             (_cutoff(RUNNER_SESSION_DAYS),),
         ),
-        # pending_changes, notifications, usage_log, browser_sessions, artifacts
-        # and context_packs in users._ATTRIBUTION order, the order a plain
-        # rename writes them: two transactions that lock rows in opposite
-        # orders deadlock (tests/test_lock_order.py). A merge also deletes the
-        # source's browser_sessions and notifications BEFORE that walk, so a
-        # merge during this prune can still deadlock. PostgreSQL then aborts
-        # one side: the merge answers 503 (db.BUSY_ERRORS), or this
-        # transaction rolls back its claim and the next firing prunes.
+        # From here on, the tables a rename also writes go in
+        # users._ATTRIBUTION order, or the two deadlock
+        # (tests/test_lock_order.py). A merge deletes the source's
+        # browser_sessions and notifications BEFORE that walk, so the two can
+        # still deadlock. One side then rolls back: the merge answers 503
+        # (db.BUSY_ERRORS), or the next firing prunes.
         "pending_changes": _clear_settled_proposals(),
-        # "read" means read_at for a personal row and a `notification_reads`
-        # row for a 'team' one. A prune that tests read_at alone makes
-        # every team announcement immortal - mark_read never stamps that
-        # column on a shared record - and drags its dismissal rows along with
-        # it, so the two tables grow together and forever. A team row is
-        # prunable once EVERY active human has dismissed it: one straggler
-        # keeps it, which is the same promise the unread query makes them.
+        # A 'team' row is read in `notification_reads`, one row for each
+        # person: mark_read never stamps read_at on it. It goes once EVERY
+        # active human has dismissed it.
         "notifications": db.execute_rowcount(
             "DELETE FROM notifications WHERE created_at < ? AND ("
             " (\"user\" != 'team' AND read_at IS NOT NULL)"
-            # read_at counts for a team row too. `mark_read_matching` stamps it
-            # when the THING a notification points at is settled - a fact about
-            # the world, not about one reader - and that write also hides the
-            # row from every unread list, so nobody can ever add the per-person
-            # dismissal the arm below waits for. Without this disjunct every
-            # "Review needed: #N" notification the product sends is permanent.
+            # `mark_read_matching` stamps read_at on a team row when the thing
+            # it points at is settled. That hides the row from every unread
+            # list, so nobody can dismiss it and the arm below never matches.
             " OR (\"user\" = 'team' AND read_at IS NOT NULL)"
             " OR (\"user\" = 'team' AND NOT EXISTS ("
             "   SELECT 1 FROM users u WHERE u.kind = 'human' AND u.active = 1"
@@ -256,8 +221,8 @@ def prune(*, actor: str = "scheduler") -> dict:
             (_cutoff(READ_NOTIFICATION_DAYS),),
         ),
         "usage_log": db.execute_rowcount(
-            # the thread id (sha256 of the name for the default thread) and
-            # the run ids relinked the row to the person after the name left
+            # The thread id (a hash of the name for the default thread) and the
+            # run ids also link the row to the person.
             "UPDATE usage_log SET requested_by = '', thread_id = '', trigger_message_id = NULL,"
             " chat_agent_run_id = NULL WHERE requested_by <> '' AND created_at < ?",
             (_cutoff(USAGE_NAME_DAYS),),
@@ -266,10 +231,9 @@ def prune(*, actor: str = "scheduler") -> dict:
         "artifacts": _prune_digests(),
         "exports": _prune_legacy_exports(),
         "context_packs": _prune_pack_versions(),
-        # orphans only, never by age: the (entity, entity_id, person) key is
-        # the notify-once promise, and an age prune would let an edit of an
-        # old row ping the same person again. Identity-column ids are never
-        # reused, so an orphan can never suppress a mention on a future row.
+        # Orphans only, never by age: the (entity, entity_id, person) key is
+        # the notify-once promise, and without it an edit of an old row pings
+        # the same person again.
         "mention_log": db.execute_rowcount(
             "DELETE FROM mention_log WHERE"
             " (entity = 'task' AND entity_id NOT IN (SELECT id FROM tasks))"
@@ -279,12 +243,9 @@ def prune(*, actor: str = "scheduler") -> dict:
             " OR (entity = 'chat_message' AND entity_id NOT IN (SELECT id FROM chat_messages))"
         ),
     }
-    # this detail renders verbatim in the My Day feed, so it is a sentence,
-    # not a payload - json.dumps put a raw dict in front of every reader
+    # A sentence, not a payload: the My Day feed renders this detail verbatim.
     # `exports` is files on disk, not a table, so its label stays out of
     # PRUNE_LABEL, which tests/test_retention.py holds to the live schema.
-    # A key with no label raises KeyError here, and the whole job fails on
-    # any day that finds an old export file.
     labels = {**PRUNE_LABEL, "exports": "legacy export file"}
     gone = [wording.count(n, labels[table]) for table, n in removed.items() if n]
     db.log_activity(
@@ -380,10 +341,9 @@ def _clear_settled_proposals() -> int:
         except ValueError:
             payload = {}
         kept = {k: v for k, v in payload.items() if k in keys} if isinstance(payload, dict) else {}
-        # the invocation first, the order erasure.erase deletes them in. Any
-        # status but completion_unknown: an automatic rejection
-        # (review.approve_change) settles the proposal and leaves its
-        # invocation 'pending'.
+        # The invocation first, the order erasure.erase deletes them in. Not
+        # `status = 'rejected'`: an automatic rejection (review.approve_change)
+        # leaves its invocation 'pending'.
         db.execute(
             "UPDATE extension_review_invocations SET result = '{}', invocation = CASE"
             " WHEN kind = 'mcp_tool' THEN jsonb_build_object("
@@ -415,8 +375,8 @@ def _prune_idle_sessions() -> int:
         " AND s.session_id ~ '^[^:]+:[^:]+$' AND split_part(s.session_id, ':', 1) = t.id",
         (cutoff,),
     )
-    # sessions minted before PERSONA_SEP, few by now, so a pairwise match
-    # over them alone is cheap; `abc--x` stays when it is a chat of its own
+    # Sessions minted before PERSONA_SEP. Few, so a pairwise match is cheap.
+    # `abc--x` stays when it is a chat of its own.
     legacy = db.execute_rowcount(
         "DELETE FROM sessions s USING chat_threads t WHERE t.updated_at < ?"
         " AND strpos(s.session_id, ':') = 0 AND strpos(s.session_id, '--') > 0"

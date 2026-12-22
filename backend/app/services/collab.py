@@ -59,9 +59,6 @@ def _ask_question_locked(
 ) -> dict:
     if not question.strip():
         raise ValueError("the question text is required")
-    # the same roster match assign_question makes: the notify below matches
-    # `"user" = ?` exactly, so a typo'd or differently-cased name is a
-    # question that looks assigned and reaches nobody
     assigned_to = _resolve_assignee(assigned_to, actor or asked_by)
     # inside the transaction: services/scope.py::resolve_write says why
     with db.transaction():
@@ -98,10 +95,8 @@ def _ask_question_locked(
             assigned_to,
             lambda source: f"Question #{source['id']} assigned to you: {source['question'][:80]}",
             tier="digest",
-            # the ROW. `/` put the reader back on My Day, which is the page
-            # the notice was already standing on. The `question-N` id is on
-            # the row in app/dashboard/page.tsx, and lib/hash-target.ts is
-            # what focuses it once that page's fetch settles.
+            # The row's own anchor: app/dashboard/page.tsx puts `question-N` on
+            # it and lib/hash-target.ts focuses it.
             link=f"/dashboard#question-{qid}",
             source_entity="question",
             source_id=qid,
@@ -143,9 +138,8 @@ def _assign_question_locked(
         raise ValueError(f"question #{question_id} is already {row['status']}")
     assigned_to = _resolve_assignee(assigned_to, actor)
     if assigned_to:
-        # the same check ask_question makes at the create: the notify below
-        # quotes 80 characters of the question, and a reassignment reaches a
-        # name the original write never checked
+        # The notice quotes the question, and the create never checked this
+        # name.
         scope.assert_readable_by(
             row["visibility"],
             row["crew_id"],
@@ -193,8 +187,6 @@ def _answer_question_locked(
         raise scope.missing("questions", question_id)
     scope.assert_editable("questions", row, actor or answered_by, verb="answer")
     if not answer.strip():
-        # the status flips on this write: an empty answer closes the question
-        # with nothing to read, and it leaves every open list
         raise ValueError("the answer text is required")
     if row["status"] == "answered" and row["answer"] and row["answer"] != answer:
         raise ValueError(
@@ -237,9 +229,6 @@ def _answer_question_locked(
 
 
 def list_questions(status: str = "", viewer: scope.Viewer = scope.NOBODY) -> list[dict]:
-    # NOBODY is the default so a caller that passes nothing reads the
-    # workspace tier, which is what a job, an agent tool or an MCP call must
-    # read anyway (docs/VISIBILITY.md). The REST door passes a real viewer.
     frag, vp = scope.visible_filter(viewer, "questions")
     if status:
         return db.query(
@@ -327,11 +316,8 @@ def _record_decision_locked(
         )
     with db.transaction():
         tier, cid = scope.resolve_write(visibility, crew_id, actor=actor or decided_by)
-        # decided_by is checked as a READER, the same way work.py checks an
-        # assignee and blockers.py checks an owner. sweep_stale_decisions says
-        # it follows the blocker sweep's rule - that rule holds only because
-        # raise_blocker ran this check, and without it here the sweep quoted a
-        # crew decision's title to somebody who cannot open it.
+        # The decider must be a reader: sweep_stale_decisions quotes the title
+        # to them.
         scope.assert_readable_by(tier, cid, decided_by, label="decider", author=actor or decided_by)
         if event_id:
             from .schedule import check_event_link
@@ -390,20 +376,16 @@ def supersede_decision(
 ) -> dict:
     """Decisions have a half-life: the record chains rather than mutates, so
     nobody cites a dead decision without seeing what replaced it."""
-    # One transaction over the CAS claim AND the successor create. Every
-    # input this rejects is validated inside record_decision, so a partial
-    # run leaves the old decision superseded-by-nothing: supersede then
-    # refuses it as already superseded, reconfirm redirects to a successor
-    # that does not exist, and the decision leaves the charter with no way
-    # back. Do not pre-validate here instead - record_decision's checks grow,
-    # and a copy of them drifts.
+    # One transaction: record_decision can refuse after the claim, and a
+    # partial run leaves a decision superseded by nothing. Do not copy its
+    # checks here, they drift.
     with db.transaction():
         old = db.query_one("SELECT * FROM decisions WHERE id = ?", (decision_id,))
         if not old:
             raise scope.missing("decisions", decision_id)
         scope.assert_editable("decisions", old, actor or decided_by, verb="supersede")
-        # CAS-claim the old decision BEFORE creating the successor - two racing
-        # supersedes must not leave two active contradicting decisions
+        # Claimed before the successor exists, or two racing supersedes leave
+        # two active decisions.
         claimed = db.execute_rowcount(
             "UPDATE decisions SET status = 'superseded' WHERE id = ? AND status != 'superseded'",
             (decision_id,),
@@ -416,7 +398,7 @@ def supersede_decision(
                 f"decision #{decision_id} already superseded by #{current['superseded_by']}"
             )
         if old["category"] == "charter" and not review_by:
-            # charter replacements keep riding the sweep - default the 90-day push
+            # A charter entry always carries a review date.
             from datetime import timedelta
 
             review_by = (db.today() + timedelta(days=90)).isoformat()
@@ -429,9 +411,8 @@ def supersede_decision(
             category=old["category"],  # a charter entry's replacement stays charter
             actor=actor,
             origin=origin,
-            # the successor's default context is f"Supersedes #N: {old title}",
-            # so a workspace replacement for a crew decision copies that title
-            # into a row every reader can see, and indexes it
+            # The default context quotes the old title, so the successor takes
+            # its tier.
             visibility=old["visibility"],
             crew_id=old["crew_id"] or 0,
         )
@@ -468,9 +449,8 @@ def _sweep_stale_decisions_locked() -> list[dict]:
         swept.append({**d, "status": "stale"})
         from .notifications import notify
 
-        # the same rule sweep_escalations follows (services/blockers.py): the
-        # message quotes the title, and the "team" fallback is the whole
-        # roster, so a scoped decision tells its decider or nobody
+        # The message quotes the title, so a scoped decision tells its decider
+        # and never "team".
         if d["decided_by"] or d["visibility"] == scope.WORKSPACE:
             notify(
                 d["decided_by"] or "team",
@@ -525,9 +505,8 @@ def list_decisions(
     limit: int = 50, status: str = "", category: str = "", viewer: scope.Viewer = scope.NOBODY
 ) -> list[dict]:
     frag, vp = scope.visible_filter(viewer, "decisions")
-    # the scope fragment SEEDS the AND list rather than being appended to a
-    # clause that may be empty: a builder that can emit no WHERE at all drops
-    # the filter silently, and `where` starting non-empty prevents that
+    # The scope fragment seeds the list, so no branch can emit a query without
+    # it.
     where, params = [frag], list(vp)
     if status:
         where.append("status = ?")
@@ -542,8 +521,7 @@ def list_decisions(
     )
 
 
-# What people type in the blockers field to say there are none. Filed as a
-# blocker, "None" became an open escalation with that title.
+# What people type to say there are none.
 NO_BLOCKERS = frozenset({"none", "n/a", "na", "no", "nope", "nothing", "no blockers", "-"})
 
 
@@ -568,10 +546,8 @@ def post_standup(
         )
         index_record("standup", sid, f"{author}'s standup", f"{yesterday} {today} {blockers}")
         db.log_activity(actor or author, "post_standup", f"#{sid}")
-        # An agent's private standup forks no blocker: a private blocker is
-        # readable by its created_by, which would be the agent, and
-        # raise_blocker refuses a private row whose owner is somebody else.
-        # The text stays in the standup, which its author can share.
+        # No fork for an agent's private standup: raise_blocker refuses a
+        # private row whose owner is not its author.
         agent_private = tier == scope.PRIVATE and origin != "human"
         if (
             not agent_private
@@ -580,10 +556,8 @@ def post_standup(
         ):
             from .blockers import raise_blocker
 
-            # the child takes the standup's tier. Without it a crew standup's
-            # blocker text lands at workspace and goes on to the digest, the
-            # exec readout and the FTS index - the standup is scoped and the
-            # sentence lifted out of it is not.
+            # The child takes the standup's tier, or a crew's sentence reaches
+            # the digest and search.
             raise_blocker(
                 title=blockers.strip()[:120],
                 detail=f"Auto-extracted from {author}'s standup #{sid}",
@@ -641,9 +615,6 @@ def _save_note_locked(
     crew_id: int = 0,
     event_id: int = 0,
 ) -> dict:
-    # every sibling create refuses an empty record. Without this check,
-    # topic="" content="" indexes a blank row for search and burns a
-    # hash-chained activity seq on a note with nothing in it
     if not topic.strip() and not content.strip():
         raise ValueError("a note needs a topic or content")
     with db.transaction():
@@ -679,12 +650,8 @@ def _save_note_locked(
 
 
 def get_note(note_id: int, viewer: scope.Viewer = scope.NOBODY) -> dict | None:
-    # Filtered, defaulting to NOBODY: a note's own text reaches the review
-    # queue two ways - tools/collab.py::delete_note puts the topic and the
-    # first 80 characters into the summary (scope.detail drops that half for a
-    # scoped row), and save_note puts the whole content in the PAYLOAD, which
-    # review.list_changes returns. The reviewer who reads that card is not
-    # necessarily in the note's crew.
+    # The topic and the content reach the review queue (tools/collab.py), and a
+    # reviewer can be outside the note's crew.
     frag, vp = scope.visible_filter(viewer, "notes")
     return db.query_one(
         f"SELECT * FROM notes WHERE id = ? AND {frag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -695,13 +662,10 @@ def get_note(note_id: int, viewer: scope.Viewer = scope.NOBODY) -> dict | None:
 def update_note(
     note_id: int, topic: str = "", content: str = "", *, actor: str = "", origin: str = "human"
 ) -> dict:
-    # What stops a deleted note's body from being re-indexed here is the
-    # UPDATE's row lock plus the RE-READ after it (`new = ...; if new:`). The
-    # existence check is a plain SELECT and takes nothing. The UPDATE waits
-    # for an in-flight delete_note to commit, and the re-read then sees the
-    # row gone. Move the re-read ahead of the UPDATE, or delete it, and this
-    # reads a live note, delete_note removes it and clears its index, and
-    # index_record puts the deleted body back, searchable forever.
+    # The UPDATE comes before the re-read: it waits for an in-flight
+    # delete_note, and the re-read then finds no row. In the other order
+    # index_record stores a deleted body again. search.visible_hits hides it
+    # from readers, but no later delete reaches it and every backup carries it.
     with db.transaction():
         row = db.query_one("SELECT * FROM notes WHERE id = ?", (note_id,))
         if not row:
@@ -715,9 +679,8 @@ def update_note(
             f"UPDATE notes SET {sets} WHERE id = ?",  # noqa: S608 - keys hardcoded
             (*fields.values(), note_id),
         )
-        # the id and the field names, never the text: the ledger can never
-        # be edited, so an edit's old wording outlived every later delete
-        # (docs/VISIBILITY.md, "Edits and deletes")
+        # The id and the field names only: the ledger cannot be edited
+        # (docs/VISIBILITY.md, "Edits and deletes").
         db.log_activity(actor or "system", "update_note", f"#{note_id} {' '.join(fields)}")
         new = db.query_one("SELECT topic, content FROM notes WHERE id = ?", (note_id,))
         if new:
@@ -737,11 +700,8 @@ def update_note(
 def delete_note(note_id: int, *, actor: str = "", origin: str = "human") -> dict:
     from .search import deindex_record
 
-    # The row delete and the index delete are one transaction, so neither
-    # lands without the other. A concurrent update_note's UPDATE waits on this
-    # DELETE's row lock, and its re-read then finds no row, so it cannot
-    # re-index the body after this deindex (update_note). Without that, the
-    # FULL body of a deleted note stays queryable through search forever.
+    # One transaction, or the deleted body stays in the search index and in
+    # every backup.
     with db.transaction():
         row = db.query_one("SELECT * FROM notes WHERE id = ?", (note_id,))
         if not row:
@@ -749,8 +709,7 @@ def delete_note(note_id: int, *, actor: str = "", origin: str = "human") -> dict
         scope.assert_editable("notes", row, actor, verb="delete")
         db.execute("DELETE FROM notes WHERE id = ?", (note_id,))
         deindex_record("note", note_id)
-        # the id only: deleting a note must delete its text, and a ledger row
-        # can never be removed. Recovery is the backups' job, which expire.
+        # The id only: a ledger row cannot be removed.
         db.log_activity(actor or "system", "delete_note", f"#{note_id}")
     return {"id": note_id, "deleted": True}
 
@@ -779,27 +738,19 @@ def search_notes(
     keyword: str = "", viewer: scope.Viewer = scope.NOBODY, *, before: int = 0, limit: int = 25
 ) -> list[dict]:
     frag, vp = scope.visible_filter(viewer, "notes")
-    # keyset page on id, newest first: the notes page asks for "older than
-    # the last row I have", so a note captured meanwhile never shifts a page
+    # Keyset on id, so a note captured meanwhile never shifts a page.
     if before:
         frag, vp = f"{frag} AND id < ?", [*vp, before]
     if keyword:
-        # escaped, because the keyword is typed text: a bare `%` or `_` is a
-        # LIKE wildcard and matched every note (backslash is PostgreSQL's
-        # default LIKE escape, so it goes first)
+        # Backslash first: it is PostgreSQL's default LIKE escape.
         literal = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         like = f"%{literal}%"
-        # the keyword OR is PARENTHESIZED. Left bare, `a LIKE ? OR b LIKE ? AND
-        # {frag}` binds AND tighter than OR, so every row matching the topic
-        # came back whatever its tier - the exact shape visible_filter's
-        # docstring names as failing silently.
+        # Keep the parentheses: AND binds tighter, and a bare OR returns every
+        # tier.
         return db.query(
-            # ILIKE, not LIKE: this keyword is typed by a person, and LIKE is
-            # case-sensitive - searching "postgres" for a note titled
-            # "PostgreSQL" returns nothing, and an empty result reads as "no
-            # such note", not as "wrong case". The LIKEs that match
-            # code-generated markers (fieldguide, chat_threads) stay
-            # case-exact on purpose.
+            # ILIKE, because a person types the keyword. The LIKEs over
+            # generated markers (fieldguide, chat_threads) stay case-exact on
+            # purpose.
             f"SELECT * FROM notes WHERE (topic ILIKE ? OR content ILIKE ?)"  # noqa: S608 - scope.visible_filter emits only bound marks
             f" AND {frag} ORDER BY id DESC LIMIT ?",
             (like, like, *vp, limit),

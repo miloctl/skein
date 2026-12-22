@@ -35,8 +35,9 @@ def start_model_turn(thread_id: str) -> str:
             raise db.ResourceBusy(
                 "The model session is in use. Wait for the current turn to finish."
             )
-        # Acquisition row first, matching fenced SDK writes. The bridge only
-        # reads this row, so it can finish while this claim waits on its lock.
+        # The lease row before the session lock: a fenced session write locks
+        # in that order (leases.lock_fences), and the reverse deadlocks with
+        # it.
         db.name_lock(db.LOCK_SESSION, thread_id)
     return token
 
@@ -63,12 +64,9 @@ def _check_id(thread_id: str) -> str:
 
 
 DEFAULT_PREFIX = "default-"
-# ":" is outside _THREAD_ID's charset, so routes/chat.py's sanitizer strips it
-# from anything a caller sends. That is the whole guarantee: a persona session
-# id cannot be typed, only minted here from a base the caller already owns.
-# "--" held this role and was forgeable - `abc--growth-mentor` sanitized clean,
-# named no thread row, and claim_thread waved it through to the session of
-# whoever owned `abc`.
+# ":" is outside _THREAD_ID, and routes/chat.py strips it from what a caller
+# sends. So nobody can type a persona session id and open another person's
+# session.
 PERSONA_SEP = ":"
 _LEGACY_PERSONA_SEP = "--"
 
@@ -118,10 +116,8 @@ def claim_thread(thread_id: str, owner: str) -> str:
     the row exists.
     """
     _check_id(thread_id)
-    # A default- id is derived from a name every caller can read off the
-    # roster, and first claim wins. Without this wall, one POST to a
-    # teammate's computed id took their unnamed thread for good: every later
-    # message of theirs 404s, and they cannot delete it to take it back.
+    # The id is computable from a roster name and the first claim wins, so a
+    # teammate could otherwise take this chat for good.
     if thread_id.startswith(DEFAULT_PREFIX) and thread_id != default_thread_id(owner):
         raise db.NotFound("No chat was found.")
     now = db.now()
@@ -134,13 +130,10 @@ def claim_thread(thread_id: str, owner: str) -> str:
             (thread_id, owner, now, now, owner),
         )
         if claimed:
-            # A session stored under an id with no thread row belongs to
-            # nobody who can claim it: a persona import from the file-era
-            # session store (backend/data/sessions/), or a bridge that closed
-            # after its chat was deleted. build_agent restores whatever sits
-            # here into the claimant's turn, so the new claim starts empty. Not
-            # a 404: under the owner's own default- id, a 404 locks them out of
-            # their unnamed thread for good.
+            # A session can wait under an id with no thread row
+            # (import_file_sessions stores every legacy directory), and
+            # build_agent would restore it into this turn. Not a 404: on the
+            # owner's own default- id that is a permanent lockout.
             from ..agents.session_store import delete_thread_sessions
 
             delete_thread_sessions(thread_id)
@@ -151,25 +144,18 @@ def claim_thread(thread_id: str, owner: str) -> str:
 
 
 def _title_from(text: str) -> str:
-    # "/as growth-mentor how do I..." titles as the question, not the plumbing.
-    # /flock belongs here too: routes/chat.py logs the RAW command on that path
-    # (the /as path logs the stripped message), so without the second branch
-    # every flock thread is named after the command instead of the question.
+    # A /flock turn and a refused /as log the raw command (routes/chat.py), so
+    # the title drops it.
     text = re.sub(r"^/(?:as|flock)\s+[a-z0-9-]+\s+", "", text.strip(), flags=re.I)
     line = text.splitlines()[0].strip() if text.strip() else "New chat"
     return line[:TITLE_LEN] + ("…" if len(line) > TITLE_LEN else "")
 
 
-# TITLE_PROMPT forbids each of these, which is the reason to strip them: a
-# prompt names a failure because models produce it anyway. Order matters -
-# the prefix comes off first, then the emphasis, then the quotes, or
-# 'Name: "Ship it"' keeps its opening quote after the closing one is gone.
+# TITLE_PROMPT forbids these and models still produce them. The label comes off
+# before the quotes, or 'Name: "Ship it"' keeps its opening quote.
 _TITLE_LABEL = re.compile(r"^(?:title|name)\s*[:\-]\s*", re.I)
-# the SINGLE curly pair is escaped because ruff rejects those two marks in
-# source as ambiguous with the ASCII quote (RUF001 in a string, RUF003 in
-# this comment, which is why they are named here and not shown); the double
-# pair is escaped only to keep the four together. A cloud model answers with them often - the straight
-# pair alone leaves "Ship it" in curly quotes in the sidebar.
+# Curly quotes are escaped because ruff rejects the single pair in source
+# (RUF001).
 _TITLE_QUOTES = "\"'" + "\u201c\u201d\u2018\u2019"
 
 
@@ -205,11 +191,8 @@ def pending_auto_title(thread_id: str, owner: str) -> tuple[str, str] | None:
         " ORDER BY id LIMIT 2",
         (thread_id,),
     )
-    # EXACTLY one user message, so a thread is summarized once and never again.
-    # Every failure here leaves the title still matching _title_from - a
-    # timeout, an empty answer, a model that echoes the derived line back.
-    # Without this bound each of those retries on every later turn, and the
-    # thread pays one model call per turn for the rest of its life.
+    # Exactly one: a failed summary leaves the derived title in place, so
+    # without this bound every later turn pays for another try.
     if len(firsts) != 1:
         return None
     if row["title"] != _title_from(firsts[0]["content"]):
@@ -248,8 +231,8 @@ def log_message(thread_id: str, owner: str, role: str, content: str) -> None:
     if not content.strip():
         return
     now = db.now()
-    # Only a USER message starts a chat. A reply logged after the chat was
-    # deleted (a flock or command turn holds no turn lease) recreated it.
+    # Only a user message starts a chat. A flock or command turn holds no
+    # lease, so its reply can land after a delete.
     if role == "user":
         db.execute(
             "INSERT INTO chat_threads"
@@ -262,8 +245,7 @@ def log_message(thread_id: str, owner: str, role: str, content: str) -> None:
     if row is None:
         return
     if row and (row["owner"] != owner or row["kind"] != "solo"):
-        # id collision with another owner or a private group: never cross-file
-        # a solo conversation into a transcript this route does not own
+        # Another owner's chat, or a private room.
         return
     if role == "user":
         db.execute(
@@ -286,16 +268,10 @@ def log_message(thread_id: str, owner: str, role: str, content: str) -> None:
     db.execute("UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now, thread_id))
 
 
-# The sidebar's own bound. Most-recently-touched first, so the cap drops the
-# threads nobody has opened in longest - the least wrong ones to drop, not
-# none: past this number the oldest thread does leave the sidebar, and only a
-# delete removes its rows.
+# Past this the chats untouched longest leave the sidebar. Their rows stay.
 THREAD_LIMIT = 500
-# alphabetical, so the cap drops the tail of the list rather than the newest
 FOLDER_LIMIT = 200
-# One transcript. A thread that reaches this has already been trimmed on the
-# model side by the conversation manager (agents/team_agent.py), so the cap
-# bounds the RESPONSE, not the conversation.
+# Bounds one response, not the conversation: get_message_page reaches the rest.
 MESSAGE_LIMIT = 1000
 
 
@@ -315,11 +291,6 @@ def _own(thread_id: str, owner: str) -> dict:
         (thread_id, owner),
     )
     if not row:
-        # NotFound, not ValueError: main.py's rule is that entity-lookup
-        # failures are 404 everywhere. This one answered 400, which the UI
-        # hits on every new chat (it reads messages before the first send
-        # stores the thread) and which reads as "your request was malformed"
-        # when the request was fine and the row simply is not there yet.
         raise db.NotFound("No chat was found.")
     return row
 
@@ -339,10 +310,7 @@ def thread_contains(thread_id: str, needle: str) -> bool:
 
 def get_messages(thread_id: str, owner: str) -> list[dict]:
     _own(thread_id, owner)
-    # newest MESSAGE_LIMIT, handed back oldest-first. Ordering DESC in the
-    # query and reversing here is what keeps the cap on the right end: a plain
-    # "ORDER BY id LIMIT n" returns the START of a long thread and hides
-    # everything the reader was last talking about.
+    # Newest first, then reversed: an ascending LIMIT returns the start.
     rows = db.query(
         "SELECT role, content, created_at FROM chat_messages WHERE thread_id = ?"
         " ORDER BY id DESC LIMIT ?",
@@ -370,7 +338,8 @@ def get_message_page(
     if cursor is not None and not db.query_one(
         "SELECT 1 FROM chat_messages WHERE thread_id = ? AND id = ?", (thread_id, cursor)
     ):
-        # A global ID probe distinguishes another owner's cursor from an absent one.
+        # The cursor is looked up inside this thread, so another person's
+        # message id answers like an absent one.
         raise db.NotFound("No chat message was found.")
     if through is not None:
         newer = db.query_row(
@@ -407,15 +376,12 @@ def _snippet(text: str, words: list[str]) -> str:
     """About 120 characters around the first match, every match in <b>. The
     client renders the tags as text runs, never as HTML
     (components/snippet.tsx), so a literal <b> in a message is cosmetic only."""
-    # collapsed before the window is cut: an indented code block spent the
-    # 60 characters on spaces, and the snippet showed the match alone
+    # Collapsed first, or indented code fills the window with spaces.
     text = " ".join(text.split())
-    # longest first: alternation takes the first branch that fits, so `cert`
-    # ahead of `certificate` bolds only the start of the longer word
+    # Longest first, or `cert` ahead of `certificate` bolds half the word.
     ordered = sorted(words, key=len, reverse=True)
     found = re.compile("|".join(re.escape(w) for w in ordered), re.IGNORECASE)
-    # None if the database collation matched a case form re.IGNORECASE does
-    # not: the snippet then shows the top of the message
+    # None when the database matched a case form that re.IGNORECASE does not.
     first = found.search(text)
     start = max(0, first.start() - _SNIPPET_SIDE) if first else 0
     end = (first.end() if first else 0) + _SNIPPET_SIDE
@@ -444,22 +410,19 @@ def search_chats(owner: str, member: str, q: str) -> dict:
     def every(column: str) -> str:
         return " AND ".join([f"{column} ILIKE ? ESCAPE '\\'"] * len(words))
 
-    # Per thread, newest message first on idx_chat_messages_thread: the scan
-    # reads only the messages in the caller's own chats. A plain join lets
-    # the planner filter the whole table, every person's chats.
-    # shortcut: no text index, so a search costs one pass over those
-    # messages, and when that gets slow the database owner installs pg_trgm
-    # (the app role cannot: deploy/postgres-init/10-app-role.sh) and a
-    # migration adds a gin_trgm_ops index on content.
-    # The solo branch keeps the sidebar's THREAD_LIMIT: runtime-provider.tsx
-    # loads a solo transcript only for a thread in GET /api/chats, so a hit
-    # past that cap would open an empty chat. A shared hit opens through its
-    # own route, whatever the list shows.
+    # One newest-first index scan per chat, so the search reads only the
+    # caller's messages. A plain join lets the planner scan every person's.
+    # shortcut: no text index, so a search costs one pass over those messages,
+    # and when that gets slow the database owner installs pg_trgm (the app role
+    # cannot: deploy/postgres-init/10-app-role.sh) and a migration adds a
+    # gin_trgm_ops index on content.
+    #
+    # The solo branch keeps THREAD_LIMIT because runtime-provider.tsx loads a
+    # transcript only for a chat in GET /api/chats. A hit past the cap would
+    # open an empty chat.
     with db.read_transaction():
-        # ILIKE costs text length times pattern length, and the caller picks
-        # both: long runs of one letter in their own chats, searched with a
-        # crafted 8-word pattern, took 6 to 9 seconds, and 8 at once held
-        # every worker in the sync thread pool (SKEIN_THREAD_POOL).
+        # ILIKE costs text length times pattern length and the caller picks
+        # both, so a few crafted searches could hold every worker thread.
         db.query_one("SELECT set_config('statement_timeout', ?, true)", (str(SEARCH_TIMEOUT_MS),))
         try:
             rows = db.query(
@@ -477,7 +440,7 @@ def search_chats(owner: str, member: str, q: str) -> dict:
                 f"  WHERE thread_id = mine.id AND deleted_at IS NULL AND {every('content')}"
                 "  ORDER BY id DESC LIMIT 1) hit ON TRUE"
                 f" WHERE hit.id IS NOT NULL OR ({every('mine.title')})"
-                # db.now() keeps whole seconds, so the message id orders a tie
+                # db.now() keeps whole seconds, so the message id breaks a tie
                 " ORDER BY matched_at DESC, hit.id DESC NULLS LAST, mine.id LIMIT ?",
                 (owner, THREAD_LIMIT, member or None, *patterns, *patterns, SEARCH_LIMIT + 1),
             )
@@ -516,9 +479,6 @@ def create_folder(owner: str, name: str) -> dict:
 
 def list_folders(owner: str) -> list[str]:
     """Union of registered folders and any legacy folder still on a thread."""
-    # Bounded like the two lists beside it. This one grows on a second axis -
-    # the UNION picks up every distinct folder string ever set on a thread, so
-    # it counts names that no chat_folders row remembers.
     rows = db.query(
         "SELECT name FROM chat_folders WHERE owner = ?"
         " UNION SELECT DISTINCT folder FROM chat_threads"
@@ -549,14 +509,8 @@ def _snap_folder(owner: str, wanted: str) -> str:
     differing only in case is filed. A decision computed over a truncated list is the bug
     api_keys.active_key_count exists to avoid, one file over.
     """
-    # Folded in Python, not in SQL. PostgreSQL's lower() is Unicode-aware, so
-    # it would fold "Été"/"été" together - but it still is not users.fold(),
-    # which also applies NFKC and strips zero-width joiners. One folding rule, in one place, or a
-    # name can be the same person here and a different one on the roster.
-    #
-    # Both queries stay UNCAPPED: this reads one owner's folders, and the
-    # docstring above is about a scan that stopped finding matches past
-    # FOLDER_LIMIT.
+    # Folded in Python: PostgreSQL's lower() lacks the NFKC step of users.fold,
+    # so one name could be two folders. Neither query is capped.
     target = fold(wanted)
     for row in db.query("SELECT name FROM chat_folders WHERE owner = ?", (owner,)):
         if fold(row["name"]) == target:
@@ -592,8 +546,8 @@ def set_thread_model(thread_id: str, owner: str, model_id: str) -> str:
         settings.check_menu_model(model_id)
     with db.transaction():
         _own(thread_id, owner)
-        # owner and kind in the UPDATE too: a delete between _own and here
-        # must not leave an activity row for a thread that is gone
+        # A delete can land after _own, and the ledger must not name a chat
+        # that is gone.
         changed = db.execute_rowcount(
             "UPDATE chat_threads SET model_id = ?, updated_at = ?"
             " WHERE id = ? AND owner = ? AND kind = 'solo'",
@@ -620,12 +574,10 @@ def set_thread_reasoning(thread_id: str, owner: str, level: str) -> str:
     level = (level or "").strip().lower()
     _check_id(thread_id)
     with db.transaction():
-        # FOR UPDATE, and before the check: the chat's model decides whether
-        # the level is accepted, and a /model between the read and the write
-        # validates it against a model the chat no longer runs. Ownership
-        # first, so a refusal never describes another person's chat. The team
-        # pick is not locked: a level it stops offering defers at turn time
-        # (settings.turn_reasoning) and is reported there.
+        # Locked before the check: a /model between the read and the write
+        # would validate the level against a model the chat no longer runs. The
+        # team pick is not locked, because settings.turn_reasoning drops a
+        # level that pick does not offer.
         row = db.query_one(
             "SELECT model_id FROM chat_threads"
             " WHERE id = ? AND owner = ? AND kind = 'solo' FOR UPDATE",
@@ -658,19 +610,15 @@ def update_thread(
 ) -> dict:
     _own(thread_id, owner)
     if engagement_id is not None:
-        # 0 clears; anything else must be a real engagement, because the link
-        # feeds cost attribution and a dangling id would silently bucket the
-        # thread's spend under an engagement that never existed
+        # 0 clears the link.
         if engagement_id == 0:
             db.execute(
                 "UPDATE chat_threads SET engagement_id = NULL, updated_at = ? WHERE id = ?",
                 (db.now(), thread_id),
             )
         else:
-            # filtered on the thread's OWNER, like every other link probe:
-            # unfiltered it accepted a scoped id and refused an absent one,
-            # and it attributed this thread's token spend to an engagement the
-            # owner cannot read (services/scope.py::Viewer.for_actor).
+            # The owner's own reach. Unfiltered, a hidden id would be accepted
+            # and an absent one refused, which tells them apart.
             efrag, ep = scope.visible_filter(scope.Viewer.for_actor(owner), "engagements")
             if not db.query_one(
                 f"SELECT 1 FROM engagements WHERE id = ? AND {efrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -690,7 +638,7 @@ def update_thread(
         wanted = folder.strip()[:FOLDER_LEN]
         if wanted:
             wanted = _snap_folder(owner, wanted)
-            # register it: a folder emptied later must not vanish
+            # registered, so the folder stays when its last chat leaves
             db.execute(
                 "INSERT INTO chat_folders (owner, name, created_at) VALUES (?, ?, ?)"
                 " ON CONFLICT DO NOTHING",
@@ -708,10 +656,8 @@ def delete_thread(thread_id: str, owner: str) -> dict:
     per-persona session variants) AND its flock traces - a deleted chat is
     gone."""
     _own(thread_id, owner)
-    # A turn in flight closes by logging its reply and its session. Deleted
-    # under it, the chat came back with one orphan message, and the orphan
-    # session replayed on the next chat with the same id (default- ids are
-    # derived from the name).
+    # A turn in flight still writes its reply and its session, and both need
+    # the rows this deletes. A persona turn leases `<thread>:<slug>`.
     if db.query_one(
         "SELECT 1 FROM job_runs WHERE (job = ? OR left(job, ?) = ?)"
         " AND NULLIF(lease_until, '')::timestamptz > clock_timestamp() LIMIT 1",
@@ -735,16 +681,12 @@ def remove_thread(thread_id: str) -> None:
 
     db.execute("DELETE FROM chat_messages WHERE thread_id = ?", (thread_id,))
     db.execute("DELETE FROM chat_threads WHERE id = ?", (thread_id,))
-    # a trace names the person, the thread, every member and what each spent,
-    # and GET /api/flocks/traces?thread=<id> keeps serving it. Left behind, the
-    # docstring above is false for every chat that ever called a flock.
+    # GET /api/flocks/traces still serves a trace whose chat is gone, and it
+    # names the person and what each member spent.
     db.execute("DELETE FROM flock_traces WHERE thread_id = ?", (thread_id,))
     delete_thread_sessions(thread_id)
-    # the file-era session store (backend/data/sessions/), until a cleanup
-    # release drops the directory: leftover files must go too, or they linger
-    # for a thread that is gone.
-    # Only the legacy separator here - the file store predates PERSONA_SEP,
-    # so no file on disk carries the new one.
+    # Leftover files of the legacy session store. It predates PERSONA_SEP, so
+    # only the legacy separator occurs on disk.
     for pattern in (f"session_{thread_id}", f"session_{thread_id}{_LEGACY_PERSONA_SEP}*"):
         for path in config.SESSIONS_DIR.glob(pattern):
             shutil.rmtree(path, ignore_errors=True)
@@ -767,9 +709,8 @@ def _invitation_missing() -> db.NotFound:
 
 
 def _participant_missing() -> db.NotFound:
-    # The actor is a verified member by the time this is raised, so the roster
-    # is already theirs to read: "no shared chat" here told a steward removing
-    # a person who had just left that the room itself was gone.
+    # The actor is a verified member here, so this can name the real cause.
+    # _shared_missing would say that the room itself is gone.
     return db.NotFound("That name is not a participant in this shared chat.")
 
 
@@ -901,10 +842,8 @@ def _shared_details(thread_id: str, person: str, *, resource_filter=None) -> dic
             "person": row["person"],
             "role": row["role"],
             "joined_at": row["joined_at"],
-            # Read cursors feed the room's "Seen by" line. They go only to
-            # members (this whole payload is membership-gated) and only for
-            # humans - an agent's cursor never moves and would read as a
-            # participant who never looks.
+            # Members only, for the "Seen by" line. An agent's cursor never
+            # moves, so it would show an agent that never looks.
             **(
                 {"kind": "agent"}
                 if row["kind"] == "agent"
@@ -934,8 +873,7 @@ def _shared_details(thread_id: str, person: str, *, resource_filter=None) -> dic
             },
         )
     ):
-        # the same per-row decision GET /api/engagements makes (routes/api.py):
-        # a denied engagement is reported as no link, never by name
+        # a denied engagement shows as no link, never by name
         engagement = None
     pending = (
         db.query(
@@ -1047,8 +985,8 @@ def add_shared_chat_agent(
         raise ValueError("agent is not on the configured bench")
     now = db.now()
     with db.transaction():
-        # Reserve both identities before the thread row. The opposite order can
-        # deadlock against a concurrent identity rename that then reaches this chat.
+        # Both identities before the thread row: users.rename_user locks in
+        # that order, and the reverse deadlocks with it.
         _hold_identities(actor, agent)
         agent_row = users.ensure_agent_identity(agent)
         if not agent_row["active"]:
@@ -1065,8 +1003,7 @@ def add_shared_chat_agent(
         )["n"]
         if int(count) >= SHARED_AGENT_LIMIT:
             raise db.Conflict("This shared chat already has four agents.")
-        # the system message first: its id is the join point, and every
-        # member sees which history the agent reads
+        # First, because its id is the join point.
         joined = _system_message(
             thread_id,
             f"{actor} added {agent} as an agent and shared the earlier messages with it."
@@ -1077,9 +1014,8 @@ def add_shared_chat_agent(
             now,
         )
         if not share_history:
-            # a re-added agent keeps its model session otherwise, and the next
-            # turn replays every earlier prompt: the pre-join history the
-            # system message just told every member it cannot read
+            # A re-added agent still has its old model session, which would
+            # replay the history that this message says it cannot read.
             db.execute(
                 "DELETE FROM sessions WHERE session_id IN (?, ?)",
                 (
@@ -1115,9 +1051,9 @@ def invite_to_shared_chat(
         raise ValueError("that person is already a participant")
     now = db.now()
     with db.transaction():
-        # A rename claims this identity before it rewrites memberships. Take the
-        # same lock first, then re-read the roster row, or an invitation can land
-        # under the name a concurrent rename just removed.
+        # users.rename_user takes this lock before it moves memberships. The
+        # roster row is read again under it, or the invitation can land on a
+        # name that a rename just removed.
         _hold_identities(inviter, target)
         target_row = db.query_one("SELECT kind, active FROM users WHERE name = ?", (target,))
         if not target_row or not target_row["active"]:
@@ -1218,9 +1154,8 @@ def accept_shared_chat_invitation(invitation_id: int, person: str) -> dict:
             return _shared_details(thread_id, person)
         if invitation["status"] != "pending":
             raise db.Conflict("This invitation is no longer pending.")
-        # After the status checks: a revoked invitee or a removed member is no
-        # longer in the room, and an archive refusal first told them whether
-        # it was archived.
+        # After the status checks, or a person who is no longer invited learns
+        # that the room is archived.
         _require_open(thread)
         db.execute(
             "INSERT INTO chat_members"
@@ -1462,11 +1397,10 @@ def delete_shared_message(thread_id: str, person: str, message_id: int) -> dict:
             raise PermissionError("Only the author can delete a message.")
         if row["deleted_at"]:
             return _public_message(row)
-        # Any running agent, not only one answering this message: the delete
-        # clears every agent session of the room, and a running turn keeps
-        # writing to its session. A claim takes the room lock held here
-        # (shared_chat_agents.claim_next), so no run starts between this
-        # check and the commit.
+        # Any running agent, not only one that answers this message: the delete
+        # clears every agent session of the room, and a running turn still
+        # writes to its own. claim_next takes the room lock held here, so no
+        # run can start before the commit.
         live = db.query_one(
             "SELECT 1 FROM chat_agent_runs WHERE thread_id = ?"
             " AND (status = 'running' OR execution_active = TRUE"
@@ -1482,17 +1416,17 @@ def delete_shared_message(thread_id: str, person: str, message_id: int) -> dict:
             "UPDATE chat_messages SET content = '', deleted_at = ? WHERE id = ? RETURNING *",
             (now, message_id),
         )
-        # an agent reply to this message answers text its author withdrew
+        # The agent's answer to it repeats text the author withdrew.
         db.execute(
             "UPDATE chat_messages SET content = '', deleted_at = ? WHERE id IN ("
             " SELECT response_message_id FROM chat_agent_runs WHERE thread_id = ?"
             " AND trigger_message_id = ?) AND deleted_at IS NULL",
             (now, thread_id, message_id),
         )
-        # A model session keeps the message in forms no search can find: a
-        # written summary, and the agent's own paraphrase. With the sessions
-        # gone, each agent re-reads the room from its join point on its next
-        # turn, and this message is a placeholder there (shared_chat_agents._prompt).
+        # A model session holds the message as a summary or a paraphrase, which
+        # no search can find. Without a session, an agent reads the room again
+        # from its join point, where this message is a placeholder
+        # (shared_chat_agents._prompt).
         from ..agents.session_store import delete_thread_sessions
 
         delete_thread_sessions(thread_id)

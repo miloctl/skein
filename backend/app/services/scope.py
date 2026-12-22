@@ -31,24 +31,20 @@ from .. import db
 from ..identity_names import CORE_MACHINE_SUBJECTS
 from . import crews
 
-# The three tiers. `workspace` is the migration default, so a deployment that
-# never touches the picker behaves exactly as it did before the column landed.
 PRIVATE = "private"
 CREW = "crew"
 WORKSPACE = "workspace"
 TIERS = (PRIVATE, CREW, WORKSPACE)
 
 
-# Never a real identity: `anonymous` is the pre-name-pick fallback
-# (routes/deps.py) that every unnamed caller shares, and `agent` is the
-# chat-tool default (agents/identity.py). Either as a viewer would hand one
-# unnamed reader another unnamed writer's private rows.
+# Never a real identity: `anonymous` is every unnamed caller (routes/deps.py),
+# and `agent` is the chat-tool default (agents/identity.py). As a viewer,
+# either would read another unnamed writer's private rows.
 _NOT_A_VIEWER = frozenset({"", "anonymous", "agent"})
 
 
-# Actors with no person behind them. `activity.SYSTEM_ACTORS` is the display
-# side of the same idea; this one is the authorization side and adds the
-# never-a-viewer names, so the two are not merged.
+# For authorization. activity.SYSTEM_ACTORS decides whose rows every feed
+# shows, and `anonymous` must not be among them, so the two stay separate.
 _SYSTEM_ACTORS = CORE_MACHINE_SUBJECTS | _NOT_A_VIEWER
 
 
@@ -71,17 +67,11 @@ class Viewer:
     __slots__ = ("crew_ids", "name")
 
     def __init__(self, name: str, strong: bool):
-        # _SYSTEM_ACTORS, not _NOT_A_VIEWER: `scheduler` is a machine to
-        # is_machine but not in _NOT_A_VIEWER, so the narrower list makes it a
-        # full viewer here, with an author arm over every row the scheduler
-        # writes. The static set only, never the is_agent lookup: this runs on
-        # every request, and an agent-owned key is already refused on REST
-        # (routes/deps.py).
+        # The static names only. An is_agent read here would run on every
+        # request, and routes/deps.py already refuses an agent on REST.
         weak = not strong or name in _SYSTEM_ACTORS
         self.name = "" if weak else name
-        # resolved ONCE per viewer, not once per query. One dashboard load
-        # fans out to roughly 27 scoped reads, and each would repeat this
-        # SELECT for an answer that cannot change mid-request.
+        # Read once, so every query in one response sees the same crews.
         self.crew_ids: list[int] = crews.crews_of(self.name) if self.name else []
 
     @classmethod
@@ -147,9 +137,6 @@ def audience(tier: str, crew_id: int | None, writer: Viewer) -> Viewer:
     """
     if tier == PRIVATE:
         return writer
-    # `crew_id in writer.crew_ids`, not just `tier == CREW`: membership is what
-    # makes for_crew a narrowing. Without it the writer is an author-only
-    # reader, and the two sets intersect at the workspace tier and nowhere else.
     if tier == CREW and crew_id and crew_id in writer.crew_ids:
         return Viewer.for_crew(crew_id)
     return NOBODY
@@ -205,14 +192,9 @@ def is_machine(actor: str) -> bool:
     return is_agent(actor)
 
 
-# What a workspace-wide result reads. A digest or a snapshot has no viewer -
-# "who is this digest for" has no answer - so it takes the workspace tier and
-# nothing else. NOT every job reads through this: promises.chase_received
-# reads every tier and limits who it tells, so a job's result is not safe to
-# publish because a job made it. Spliced as a literal rather than through
-# visible_filter because these are hand-written SQL strings with their own
-# params, and a fragment with a bound parameter would have to be threaded into
-# each one's tuple.
+# What a result with no viewer reads, such as a digest or a snapshot. Not every
+# job uses it: promises.chase_received reads every tier and limits who it
+# tells, so a job's result is not safe to publish because a job made it.
 WORKSPACE_ONLY = f"visibility = '{WORKSPACE}'"
 
 
@@ -247,9 +229,6 @@ def resolve_write(visibility: str, crew_id: int, *, actor: str) -> tuple[str, in
     if visibility != CREW:
         raise ValueError(f"visibility must be one of {', '.join(TIERS)}")
     if not crew_id:
-        # what happened, then the fix (CLAUDE.md). Fix-only, the caller who
-        # sent visibility=crew with no crew_id gets an instruction and no
-        # diagnosis.
         raise ValueError("a crew tier needs a crew. Pick the crew this belongs to.")
     crews.assert_writable(crew_id, actor)
     return CREW, crew_id
@@ -289,14 +268,10 @@ def assert_readable_by(
     if person and person == author:
         return
     if tier == PRIVATE and person:
-        # names no name: the value came from the caller, and an error never
-        # echoes a rejected value back (CLAUDE.md)
+        # Names nobody: an error never echoes the rejected value.
         raise ValueError(
-            # The remedy has to be one EVERY caller can take. "leave the
-            # {label} empty" is not: delegate_task refuses an empty sponsor
-            # two checks earlier. Both remedies below are always available,
-            # and both name the picker's own labels rather than the tier
-            # names (docs/LEXICON.md).
+            # The remedy must work for every caller. delegate_task refuses an
+            # empty sponsor, so this cannot say to leave the {label} empty.
             f'"only you" means one reader, so this takes no {label}.'
             f" Pick a crew, or make it visible to everyone on the roster."
         )
@@ -390,32 +365,18 @@ def assert_editable(table: str, row: dict, actor: str, *, verb: str = "") -> Non
     if tier == WORKSPACE:
         return
     if tier == CREW and actor != "anonymous" and is_machine(actor):
-        # A crew is a set of PEOPLE, and this check answers "may this person
-        # read it". A machine actor is the mechanism, not a reader: the forge
-        # webhook moves a task on a push, review.approve_change applies with
-        # actor=proposed_by (the agent slug, never the approving human), and
-        # the delegation trio runs as the agent. Refusing them turned every
-        # agent proposal against a crew row into a permanent auto-reject that
-        # told the reviewer the row had vanished, while it sat on their screen.
-        #
-        # `anonymous` is excluded: it is the trusted-header caller who sent no
-        # X-User (routes/deps.py), a person who picked no name, not a
-        # mechanism. Counted as a machine, any caller edited every crew row by
-        # leaving the header out.
-        #
-        # PRIVATE deliberately falls through to the checks below: a machine
-        # reaching a private row is already wrong. delegation.delegate_task
-        # refuses a private task by itself, and it must: assert_readable_by
-        # lets a private row name its own author.
+        # A machine actor is the mechanism, not a reader: the forge webhook
+        # moves crew tasks, and review.approve_change applies a proposal as the
+        # agent that filed it. `anonymous` is a person who sent no X-User
+        # (routes/deps.py), so it takes the checks below, and a private row
+        # takes them for every actor.
         return
     author_column = CLASSIFIED.get(table)
     if author_column is None:
-        # KeyError, not ValueError - see visible_filter below for why
+        # KeyError for the reason in visible_filter below.
         raise KeyError(f"{table!r} carries no visibility tier - see scope.CLASSIFIED")
-    # `actor not in _NOT_A_VIEWER`, the same bar Viewer applies to a reader.
-    # Without it every tool call authors rows as the literal "agent", so one
-    # agent's private note matched another agent's delete on `author == actor`
-    # and the two shared an identity the product never gave them.
+    # Every chat with no persona writes as `agent`, so a match on that name is
+    # not proof of authorship.
     if actor not in _NOT_A_VIEWER and row[author_column] == actor:
         return
     if tier == CREW and actor not in _NOT_A_VIEWER and row["crew_id"] in crews.crews_of(actor):
@@ -475,22 +436,17 @@ def visible_filter(viewer: Viewer, table: str, alias: str = "") -> tuple[str, li
     """
     author_column = CLASSIFIED.get(table)
     if author_column is None:
-        # KeyError, not ValueError: app/main.py maps ValueError to 400, and
-        # `table` is a literal at every call site - a miss here is our bug, so
-        # it has to stay a 500 (CLAUDE.md, "Input errors are 4xx")
+        # KeyError, not ValueError: app/main.py maps ValueError to 400, and a
+        # table missing from the map is our bug, so it must stay a 500.
         raise KeyError(f"{table!r} carries no visibility tier - see scope.CLASSIFIED")
     p = f"{alias}." if alias else ""
     parts = [f"{p}visibility = ?"]
     params: list = [WORKSPACE]
-    # the author disjunct only when there IS an author. A nameless viewer with
-    # crews is Viewer.for_crew - an AUDIENCE rather than a person (see
-    # scope.audience) - and giving it the author arm would put the writer's
-    # own private rows into a document written for somebody else.
+    # A viewer with no name takes no author arm: Viewer.for_crew is an
+    # audience, and an empty name would match every row with no author.
     if viewer.name:
-        # QUOTED: memories' author column is `user`, which unquoted is
-        # CURRENT_USER. The arm then compared the database role name, so an
-        # addressee never read their own private memory and a person named
-        # like the role read every one.
+        # Quoted: the author column of memories is `user`, and an unquoted
+        # `user` is CURRENT_USER, the database role.
         parts.append(f'{p}"{author_column}" = ?')
         params.append(viewer.name)
     if viewer.crew_ids:
@@ -501,10 +457,8 @@ def visible_filter(viewer: Viewer, table: str, alias: str = "") -> tuple[str, li
     return "(" + " OR ".join(parts) + ")", params
 
 
-# What a scoped row is called when the viewer may not read its name. One
-# string for all four capacity surfaces, so the same condition reads the same
-# way (docs/LEXICON.md). It carries a number wherever it renders
-# ("other work (60%)"), so it stays plain.
+# The name every capacity surface shows for a row the viewer cannot read. It
+# renders beside a number ("other work (60%)"), so it stays plain.
 OTHER_WORK = "other work"
 
 
@@ -528,22 +482,15 @@ def visible_name(viewer: Viewer, table: str, column: str, alias: str = "") -> tu
     return f"CASE WHEN {frag} THEN {column} ELSE ? END", [*params, OTHER_WORK]
 
 
-# The inventory. Every table is here or in UNSCOPED, and
-# tests/test_scope.py walks the catalog and fails on anything in neither.
-#
-# An inventory is only as good as the direction CI checks. Both other
-# enumerate-everything structures here (services/admin.py::TABLES and
-# services/users.py::_ATTRIBUTION) carry a test in each direction for that
-# reason: a table missing from the map, and a map entry naming a table that
-# is gone. tests/test_scope.py holds both for this one.
+# Every table is in CLASSIFIED or UNSCOPED. tests/test_scope.py walks the
+# catalog and fails on a table in neither, and on an entry whose table is gone.
 
 # table -> the column that decides authorship for the tier filter.
 # Every table here carries `visibility` and `crew_id`.
 CLASSIFIED: dict[str, str] = {
-    # `person`, not `created_by`: an absence is filed FOR someone, often by
-    # someone else (absences.py resolves any teammate). The deliberate cost is
-    # that the filer cannot read a scoped absence they wrote for a colleague.
-    # Whose calendar it is outranks who typed it.
+    # `person`, not `created_by`: a teammate can file an absence for someone,
+    # and it belongs to the person who is away. The filer cannot read a private
+    # one back.
     "absences": "person",
     "artifacts": "created_by",
     "blockers": "created_by",
@@ -554,15 +501,13 @@ CLASSIFIED: dict[str, str] = {
     "events": "created_by",
     "intake_requests": "created_by",
     "lessons": "created_by",
-    # `user`, not `created_by`: tools/memory.py writes created_by =
-    # agent_identity(), so every memory an agent saves is authored by "agent".
-    # On created_by, a private memory would be readable by no human at all
-    # while still being injected into a system prompt.
+    # `user`, not `created_by`: a memory that an agent saves has the agent as
+    # created_by (tools/memory.py), so the person it is for could not read a
+    # private one.
     "memories": "user",
     "milestones": "created_by",
-    # `author`, not `created_by`: collab.save_note binds created_by to
-    # `actor or author`, and the actor is the agent slug on the tool path.
-    # Same hazard as memories above. standups already gets this right.
+    # `author`, not `created_by`: on the tool path collab.save_note stores the
+    # agent in created_by.
     "notes": "author",
     "promises": "created_by",
     "questions": "created_by",
@@ -571,12 +516,8 @@ CLASSIFIED: dict[str, str] = {
     "tasks": "created_by",
 }
 
-# table -> what a reader calls one row of it. Not `table[:-1]`, which renders
-# "memorie" and "intake_request" - an identifier, underscore included, in a
-# sentence a person reads. Parity with CLASSIFIED is pinned by
-# tests/test_scope.py::test_every_classified_table_has_a_reader_facing_noun -
-# a CLASSIFIED table with no entry here raises KeyError inside scope.missing,
-# which turns every not-found path for that table into a 500.
+# table -> what a reader calls one row of it. `table[:-1]` gives "memorie" and
+# "intake_request".
 NOUN: dict[str, str] = {
     "absences": "absence",
     "artifacts": "artifact",
@@ -598,8 +539,7 @@ NOUN: dict[str, str] = {
     "tasks": "task",
 }
 
-# table -> why a visibility tier does not belong on it. A reason, not a shrug:
-# an absence with no comment reads as an oversight to the next reader.
+# table -> why it carries no visibility tier. Every entry needs a reason.
 UNSCOPED: dict[str, str] = {
     # --- already scoped, by a stronger mechanism than a column ---
     "document_revisions": (

@@ -26,17 +26,13 @@ from .. import db
 from . import refs, scope, wording
 from .slas import STALE_WIP_DAYS
 
-# What each condition is worth. These are not measurements - they are an
-# ordering the team can argue with, written in one place so the argument has
-# somewhere to happen. The rule they encode: a commitment already broken
-# outranks one about to break, and both outrank a thing that is merely untidy.
+# Not measurements. An order the team can argue with: a commitment already
+# broken comes above one about to break, and both come above work that is only
+# untidy.
 #
-# KIND decides the band and nothing else moves a row out of it. Age and reach
-# order rows WITHIN a band (see the sort key in `interventions`). Folded into
-# one number instead, the aging term was two thirds the size of this whole
-# table: a 30-day-old stale decision reached 90, level with a red engagement
-# and above a promise broken last Tuesday, so the two conditions the table
-# calls untidy sorted above the two it calls serious.
+# The kind alone sets the band. Reach and age order the rows inside it
+# (_order), because a sum lets an old untidy row climb past a broken
+# commitment.
 _WEIGHT = {
     "blocker_escalated": 100,
     "engagement_red": 90,
@@ -61,9 +57,6 @@ def _age_days(stamp: str | None) -> int:
     if not stamp:
         return 0
     try:
-        # db.local_day for a timestamp, never the raw slice: half these call
-        # sites pass a UTC timestamp and the rest a date column, and the slice
-        # buckets evening work under the wrong day for any zone behind UTC.
         day = db.local_day(stamp) if "T" in stamp else stamp[:10]
         gap = db.today() - date.fromisoformat(day)
     except ValueError:
@@ -81,12 +74,9 @@ def _order(kind: str, *, age: int = 0, reach: int = 0) -> tuple[int, int, int]:
     return (_WEIGHT.get(kind, 10), reach, min(age, 30))
 
 
-# Findings whose subject a raw arm above already files. The finding survives on
-# /insights with its disposition controls; it does not ride this queue twice
-# under a generic triage verb that replaces the rule's own instruction.
-#
-# Only rules that name the SAME ROW as a raw arm belong here. `review_stall`
-# and `question_aging` stay: nothing else in this queue reports them.
+# A rule belongs here only if an arm below emits the same row. The arm names
+# the owner and the action, and the finding stays on /insights. A rule whose
+# row no arm emits is lost from this queue.
 _RESTATED_BY_A_RAW_ARM = frozenset(
     {
         "promise_due",  # section 3 emits the promise itself
@@ -96,14 +86,9 @@ _RESTATED_BY_A_RAW_ARM = frozenset(
     }
 )
 
-# Rules only whoever runs the server can act on. This queue is the Monday
-# meeting's running order, and job_stale is severity high, so a stale cron
-# outranked an overdue promise to a customer - on the seeded team, four of
-# the top eight calls were Skein's own plumbing. These rules keep firing and
-# keep their surfaces (Insights, the digest, OperationsCard on /settings);
-# they are only out of the meeting agenda.
-# `budget` stays IN the queue on purpose: month-over-budget is a spend
-# decision with a decision-maker in the room, not a server condition.
+# Rules that only whoever runs the server can act on. They stay on /insights,
+# in the digest and on /settings. `budget` is absent on purpose: the people in
+# the meeting decide about spend.
 _SYSTEM_AUDIENCE = frozenset(
     {
         "job_stale",  # the scheduler did not run - process/config
@@ -137,23 +122,17 @@ def finding_label(rule_id: str) -> str:
     return _RULE_LABELS.get(rule_id, rule_id.replace("_", " ").capitalize())
 
 
-# A finding is minted at most once per ISO week, so a condition that CLEARS
-# mid-week kept presenting as a current call for up to six days: "the review
-# queue is stalled: 3 proposals (#4, #5, #13)" sat high in the Monday order
-# with all three settled - and a manager who checks and finds nothing learns
-# to distrust the queue. Rules whose condition is one cheap read get that
-# read at queue time. Only short-lived, cheaply-verifiable conditions belong
-# here: a windowed trend (rejection_spike, interrupt_load) is true ABOUT its
-# window however this week ends, and re-deriving it would be a second
-# definition of the rule.
+# A finding is filed at most once per ISO week, so a condition that clears on
+# Tuesday stays listed until Sunday. These rules are one cheap read, made again
+# when the queue is built. A rule about a window (rejection_spike) does not
+# belong here: it stays true of its window.
 def _review_stall_still_true(finding: dict) -> bool:
     row = db.query_one("SELECT COUNT(*) AS n FROM pending_changes WHERE status = 'pending'")
     return (row or {}).get("n", 0) > 0
 
 
 def _question_still_open(finding: dict) -> bool:
-    # status only, by id, boolean out - the finding row already passed the
-    # queue's own policy read; this decides whether it is STILL a call
+    # The status by id and nothing else, so no text of the row leaves here.
     row = db.query_one(
         "SELECT 1 FROM questions WHERE id = ? AND status = 'open'",
         (finding["receipt"].get("question_id", 0),),
@@ -198,10 +177,8 @@ def _dedupe(rows: list[dict]) -> list[dict]:
     return out
 
 
-# Rules whose message ENDS with what to do (services/insights.py). Every other
-# rule ends with a statement, and a statement in the action slot tells the
-# reader nothing to do. A rule left out of this set shows the generic triage
-# line, so add a new rule here when its message ends with an instruction.
+# Rules whose message ends with what to do (insights.py). Add a rule here when
+# its message ends that way, or its row shows the generic line.
 _ENDS_WITH_INSTRUCTION = frozenset(
     {
         "authority_stale",
@@ -218,8 +195,7 @@ def _finding_action(finding: dict) -> str:
     """What to do about a finding: the rule's own instruction when its message
     ends with one, and the generic triage verbs when it does not."""
     if finding["rule_id"] in _ENDS_WITH_INSTRUCTION:
-        # the LAST separator of either kind: a message can quote a title, and
-        # a title can hold " - " or ". " itself
+        # The last separator, because a quoted title can hold one too.
         tail = re.split(r" - |\. ", finding["message"])[-1].rstrip(".")
         return tail[:1].upper() + tail[1:]
     return "Convert it to work, defer it with a date, or dismiss it with a reason"
@@ -242,10 +218,8 @@ def _finding_receipt(finding: dict) -> str:
         if stem in refs.TARGETS and isinstance(value, int):
             parts.append(f"{stem} #{value}")
         elif isinstance(value, list):
-            # a rule may store whole rows here (review_stall keeps its pending
-            # proposals). str() on that list printed a page of Python dicts
-            # into the meeting agenda - the count and the ids are the receipt,
-            # the rows themselves stay on /insights.
+            # A rule can store whole rows (review_stall). The count and the ids
+            # are the receipt.
             ids = [v["id"] for v in value if isinstance(v, dict) and isinstance(v.get("id"), int)]
             named = f" ({', '.join(f'#{i}' for i in ids[:5])})" if ids else ""
             parts.append(f"{key.replace('_', ' ')}: {wording.count(len(value), 'row')}{named}")
@@ -275,8 +249,7 @@ def interventions(
     out: list[dict] = []
     today = db.today().isoformat()
 
-    # 1. Engagement health. The receipts are already written; this adds the
-    #    ordering and the action.
+    # 1. Engagement health.
     for eng in engagement_health(viewer, resource_filter=resource_filter):
         if eng["health"] == "green":
             continue
@@ -299,24 +272,16 @@ def interventions(
                     "engagement_red" if red else "engagement_yellow",
                     reach=len(eng["receipts"]),
                 ),
-                # the engagement's own page, the same target `lib/entity-ref.ts`
-                # resolves an `engagement #N` reference to. `#engagement-N` was
-                # an anchor no page renders, so the row's title landed on a
-                # list with nothing to scroll to.
                 "link": f"/engagement/{eng['id']}",
             }
         )
 
-    # 2. Escalated blockers. The register escalates on its own clock, so
-    #    ranking it against everything else happens only here.
+    # 2. Escalated blockers.
     bfrag, bp = scope.visible_filter(viewer, "blockers", alias="b")
     for b in db.query(
         f"SELECT b.id, b.title, b.owner, b.impact, b.escalated_at, b.created_at, b.task_id"  # noqa: S608 - scope.visible_filter emits only bound marks
-        # LIMITed before the per-row `downstream` walk below, which costs up
-        # to eleven queries each. Unbounded, a register nobody has drained runs
-        # thousands of round trips and then the cap discards almost all of it -
-        # the worse the state, the slower the page that exists to fix it.
-        # Oldest escalation first: it has been shouting longest.
+        # The LIMIT comes before the `downstream` walk, which costs several
+        # queries per row. Oldest escalation first.
         f" FROM blockers b WHERE b.status = 'escalated' AND {bfrag}"
         " ORDER BY b.escalated_at NULLS FIRST, b.created_at LIMIT 10",
         tuple(bp),
@@ -342,15 +307,12 @@ def interventions(
                     )
                 ],
                 "order": _order("blocker_escalated", age=_age_days(b["escalated_at"]), reach=reach),
-                # the ROW: no element ever carried `#blockers`, so the fragment
-                # did nothing. `blocker-N` is on the row in
-                # app/dashboard/page.tsx.
+                # The row id is in app/dashboard/page.tsx.
                 "link": f"/dashboard#blocker-{b['id']}",
             }
         )
 
-    # 3. Overdue external promises. The one class of commitment whose reader is
-    #    outside the team and cannot be re-planned by talking to each other.
+    # 3. Overdue promises that the team gave, to outsiders and to each other.
     for p in db.query(
         f"SELECT id, promise, to_whom, due_date, created_by FROM promises"  # noqa: S608 - module constant
         f" WHERE status = 'open' AND direction = 'given' AND {scope.WORKSPACE_ONLY}"
@@ -372,8 +334,7 @@ def interventions(
             }
         )
 
-    # 4. Work with no owner. Not a findings rule and not a health receipt:
-    #    this is the only surface that reports it.
+    # 4. Due work with no owner.
     tfrag, tp = scope.visible_filter(viewer, "tasks", alias="t")
     for t in db.query(
         f"SELECT t.id, t.title, t.due_date FROM tasks t"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -396,21 +357,8 @@ def interventions(
             }
         )
 
-    # 5. Findings the team has not dispositioned. A dismissed or converted
-    #    finding is a decision already made, and re-ranking it here would ask
-    #    the manager to make it twice.
-    #    EVERY filter runs before the [:30] budget, not inside the loop: a
-    #    row the loop would skip still spends a slot when the slice comes
-    #    first, and a run of already-handled findings - or a deployment with
-    #    thirty stale jobs - silently shortens this arm to nothing.
-    #
-    #    On _RESTATED_BY_A_RAW_ARM: a rule whose subject a raw arm above
-    #    already filed is not filed twice. `promise_due` fires on the same
-    #    overdue promise section 3 emits: the manager saw promise #14 at one
-    #    band saying "settle it or renegotiate" and again three rows down at
-    #    another saying "convert it to work". The raw arm wins because it
-    #    names the owner and the real transition; the finding keeps its
-    #    disposition controls on its own page.
+    # 5. Findings with no disposition. Every filter runs before the [:30], or a
+    # skipped row spends a slot.
     fresh = [
         f
         for f in list_findings(weeks=4, limit=200)
@@ -427,28 +375,16 @@ def interventions(
                 "kind": kind,
                 "entity": "finding",
                 "entity_id": f["id"],
-                # the message IS the finding, so it is the title and nothing
-                # else. `condition` names the rule instead: a card that put the
-                # same sentence in the heading, the condition and the receipt
-                # printed it three times and said one thing.
                 "title": f["message"],
                 "condition": f"{f['severity']} · {f.get('label') or finding_label(str(f['rule_id']))}",
-                # no owner, ever. `findings.subject` is the dedupe key for the
-                # (rule, subject, week) fire - "anchor:44", "promise-1",
-                # "job:digest" - so rendering it as a person put row keys where
-                # every other kind puts a name to go and talk to.
+                # `subject` is a dedupe key such as "promise-1", and not a
+                # person.
                 "owner": "",
                 "action": _finding_action(f),
-                # the STORED receipt, recorded at fire time, not the message
-                # again: the ids and numbers are what let a reader check the
-                # rule rather than take its word (services/insights.py).
                 "receipts": [refs.receipt(_finding_receipt(f))],
                 "order": _order(kind),
-                # the engagement this finding is ABOUT, when its rule recorded
-                # one. Carried on the row rather than re-derived by every
-                # reader: `engagement_brief._mine` narrows on it, and the link
-                # below is built from the same value, so a row cannot land on a
-                # page that then says it does not belong there.
+                # engagement_brief._mine narrows on this value, and the link
+                # below uses it.
                 "engagement_id": (
                     f["receipt"].get("engagement_id")
                     if isinstance(f.get("receipt"), dict)
@@ -462,9 +398,7 @@ def interventions(
             }
         )
 
-    # 6. Stale decisions the team never re-confirmed. My Day shows a person
-    #    only their OWN (services/briefing.py); the ones whose author has moved
-    #    on are the ones with nobody left to notice them.
+    # 6. Stale decisions. My Day shows a person only their own (briefing.py).
     for d in db.query(
         f"SELECT id, title, decided_by, review_by FROM decisions"  # noqa: S608 - module constant
         f" WHERE status = 'stale' AND {scope.WORKSPACE_ONLY} ORDER BY review_by NULLS FIRST LIMIT 10"
@@ -486,8 +420,7 @@ def interventions(
             }
         )
 
-    # 7. Work in progress that has not moved. The flow metrics count it;
-    #    this names the assignee, which is who a count cannot name.
+    # 7. Work in progress that has not moved.
     cutoff = db.local_midnight_utc(db.today() - timedelta(days=STALE_WIP_DAYS))
     for t in db.query(
         f"SELECT t.id, t.title, t.assignee, t.updated_at FROM tasks t"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -529,9 +462,8 @@ def interventions(
             )
         ]
 
-    # band, then reach, then age, then a stable tie-break. `order` is internal
-    # and never rendered: a number beside a row invites the reader to argue
-    # with the arithmetic instead of with the receipt.
+    # `order` never leaves this function: a number beside a row invites an
+    # argument about the number.
     out.sort(key=lambda r: (tuple(-v for v in r["order"]), r["entity"], r["entity_id"]))
     out = _dedupe(out)
     for row in out:

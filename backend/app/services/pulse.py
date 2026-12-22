@@ -20,11 +20,7 @@ def season() -> dict:
         "label": f"{start.year}·S{n + 1}",
         "start": start.isoformat(),
         "end": end.isoformat(),
-        # `start` is the DATE, for display and for date columns. `start_ts` is
-        # the same boundary as an instant, for the timestamp columns
-        # (created_at, resolved_at, closed_at) that every season count filters
-        # on. Bound to the date, those windows begin at UTC midnight - so work
-        # finished in the last evening of a season counts into the next one.
+        # The same boundary as an instant, for the timestamp columns.
         "start_ts": db.local_midnight_utc(start),
         "days_left": (end - db.today()).days,
     }
@@ -50,20 +46,9 @@ def standup_chain() -> dict:
     ]
     if not humans:
         return {"chain": 0, "humans": 0}
-    # One range scan, never a per-day substr() query: substr(created_at)
-    # defeats every index, so a per-day probe full-scans standups once per
-    # loop step - up to 90 scans per call. 130 days covers the 90 loop steps
-    # plus the weekend rewind below; the range predicate rides
-    # idx_standups_created.
+    # 130 days covers the 90 steps of the loop and its weekend rewind.
     lookback = db.local_midnight_utc(db.today() - timedelta(days=130))
     by_day: dict[str, set[str]] = {}
-    # Bucketed in Python by TEAM day, not by substr(created_at) - that is the
-    # UTC day, and the loop below walks local dates. Mixed, a standup posted
-    # after 20:00 in New York lands in tomorrow's bucket, can never satisfy
-    # the day it was written on, and silently resets the team's whole chain.
-    # Still one range scan on idx_standups_created: the GROUP BY moved into
-    # the set, it did not become a per-day probe.
-    # workspace standups only, like every count on the strip (pulse below)
     for r in db.query(
         f"SELECT created_at, author FROM standups WHERE {WORKSPACE_ONLY} AND created_at >= ?",  # noqa: S608 - scope constant
         (lookback,),
@@ -98,9 +83,8 @@ def blocker_speedrun() -> list[dict]:
         " AS avg_hours,"
         " ROUND(MIN((EXTRACT(epoch FROM resolved_at::timestamptz - created_at::timestamptz) / 86400.0) * 24)::numeric, 1)"
         " AS best_hours"
-        # resolved_at >= created_at: a row resolved before it was raised is a
-        # data fault, and averaged in it printed a negative clear time on the
-        # season strip - the same guard insights._resolve_hours applies
+        # A row resolved before it was raised is a data fault, and it averages
+        # in as a negative clear time.
         f" FROM blockers WHERE {WORKSPACE_ONLY} AND status = 'resolved' AND resolved_at >= ?"
         " AND resolved_at >= created_at"
         " GROUP BY impact"
@@ -112,9 +96,7 @@ def blocker_speedrun() -> list[dict]:
 
 
 def pulse() -> dict:
-    # Every count reads the workspace tier (scope.WORKSPACE_ONLY), like the
-    # insights rules: the strip is one number for everybody, and a private
-    # blocker moved `blockers_open` for readers whose list stayed empty.
+    # One strip for every reader, so each count reads the workspace tier.
     s = season()
     open_blockers = db.query_one(
         f"SELECT COUNT(*) AS n FROM blockers WHERE {WORKSPACE_ONLY} AND status != 'resolved'"  # noqa: S608 - scope constant
@@ -132,10 +114,6 @@ def pulse() -> dict:
         " AND status = 'closed' AND closed_at >= ?",
         (s["start_ts"],),
     )
-    # milestones too: most six-week seasons close zero engagements, so a
-    # counter of engagements alone read 0 over a season where three
-    # milestones landed - a scoreboard that only says failure stops being
-    # read. The strip shows the sum and names both parts.
     milestones_shipped = db.query_one(
         f"SELECT COUNT(*) AS n FROM milestones WHERE {WORKSPACE_ONLY} AND status = 'done'"  # noqa: S608 - scope constant
         " AND completed_at IS NOT NULL AND completed_at >= ?",

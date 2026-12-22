@@ -21,15 +21,13 @@ from datetime import timedelta
 
 from . import refs, scope
 
-# How many open tasks the brief lists. The page STATES this cap: a list that
-# truncates in silence reads as "this is everything", and the engagement most
-# worth reading is the one with too much open work.
+# How many open tasks the brief lists. frontend/app/engagement/[id]/page.tsx
+# holds the same number and shows "50+" at it.
 TASK_CAP = 50
 
-# How deep into the portfolio queue this brief looks before narrowing. The
-# queue is ranked across every engagement, so a shallow window silently drops
-# this engagement's rows behind another's - and the card would then say nothing
-# is escalated directly above a blocker card showing one that is.
+# How many rows of the portfolio queue this brief reads before it narrows them.
+# The queue ranks every engagement, so a small window drops this engagement's
+# rows behind another's. The page names the window it read.
 QUEUE_SCAN = 50
 
 
@@ -61,9 +59,8 @@ def brief(
     if not eng:
         raise scope.missing("engagements", engagement_id)
 
-    # health and its movement come from the SAME pass every other surface
-    # reads, filtered to this engagement - a second computation here would be
-    # a second definition of red
+    # The pass that every other surface reads, so there is one definition of
+    # red.
     health = next(
         (
             h
@@ -89,9 +86,6 @@ def brief(
     milestones = policy_context.filter_resource_rows(
         "milestone", milestones, viewer, resource_filter
     )
-    # BOTH paths to the engagement, deduped by the query itself: a task reaches
-    # one through its own engagement_id or through its milestone's, and
-    # portfolio.engagement_health counts it the same way
     tasks = redact_task_relationships(
         consistent_task_rows(
             db.query(
@@ -100,8 +94,6 @@ def brief(
                 " AND t.status NOT IN ('done', 'void')"
                 " ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1"
                 " WHEN 'medium' THEN 2 ELSE 3 END, t.due_date IS NULL, t.due_date, t.id"
-                # capped, and the page says so: an engagement with eighty open tasks
-                # buried the drift and the reports under a wall of list
                 f" LIMIT {TASK_CAP}",
                 (*tp, engagement_id, engagement_id),
             ),
@@ -111,20 +103,9 @@ def brief(
         resource_filter,
     )
     tasks = policy_context.filter_resource_rows("task", tasks, viewer, resource_filter)
-    # what an agent is carrying right now, with its own last note - the
-    # continuity a sponsor has nowhere else to read without opening each task.
-    #
-    # ONE query for every note, not one per task: `list_worklog` costs two or
-    # three round trips each, and an engagement with fifty delegated tasks paid
-    # for all of them to render one line apiece. The same batching shape
-    # `portfolio._satisfied_targets` uses, for the same reason.
-    #
-    # Read on its OWN query rather than out of `tasks`, for the reason the
-    # `task_ids` read below states: `tasks` is capped for display, and a
-    # delegated task that sorts past the cap would vanish from the continuity
-    # card while the acceptance queue and the worklog still name it. The
-    # predicate keeps this bounded by what is actually delegated, not by the
-    # engagement's size.
+    # What each agent carries, with its last note. Its own query, because
+    # `tasks` is capped for display: a delegated task past the cap would leave
+    # this card while the acceptance queue still names it.
     delegated_rows = consistent_task_rows(
         db.query(
             f"SELECT t.* FROM tasks t WHERE {tfrag}"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -143,11 +124,9 @@ def brief(
         redact_task_relationships(delegated_rows, viewer, resource_filter), viewer
     )
 
-    # the matching set for `_mine` is EVERY open task, not the capped display
-    # list: a queue row for task 51 would otherwise be dropped and the card
-    # would then say nothing in the queue belongs here, which is false in
-    # exactly the way that sentence was rewritten to avoid. Ids only, so the
-    # extra read costs one column.
+    # `_mine` matches against every open task, not the capped list. Otherwise
+    # the card says that nothing in the queue belongs here while a later task
+    # has a row.
     all_task_rows = consistent_task_rows(
         db.query(
             f"SELECT t.id FROM tasks t WHERE {tfrag}"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -172,11 +151,8 @@ def brief(
     lessons = policy_context.filter_resource_rows("lesson", lessons, viewer, resource_filter)
     artifacts = list_artifacts(engagement_id, viewer)
     artifacts = policy_context.filter_resource_rows("artifact", artifacts, viewer, resource_filter)
-    # What moved on THIS engagement since local midnight yesterday, computed
-    # from the rows this function already scopes, because activity ledger rows
-    # carry no engagement id and delta.brief is reader-scoped and team-wide.
-    # Counts only: the cards below carry the rows themselves.
-    # both routes to an engagement: a task's own link, or through its milestone
+    # Counts of what moved on this engagement since local midnight yesterday,
+    # read from the rows because a ledger row names no engagement.
     _ON_ENGAGEMENT = (
         " AND (t.engagement_id = ? OR t.milestone_id IN"
         "      (SELECT id FROM milestones WHERE engagement_id = ?))"
@@ -188,7 +164,7 @@ def brief(
         (*tp, engagement_id, engagement_id, since),
     )
     bfrag2, bp2 = scope.visible_filter(viewer, "blockers", "b")
-    # both sides carry the filter, exactly as portfolio._linked_blockers does
+    # Both sides carry the filter, as in portfolio._linked_blockers.
     blocker_join = (
         f"FROM blockers b JOIN tasks t ON t.id = b.task_id AND {tfrag}"
         f" WHERE {bfrag2}{_ON_ENGAGEMENT}"
@@ -202,12 +178,8 @@ def brief(
         (*tp, *bp2, engagement_id, engagement_id, since),
     )
 
-    # A CLOSED engagement's page is an archive. Without its done work, the
-    # page renders "No work is open. Capture one with 'todo:'" - an invitation
-    # to add work to a closed engagement, over the history a reader came for.
-    # Recent done tasks, newest first, capped
-    # like the open list; absent for active engagements, whose done work has
-    # its own surfaces (Recently shipped, flow metrics).
+    # A closed engagement's page is an archive, so it lists the finished work.
+    # An active engagement's finished work has its own surfaces.
     done_work: list[dict] = []
     done_count = 0
     if eng["status"] == "closed":
@@ -236,12 +208,9 @@ def brief(
         },
         "health": {
             "color": health["health"] if health else "",
-            # the same sentences health writes, plus what each one points at,
-            # so the reader opens the milestone rather than hunting for its id
             "receipts": [refs.receipt(r) for r in (health or {}).get("receipts", [])],
-            # None when this engagement has no earlier snapshot: it is new to
-            # the comparison, and reporting it as a change from green would
-            # invent a previous state (services/portfolio.py::health_changes)
+            # None when the color did not change, and when no earlier snapshot
+            # exists to compare with.
             "moved_from": moved["from"] if moved else None,
         },
         "milestones": milestones,
@@ -250,21 +219,12 @@ def brief(
         "delegated": delegated,
         "lessons": lessons,
         "artifacts": artifacts,
-        # {} for an engagement that was not born from a playbook. The snapshot
-        # is written at KICKOFF (`playbooks.instantiate`), so this is live
-        # drift, not a post-mortem - which is the point: a plan the team can
-        # still act on. Named rather than omitted, because an absent key reads
-        # as "no drift" and "we never snapshotted a plan" is a different fact.
+        # {} for an engagement with no playbook, or when this viewer cannot
+        # read a planned row. The plan is stored at kickoff, so this is drift
+        # that the team can still act on.
         "plan_diff": close_out_diff(engagement_id, viewer, resource_filter=resource_filter),
-        # the queue's own rows, narrowed to this engagement and the work under
-        # it. The manager's page ranks across the portfolio; here the same
-        # rows answer "what does THIS need", with the same actions and
-        # receipts, so the two cannot recommend different things.
-        # QUEUE_SCAN, not the page's own cap: the queue ranks across the whole
-        # portfolio and is narrowed here, so a small window drops this
-        # engagement's rows behind other engagements' and the card then claims
-        # nothing is escalated while the blockers card shows one that is. The
-        # page states the window it read rather than asserting a fact.
+        # The portfolio queue's own rows, narrowed to this engagement, so the
+        # two pages cannot recommend different things.
         "next_actions": _mine(
             interventions(viewer, limit=QUEUE_SCAN, resource_filter=resource_filter),
             engagement_id,
@@ -291,19 +251,13 @@ def _delegated(tasks: list[dict], viewer: scope.Viewer) -> list[dict]:
     if not delegated:
         return []
     marks = ",".join("?" * len(delegated))
-    # aliased on BOTH sides: the fragment's columns are bare, so in the
-    # subquery they would bind to whichever table the planner resolves them
-    # against. Naming the alias makes the two filters unambiguous.
     outer, vp = scope.visible_filter(viewer, "task_worklog", alias="w")
     inner, vp2 = scope.visible_filter(viewer, "task_worklog", alias="x")
     ids = [t["id"] for t in delegated]
     latest: dict[int, dict] = {}
-    # ONE row per task, chosen in SQL. Reading every note and keeping the last
-    # in Python pulled a month of an agent's progress notes - up to 2000
-    # characters each - to render fifty lines. The tier filter is INSIDE the
-    # subquery as well: computing MAX(id) over unfiltered rows and filtering
-    # after would drop the note entirely whenever the newest one is a row this
-    # viewer cannot read.
+    # One row per task, chosen in SQL. A note keeps its own tier: when an
+    # author shares a crew task with the team, the older notes stay in the
+    # crew.
     for row in db.query(
         f"SELECT w.task_id, w.note, w.created_at FROM task_worklog w"  # noqa: S608 - marks are bound, visible_filter emits only bound marks
         f" WHERE w.task_id IN ({marks}) AND {outer}"
@@ -338,26 +292,18 @@ def _mine(
     queries: a second set of predicates would let the portfolio queue and this
     one recommend different things about the same engagement.
     """
-    # `promise` and `decision` are deliberately absent: neither carries an
-    # engagement, so no honest narrowing exists and a guess would put another
-    # engagement's overdue promise on this page. They reach a reader through
-    # the portfolio queue, which is where a row with no engagement belongs.
-    # `milestone` is absent because the queue emits none.
+    # `promise` and `decision` rows are absent, so they reach a reader through
+    # the portfolio queue alone. A decision names no engagement. A promise can
+    # name one (promises.engagement_id), but its queue row does not carry it.
+    # The queue emits no `milestone` row.
     mine = {
         "engagement": {engagement_id},
         "task": task_ids,
-        # by id, not by walking the receipt's refs: a blocker receipt names the
-        # BLOCKER, so a ref walk matched nothing and every escalated blocker on
-        # the engagement fell out of its own next-actions list
         "blocker": {b["id"] for b in blockers},
     }
     kept = [r for r in queue if r["entity_id"] in mine.get(r["entity"], set())]
-    # A finding DOES carry an engagement when its rule wrote one into the
-    # receipt - `plan_drift` and `experiment_overdue` both do, and
-    # `intervention.py` links those rows straight to this page for that reason.
-    # Dropping them made the two headline fixes disagree at the seam: the
-    # manager followed a drift row here and read "nothing in the queue belongs
-    # to this engagement" four cards above the drift itself.
+    # A finding names its engagement in the receipt, and intervention.py links
+    # that row to this page.
     kept += [
         r
         for r in queue

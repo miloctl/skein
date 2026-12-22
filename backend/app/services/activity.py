@@ -253,8 +253,8 @@ def _verify_chain_snapshot(since_seq: int = 0, expected_prev: str = "") -> tuple
                 " with the most recent backup in data/backups."
             )
         out.update(ok=False, reason=reason)
-        # Continue the digest walk. An unchained-row change must not mask a
-        # forged chained row, which is the more specific fault.
+        # No return here: an unchained-row change must not mask a forged
+        # chained row, which is the more specific fault.
 
     prev = db.GENESIS_PREV
     if since_seq > 0:
@@ -399,11 +399,7 @@ def verify_tail(*, advance: bool = False) -> dict:
 
 
 ANCHOR_LOG = "activity-anchors.log"
-# `unchained=` is optional so lines written before it existed still parse.
-# NOT symmetric: the old pattern was $-anchored, so an OLD binary reading a
-# NEW log matches nothing and, because non-matching lines are skipped,
-# reports ok with checked=0. Rolling back past this change means the anchor
-# replay silently stops checking.
+# `unchained=` is optional: older lines have none.
 _ANCHOR_LINE = re.compile(
     r"^\S+ seq=([1-9][0-9]{0,18}) hash=([0-9a-f]{64})"
     r"(?: unchained=(0|[1-9][0-9]{0,18}))?$"
@@ -467,8 +463,8 @@ def _append_anchor_line(path, line: str, *, unless_tail: tuple | None = None) ->
             with path.open("rb") as fh:
                 fh.seek(-1, 2)
                 if fh.read(1) != b"\n":
-                    # a crash mid-append left a torn line with no newline;
-                    # gluing the next line onto it would lose BOTH
+                    # A crash mid-append left a torn line. Glued onto it, the
+                    # next line is lost too.
                     prefix = "\n"
         with path.open("a", encoding="utf-8") as fh:
             fh.write(prefix + line)
@@ -489,8 +485,7 @@ def record_backup_digest(name: str, digest: str) -> list[str]:
     the anchor replay and _tail_anchor_line skip lines they cannot parse, so
     these lines cannot disturb a chain check.
     """
-    # A name holding whitespace could inject a forged chain-anchor line into
-    # the log this function exists to make trustworthy.
+    # Whitespace in a name can forge an anchor line in this log.
     if re.search(r"\s", name) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("The backup digest line was refused: the name or digest is malformed.")
     line = f"{db.now()} backup={name} sha256={digest}\n"
@@ -569,14 +564,11 @@ def record_anchor() -> dict:
     seq, digest = _anchor()
     if not seq or not digest:
         return {"anchored": 0, "files": []}
-    # The migration records the unchained baseline once, and adoption only
-    # lowers it. A database writer can still raise that setting to match a row
-    # inserted outside the chain. Anchor the LOWEST value ever recorded, or one
-    # later anchor would turn the rewritten value into the new external truth.
+    # A database writer can raise this setting to match a row inserted outside
+    # the chain. Anchor the LOWEST value ever recorded, or the raised value
+    # becomes the new external truth.
     baseline = _int_setting(_settings(LEGACY_UNCHAINED), LEGACY_UNCHAINED)
-    # Test `is None`, never truthiness: adoption anchors 0, zero is falsy, and
-    # `lowest or baseline` skips the lowest-ever clamp this line exists for on
-    # every night after an adoption reaches zero
+    # `is None`, never truthiness: 0 is the normal value after an adoption.
     lowest = _lowest_anchored_baseline()
     baseline = baseline if lowest is None else min(baseline, lowest)
     line = f"{db.now()} seq={seq} hash={digest} unchained={baseline}\n"
@@ -584,12 +576,10 @@ def record_anchor() -> dict:
     current = []
     for path in _anchor_log_paths():
         try:
-            # no mkdir here, deliberately. _backups_dir() already creates the
-            # local dir, and manufacturing the MIRROR directory would build the
-            # mount point on the local disk when the NAS is unmounted - the
-            # append would then succeed onto the wrong disk and be shadowed
-            # when the real mount returns, a silent hole in the history whose
-            # continuity is the whole point. Let a missing mount raise.
+            # No mkdir: with the mirror unmounted, it builds the mount point on
+            # the local disk. The append then lands there, and the real mount
+            # hides it: a silent hole in the history. A missing mount must
+            # raise.
             if _append_anchor_line(path, line, unless_tail=(seq, digest)):
                 written.append(str(path))
             else:
@@ -597,8 +587,6 @@ def record_anchor() -> dict:
                 current.append(str(path))
         except OSError:
             log.warning("could not append the chain anchor to %s", path, exc_info=True)
-    # anchored reports what actually landed or was already on record - a night
-    # where every append failed must not read as a success in the job outcome
     return {"anchored": seq if written or current else 0, "files": written, "current": current}
 
 
@@ -632,22 +620,19 @@ def adopt_unchained(actor: str = "scheduler") -> dict:
     smuggled rows silently.
     """
     with db.transaction():
-        # FIRST in the transaction, before the tail read the seqs come from.
-        # db.py's flush takes this same lock last, so taking it after any
-        # write here would close a deadlock cycle with every ordinary append.
+        # FIRST: db.py's flush takes this lock last, so taking it after any
+        # write here deadlocks with an ordinary append.
         db.hold_activity_chain()
-        # SECOND, after the chain lock. Fallback writers take only this lock, so
-        # adoption can snapshot their rows and counter without a deadlock cycle.
+        # SECOND: fallback writers take only this lock, so their rows and their
+        # counter are read together, and no cycle can form.
         db.hold_activity_fallbacks()
         marks = _settings(LEGACY_UNCHAINED, db.UNCHAINED_FALLBACKS)
-        # The migration owns this baseline. If it is absent or malformed,
-        # adoption must not replace the fault with a fresh zero.
+        # An absent or malformed baseline is a fault. Adoption must not replace
+        # it with a fresh zero.
         legacy = _mark_int(marks, LEGACY_UNCHAINED, required=True)
         recorded = _mark_int(marks, db.UNCHAINED_FALLBACKS)
         orphans = db.query(
             "SELECT id, actor, action, detail, created_at FROM activity"
-            # created_at first: the seqs land at the tail either way, but the
-            # adopted block reads in the order the rows actually happened
             " WHERE seq IS NULL ORDER BY created_at, id"
         )
         if not orphans:
@@ -662,19 +647,17 @@ def adopt_unchained(actor: str = "scheduler") -> dict:
             digest = db.activity_hash(
                 seq, row["created_at"], row["actor"], row["action"], row["detail"] or "", prev
             )
-            # COALESCE: a row from before 008_activity_chain_guards.sql can hold a NULL
-            # detail, and PostgreSQL checks the NOT VALID
-            # activity_detail_present constraint on this UPDATE. The digest
-            # above already hashes it as "", so the stored row matches it.
+            # COALESCE: a row from before 008_activity_chain_guards.sql can
+            # hold a NULL detail, which its constraint refuses on this UPDATE.
+            # The digest above already hashes it as "".
             db.execute(
                 "UPDATE activity SET seq = ?, hash = ?, prev_hash = ?,"
                 " detail = COALESCE(detail, '') WHERE id = ?",
                 (seq, digest, None if prev == db.GENESIS_PREV else prev, row["id"]),
             )
             prev = digest
-        # The receipt appended at commit validates the tail against this mark.
-        # Move both in this transaction, or adoption creates the contradiction
-        # that the append guard exists to stop.
+        # The receipt below is appended at commit and checks the tail against
+        # this mark, so both move in this transaction.
         db.advance_activity_tip(seq, prev)
         ids = [r["id"] for r in orphans]
         shown = ", ".join(str(i) for i in ids[:20])
@@ -682,15 +665,11 @@ def adopt_unchained(actor: str = "scheduler") -> dict:
             shown += f" and {len(ids) - 20} more"
         noun = "1 row" if len(ids) == 1 else f"{len(ids)} rows"
         ref = "id" if len(ids) == 1 else "ids"
-        # What this adoption can ACCOUNT for. Both halves matter: rows that
-        # predate the chain were never counted by the fallback counter (it did
-        # not exist), so comparing against that counter alone reported the
-        # first upgrade of every existing deployment as tampering.
+        # Rows from before the chain are in the legacy baseline alone: the
+        # fallback counter never counted them.
         accounted = legacy + recorded
-        # The counter is best-effort. A savepoint preserves the unchained row if
-        # its counter update fails, so it can under-count but cannot leave stale
-        # credit after adoption consumes the row. Under-counting reports too
-        # much, which is the safe direction for this signal.
+        # The counter is best-effort and can under-count. Under-counting
+        # reports too much, which is the safe direction for this signal.
         db.log_activity(
             actor,
             "adopt_unchained",
@@ -698,8 +677,8 @@ def adopt_unchained(actor: str = "scheduler") -> dict:
             f" This server expected {accounted}: {legacy} from before the chain"
             f" and {recorded} from a failed append",
         )
-        # reset INSIDE the same transaction as the receipt that reports it,
-        # so a crash cannot clear the counts without recording them
+        # In the receipt's transaction: a crash must not clear the counts
+        # without a record of them.
         _put({LEGACY_UNCHAINED: "0", db.UNCHAINED_FALLBACKS: "0"})
     return {"adopted": len(orphans), "ids": ids, "accounted": accounted}
 
@@ -988,14 +967,12 @@ def chain_health() -> dict:
 
 # The feed: one sentence per row, in verb-object-outcome order.
 
-# action -> (past-tense verb phrase, salience). Salience tracks consequence:
-# destructive and security-relevant actions are loud, ordinary writes are
-# normal, system bookkeeping is quiet. An action missing here renders as an
-# honest generic row - never a fabricated sentence - so a new log_activity
-# call degrades instead of breaking, and the registry lives next to the
-# ledger it names.
+# action -> (past-tense verb phrase, salience). Destructive and
+# security-relevant actions are loud, ordinary writes are normal, system
+# bookkeeping is quiet. An action missing here renders as a generic row, never
+# a fabricated sentence.
 VERBS: dict[str, tuple[str, str]] = {
-    # loud: an adoption nobody expected is the tamper signal (adopt_unchained)
+    # An adoption nobody expected is the tamper signal (adopt_unchained).
     "adopt_unchained": ("ran an activity-chain adoption", "loud"),
     "capture": ("captured", "normal"),
     "save_note": ("saved a note", "normal"),
@@ -1016,7 +993,7 @@ VERBS: dict[str, tuple[str, str]] = {
     "restore_shared_chat": ("restored a private shared chat", "normal"),
     "rename_shared_chat": ("renamed a private shared chat", "normal"),
     "link_shared_chat_engagement": ("linked a private shared chat to work", "normal"),
-    # Quiet: the detail carries an id, never private message text.
+    # The detail carries an id, never private message text.
     "post_shared_chat_message": ("posted in a private shared chat", "quiet"),
     "invoke_shared_chat_agent": ("called an agent in a private shared chat", "quiet"),
     "delete_shared_chat_message": ("deleted a private shared-chat message", "quiet"),
@@ -1036,8 +1013,7 @@ VERBS: dict[str, tuple[str, str]] = {
     "create_engagement": ("created an engagement", "normal"),
     "create_crew": ("created a crew", "normal"),
     "update_crew": ("changed a crew", "normal"),
-    # loud: membership is about to decide what a person reads
-    # (docs/VISIBILITY.md), so a change to it is not ordinary bookkeeping
+    # Loud: membership decides what a person reads (docs/VISIBILITY.md).
     "crew_member_add": ("added someone to a crew", "loud"),
     "crew_member_remove": ("removed someone from a crew", "loud"),
     "update_engagement": ("updated an engagement", "normal"),
@@ -1051,12 +1027,9 @@ VERBS: dict[str, tuple[str, str]] = {
     "edit_intake": ("edited an intake request", "normal"),
     "accept_without_engagement": ("accepted a request without an engagement", "normal"),
     "delegate_task": ("delegated a task", "normal"),
-    # The actor is the SCHEDULER, not the agent - the scheduler is what the
-    # feed shows to every viewer, and an agent name here would put one
-    # agent's row in front of the whole team under a system actor's exemption.
-    # So the verb names what the scheduler did, and the agent is in the
-    # detail. Loud: a turn nobody watched, and the only feed row that says it
-    # happened at all (services/agent_runner.py).
+    # The actor is the scheduler, so the verb says what it did and the detail
+    # names the agent. Loud: nobody watched this turn, and no other feed row
+    # says it happened (services/agent_runner.py).
     "agent_run": ("started an unattended agent run", "loud"),
     "claim_task": ("claimed a delegated task", "normal"),
     "report_progress": ("logged progress on a task", "normal"),
@@ -1071,7 +1044,6 @@ VERBS: dict[str, tuple[str, str]] = {
     "cancel_merge": ("cancelled a merge request", "quiet"),
     "decline_merge": ("declined a merge request", "normal"),
     "add_promise": ("made a promise", "normal"),
-    # the other direction: somebody outside the team owes US this one
     "await_promise": ("recorded a promise made to the team", "normal"),
     "update_promise": ("settled a promise", "normal"),
     "edit_promise": ("edited a promise", "normal"),
@@ -1104,18 +1076,14 @@ VERBS: dict[str, tuple[str, str]] = {
     "claim_machine_identity": ("assigned machine identity ownership", "loud"),
     "set_user_active": ("changed whether a teammate is active", "loud"),
     "set_context_strategy": ("changed the long-chat strategy", "loud"),
-    # loud: it stops or restarts every unattended agent turn at once
     "set_agent_automation": ("changed whether unattended agent runs happen", "loud"),
-    # loud like the strategy above: it changes what every chat costs
     "set_model_pick": ("changed the team model", "loud"),
-    # normal, not loud: one chat's cost changes, nobody else's
     "set_chat_model": ("picked a model for one chat", "normal"),
     "set_reasoning_level": ("changed the team reasoning level", "loud"),
     "set_chat_reasoning": ("picked a reasoning level for one chat", "normal"),
     "backup": ("took a manual backup", "normal"),
-    # The portable file leaves Skein with workspace and crew work in it.
+    # Loud: the portable file leaves Skein with workspace and crew work in it.
     "export": ("exported portable work data", "loud"),
-    # loud for the reason above it: a capacity limit moved for the whole team
     "set_tuning": ("changed a deployment limit", "loud"),
     "set_team_theme": ("set the team default theme", "quiet"),
     "set_growth_interests": ("updated growth interests", "quiet"),
@@ -1131,14 +1099,10 @@ VERBS: dict[str, tuple[str, str]] = {
     "playbook_closeout": ("closed a playbook engagement and drafted its lesson", "normal"),
     "plan_snapshot": ("recorded the plan an engagement started with", "quiet"),
     "generate_handoff": ("generated a handoff package", "normal"),
-    # quiet: attaching a file to your own chat turn is not the team's news,
-    # and the detail carries no title - the row names the artifact id and its
-    # size, never the filename, which is caller-controlled text going into a
-    # hash-chained ledger that cannot be edited afterwards
+    # The detail carries the id and the size, never the filename: that is
+    # caller-controlled text, and nobody can edit it out of a hash-chained
+    # ledger.
     "upload_file": ("attached a file", "quiet"),
-    # loud like every other destruction, and the detail names the id and the
-    # size it freed, never the filename - that is caller-controlled text going
-    # into a ledger that cannot be edited afterwards
     "delete_file": ("deleted an attached file", "loud"),
     "create_document": ("wrote a document", "normal"),
     "edit_document": ("changed a document", "normal"),
@@ -1151,8 +1115,7 @@ VERBS: dict[str, tuple[str, str]] = {
     "pause_routine": ("paused a routine", "normal"),
     "resume_routine": ("resumed a routine", "normal"),
     "delete_routine": ("deleted a routine", "loud"),
-    # the scheduler's own rows: each firing's task and delegation already
-    # log as the owner, so these stay out of the feed
+    # Quiet: each firing's task and delegation already log as the owner.
     "fire_routine": ("created a task from a routine", "quiet"),
     "skip_routine": ("skipped a routine time", "quiet"),
     "exec_readout": ("published an exec readout", "normal"),
@@ -1176,14 +1139,10 @@ VERBS: dict[str, tuple[str, str]] = {
 }
 
 
-# Actors that are processes, not people. An allowlist, because the previous
-# blocklist-of-registered-humans was default-open: a human writing under a
-# name that never got a users row leaked to every
-# viewer's feed labeled "system".
-# 'forge' is the webhook acting for a push whose login names nobody on the
-# roster. It belongs here for the same reason 'scheduler' does: the filter
-# below is default-CLOSED, so an actor missing from this tuple writes rows
-# that NO viewer can ever see, and the task appears to move by itself.
+# Actors that are processes, not people. An allowlist: visible_actor_filter
+# hides every actor it does not name, so a process missing here writes rows
+# nobody can see, and a task appears to move by itself. `forge` is a push whose
+# login names nobody on the roster.
 SYSTEM_ACTORS = ("system", "scheduler", "team", "forge")
 
 
@@ -1193,8 +1152,8 @@ def visible_actor_filter(viewer: str) -> tuple[str, list]:
     actor this cannot classify is hidden, never shown as system."""
     from .users import person_agent_visible
 
-    # another person's `<name>-mcp` agent is that person acting, and their
-    # rows never appear here (feed, the anti-surveillance rule)
+    # Another person's `<name>-mcp` agent is that person acting, so its rows
+    # never appear here.
     agents = [
         r["name"]
         for r in db.query("SELECT name FROM users WHERE kind = 'agent'")
@@ -1232,16 +1191,9 @@ def feed(viewer: str, limit: int = 50, before: int = 0) -> dict:
     if before:
         where += " AND seq < ?"
         params.append(before)
-    # idx_activity_seq must stay the plan for this query. Given the choice the
-    # planner can pick idx_activity_actor and sort afterwards, and the visible
-    # actor set is most of the table - that plan re-sorts nearly the whole
-    # ledger on every page. The seq index already IS the sort order, so
-    # walking it descending stops at `limit` rows however large the ledger
-    # grows. The index is partial on seq IS NOT NULL, which is why the WHERE
-    # above keeps that predicate: without it the index does not apply. It
-    # lives in core_migrations/001_baseline.sql; dropping it costs a full sort
-    # here, silently. There is no INDEXED BY to force it - PostgreSQL has no
-    # planner hint, so the shape of the query is the whole lever.
+    # The planner must walk idx_activity_seq backwards, or each page sorts most
+    # of the ledger. That index is partial (001_baseline.sql), so the WHERE
+    # above must keep `seq IS NOT NULL`.
     rows = db.query(
         f"SELECT seq, actor, action, detail, created_at FROM activity"  # noqa: S608 - placeholders built above
         f" WHERE {where} ORDER BY seq DESC LIMIT ?",
@@ -1262,8 +1214,6 @@ def feed(viewer: str, limit: int = 50, before: int = 0) -> dict:
                 "seq": row["seq"],
                 "actor": row["actor"],
                 "who": who,
-                # honesty over guessing: an unregistered action renders as the
-                # raw action name, clearly generic, never a fabricated verb
                 "sentence": (
                     f"{row['actor']} {verb[0]}" if verb else f"{row['actor']}: {row['action']}"
                 ),

@@ -15,27 +15,21 @@ from .scope import WORKSPACE_ONLY
 from .slas import ABANDONED_DAYS, AGING_WIP_DAYS, VERDICT_FLOOR_N
 
 WINDOW_DAYS = 28
-# Round trips inside ONE turn's tool loop before it is worth a human's
-# attention. A normal turn is single digits; a loop that cannot satisfy its
-# tool climbs without bound. Deliberately absolute - see _r_turn_runaway.
+# Model round trips inside one agent turn. Absolute, not a ratio: see
+# _r_turn_runaway.
 TURN_CYCLE_ALARM = 25
-# What share of a week's finished work was never planned before the week is an
-# interrupt week rather than a busy one. Named here like every other threshold
-# in this file, so docs/INSIGHTS.md quotes a constant and not a number a
-# reader has to go find in a conditional.
+# Share of the work settled in its own week that was never planned
+# (_r_interrupt_load).
 INTERRUPT_SHARE_ALARM = 0.5
-# How much variance from a playbook's plan is worth telling somebody about,
-# counting moved milestones and unplanned tasks together. Every engagement
-# drifts a little: a rule that fires on one moved date is a rule the reader
-# learns to skip, and then the one that mattered goes past unread too.
+# Moved milestones and unplanned tasks, counted together.
 PLAN_DRIFT_ALARM = 3
 
 
-# The field guide's zero-adoption rule. It files one low finding per unused
-# card, so a capped reader must rank or fold these rows after the team's own
-# (list_findings here, delta.brief, components/recent-changes.tsx). The rule
-# itself keeps the literal: tests/test_inventory_claims.py counts published
-# rule IDs from the literal first argument of each _finding call.
+# One low finding per unused field-guide card, so a capped reader ranks or
+# folds these rows after the team's own (list_findings here, delta.brief,
+# components/recent-changes.tsx). The rule keeps the literal:
+# tests/test_inventory_claims.py reads rule IDs from the first argument of each
+# _finding call.
 ADOPTION_RULE = "feature_unadopted"
 
 
@@ -75,7 +69,6 @@ def _week(d: date | None = None) -> str:
     return f"{iso.year}-W{iso.week:02d}"
 
 
-# one implementation, shared with portfolio - see services/stats.py
 _median = stats.median
 _p85 = stats.p85
 
@@ -119,9 +112,8 @@ def mttr_windows() -> dict:
     previous, bad_prev = _resolve_hours(prior, cut)
     return {
         "window_days": WINDOW_DAYS,
-        # rows whose resolved_at precedes created_at, excluded from every
-        # number above - nonzero means the DATA needs attention, and the card
-        # says so instead of averaging an impossibility into a verdict
+        # Resolved before created: a data fault, left out of every number
+        # above.
         "impossible_rows": bad_cur + bad_prev,
         "current": {
             "n": len(current),
@@ -237,20 +229,16 @@ def forecast_calibration(window_days: int = 180) -> dict:
     Medians and an n, withheld under n=8 - docs/INSIGHTS.md, and the same bar
     the MTTR card holds.
     """
-    # DISTINCT ON (f.milestone_id) with ORDER BY f.day takes the EARLIEST
-    # snapshot per milestone and carries that row's own forecast_date. Written
-    # as MIN(f.day) with a bare f.forecast_date it is a grouping error.
-    # UNIQUE (day, milestone_id) makes the earliest row unambiguous.
+    # The earliest snapshot per milestone. UNIQUE (day, milestone_id) makes it
+    # unambiguous.
     rows = db.query(
         "SELECT DISTINCT ON (f.milestone_id)"
         " f.milestone_id, f.day AS first_day, f.forecast_date,"
         " m.completed_at"
         " FROM forecast_snapshots f JOIN milestones m ON m.id = f.milestone_id"
-        # bounded on the MILESTONE's completion, never the snapshot's creation:
-        # as a WHERE on f.created_at it prunes rows BEFORE DISTINCT ON picks
-        # the earliest, so a milestone older than the window gets scored on its
-        # earliest IN-WINDOW forecast - the converged one - which flatters the forecast
-        # in exactly the way choosing the earliest snapshot exists to prevent
+        # The bound is on the finish. A bound on f.created_at removes the
+        # earliest snapshot of an old milestone, and a later forecast scores
+        # better.
         " WHERE m.status = 'done' AND m.completed_at IS NOT NULL AND m.completed_at >= ?"
         " ORDER BY f.milestone_id, f.day",
         (db.local_midnight_utc(_today() - timedelta(days=window_days)),),
@@ -270,10 +258,8 @@ def forecast_calibration(window_days: int = 180) -> dict:
         if delta <= 0:
             on_or_before += 1
     n = len(errors)
-    # which ingredient is missing, for the n=0 empty state: with finished
-    # milestones and no snapshots the card said "a milestone must finish
-    # first" - naming the one ingredient the team already had. A forecast is
-    # only scoreable when a snapshot PRECEDED a finish.
+    # For the empty state: it tells "nothing finished" from "no snapshot before
+    # a finish".
     finished = db.query_one(
         "SELECT COUNT(*) AS c FROM milestones WHERE status = 'done' AND completed_at IS NOT NULL"
     )
@@ -281,24 +267,15 @@ def forecast_calibration(window_days: int = 180) -> dict:
         "n": n,
         "finished_milestones": (finished or {}).get("c", 0),
         "window_days": window_days,
-        # signed: a forecast that is habitually EARLY and one that is
-        # habitually late are different problems, and |error| hides which
         "median_error_days": _median(errors),
-        # the absolute miss, for "how far off is it typically"
         "median_abs_error_days": _median([abs(e) for e in errors]),
-        # withheld under the same floor every other claim here uses - a hit
-        # rate over three milestones is noise wearing a percentage sign
+        # Both are withheld under the floor, because hits / n is the hit rate.
         "hit_rate": round(on_or_before / n, 2) if n >= VERDICT_FLOOR_N else None,
-        # withheld with the rate it reconstructs: hits/n IS hit_rate, so
-        # serving it under the floor hands back the number the floor exists
-        # to withhold (docs/INSIGHTS.md)
         "hits": on_or_before if n >= VERDICT_FLOOR_N else None,
     }
 
 
 def token_spend_weekly(weeks: int = 8) -> list[dict]:
-    # from the Monday of the oldest week: counted from the same weekday eight
-    # weeks back, the oldest bar held part of a week and read as a drop
     start = _today() - timedelta(weeks=weeks)
     since = _iso(start - timedelta(days=start.weekday()))
     rows = db.query(
@@ -324,10 +301,6 @@ def insights() -> dict:
         "intake_funnel": intake_funnel(),
         "forecast_calibration": forecast_calibration(),
         "token_spend_weekly": token_spend_weekly(),
-        # adoption() is team-rolled by construction - the per-person tally that
-        # the anti-surveillance rule refuses was removed at the source, so it
-        # is safe here and at GET /api/adoption alike (fixing it in one filter
-        # here was the leak: the next endpoint over had none)
         "adoption": adoption(),
         "findings": list_findings(weeks=4),
         "rule_stats": rule_stats(),
@@ -443,9 +416,6 @@ def _r_aging_wip() -> list[dict]:
     aging = db.query(
         "SELECT t.id, t.title, m.project,"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         " FLOOR(EXTRACT(epoch FROM now() - t.updated_at::timestamptz) / 86400.0)::int AS days"
-        # m.project is persisted into a findings row, which is never pruned and
-        # is republished every week - the lock rides the ON clause because m is
-        # the nullable side (services/scope.py::visible_filter)
         f" FROM tasks t LEFT JOIN milestones m ON m.id = t.milestone_id AND m.{WORKSPACE_ONLY}"
         f" WHERE t.{WORKSPACE_ONLY}"
         " AND t.status = 'in_progress' AND t.updated_at < ? ORDER BY days DESC",
@@ -553,8 +523,7 @@ def _r_promises_external() -> list[dict]:
     today = _iso(_today())
     soon = _iso(_today() + timedelta(days=7))
     for c in db.query(
-        # direction = 'given': a RECEIVED promise also defaults to audience
-        # 'external', and this rule is about what the team owes outsiders
+        # A received promise defaults to the external audience too.
         f"SELECT * FROM promises WHERE status = 'open' AND audience = 'external'"  # noqa: S608 - scope filters emit only bound marks
         f" AND direction = 'given' AND {WORKSPACE_ONLY}"
         " AND due_date IS NOT NULL AND due_date <= ?",
@@ -584,10 +553,6 @@ def _r_promises_external() -> list[dict]:
         )
     week_ago = _iso(_today() - timedelta(days=7))
     for c in db.query(
-        # direction AND audience, like the sibling query above: a RECEIVED
-        # promise marked missed is the other party breaking it, and this rule
-        # is high severity - it reached the digest saying the team missed a
-        # promise it never made
         f"SELECT * FROM promises WHERE status = 'missed' AND direction = 'given'"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         f" AND audience = 'external' AND {WORKSPACE_ONLY} AND updated_at >= ?",
         (week_ago,),
@@ -607,10 +572,8 @@ def _r_promises_external() -> list[dict]:
 
 
 def _r_review_stall() -> list[dict]:
-    # scope.NOBODY: the receipt this builds lands in `findings`, which has no
-    # identity column, a UNIQUE(rule_id, subject, week) key and no pruning -
-    # docs/VISIBILITY.md calls it the most dangerous sink in the app. A
-    # proposal's `summary` quotes its target row's text.
+    # `findings` has no tier and is never pruned (docs/VISIBILITY.md), and a
+    # proposal's summary quotes its target row, so NOBODY filters it.
     from .review import _readable
 
     pending = _readable(
@@ -659,7 +622,7 @@ def _r_rejection_spike() -> list[dict]:
     )
     if prev and prev["n"] >= 10 and rate < 1.5 * (prev["rej"] / prev["n"] or 0.01):
         return []
-    # same sink, same rule as _r_review_stall above
+    # The same sink as _r_review_stall.
     from .review import _readable
 
     notes = _readable(
@@ -794,10 +757,9 @@ def _r_token_anomaly() -> list[dict]:
     prior = [w["tokens"] for w in weekly if w["week"] != this_week]
     med = _median([float(p) for p in prior])
     if med and current >= 2 * med and current >= 500_000:
-        # Only the agent runner's and the digest's own ids are shown. A solo
-        # chat's default id is derived from its owner's name
-        # (chat_threads.default_thread_id), and a persona session id carries
-        # it, so a raw id in this team-visible receipt named whose chat spent.
+        # A solo chat's default id is derived from its owner's name
+        # (chat_threads.default_thread_id), so a raw id tells the team whose
+        # chat spent. Only the ids of the runner and the digest are shown.
         label = (
             "CASE WHEN thread.kind = 'shared' THEN '(private shared chat)'"
             " WHEN usage.thread_id LIKE 'run:%' OR usage.thread_id LIKE 'wake:%'"
@@ -837,9 +799,8 @@ def _r_turn_runaway() -> list[dict]:
     failure an unattended run makes expensive. Absolute, not a ratio: there is
     no honest baseline for "normal cycles" until a deployment has months of
     turns, and a ratio over a tiny sample fires on the second turn ever."""
-    # minus the turns an earlier finding already listed: the dedupe keys on
-    # the ISO week, and a turn still inside this 7-day window filed again the
-    # week after
+    # Less the turns that an earlier finding lists: the dedupe is per ISO week,
+    # and this window crosses weeks.
     rows = db.query(
         "SELECT id, agent_name, model_id, cycles, input_tokens + output_tokens AS tokens,"
         " created_at FROM usage_log WHERE cycles >= ? AND created_at >= ?"
@@ -856,10 +817,8 @@ def _r_turn_runaway() -> list[dict]:
         _finding(
             "turn_runaway",
             "medium",
-            # "agent turn", not "chat turn": the case this rule was written
-            # for is an UNATTENDED run (services/agent_runner.py), whose
-            # thread no chat list shows - and LEXICON fixes `chat` to a
-            # conversation a person had
+            # Not "chat turn": an unattended run (agent_runner.py) is in no
+            # chat list.
             f"{_n(len(rows), 'agent turn')} in the last 7 days ran"
             f" {TURN_CYCLE_ALARM} or more model round trips."
             f" The largest was {worst['cycles']} round trips by"
@@ -896,8 +855,6 @@ def _r_flock_failures() -> list[dict]:
             total[slug] = total.get(slug, 0) + 1
             if m.get("status") not in ("ok", None):
                 failed[slug] = failed.get(slug, 0) + 1
-    # every call failing is the signal - a persona that sometimes fails is a
-    # slow model, and a rule that fires on that gets ignored
     broken = sorted(s for s, n in failed.items() if n == total.get(s) and n >= 2)
     if not broken:
         return []
@@ -962,9 +919,8 @@ def _r_plan_drift() -> list[dict]:
     ):
         from .playbooks import close_out_diff
 
-        # NOBODY, the workspace tier: this message is stored in `findings`,
-        # which carries no tier of its own, and reaches the digest and the
-        # manager queue. A private task's title must not travel that way.
+        # The message lands in `findings`, which has no tier, so NOBODY filters
+        # it.
         diff = close_out_diff(e["id"], scope.NOBODY)
         if not diff.get("playbook"):
             continue
@@ -1006,9 +962,6 @@ def _r_authority_stale() -> list[dict]:
     """Configured elevated grants whose effective level now requires review."""
     from .delegation import authority_matrix
 
-    # The gate and this finding must use the same fallback date. A restored
-    # elevated row with no review_by cannot stay effective while the finding
-    # describes a different date.
     stale = [grant for grant in authority_matrix() if grant["review_expired"]]
     return [
         _finding(
@@ -1031,8 +984,6 @@ def _r_job_stale() -> list[dict]:
     from .jobs import job_health
 
     if not config.SCHEDULER_ENABLED:
-        # scheduler deliberately off: every job is "stale" by definition -
-        # six red alarms about a setting is noise, not a finding
         return []
     return [
         _finding(
@@ -1134,8 +1085,8 @@ def _r_ledger_adoptions() -> list[dict]:
 
     Two-day window, not one: the findings job can miss a morning, and the
     week-scoped dedupe absorbs the overlap when it does not."""
-    # minus receipts already filed: the dedupe keys on the ISO week, and a
-    # receipt inside the two-day window filed again when the week turned
+    # Less the receipts already filed: the dedupe is per ISO week, and this
+    # window crosses weeks.
     receipts = db.query(
         "SELECT seq, detail, created_at FROM activity WHERE action = 'adopt_unchained'"
         " AND created_at > ? AND NOT EXISTS (SELECT 1 FROM findings"
@@ -1187,9 +1138,6 @@ def _r_budget() -> list[dict]:
         ]
     if month["cost_usd"] is None or month["cost_usd"] < config.MONTHLY_BUDGET_USD:
         return []
-    # bounded to the CALENDAR month, same bound month_to_date uses - a finding
-    # that says August is over budget must not name July's biggest spender as
-    # its evidence, and timedelta arithmetic drifts at month edges
     top = [
         {"engagement": e["engagement"], "cost_usd": e["cost_usd"]}
         for e in engagement_costs(since=month_start())[:3]
@@ -1275,48 +1223,27 @@ def _r_meeting_no_outcome() -> list[dict]:
     from .schedule import OUTCOME_SILENT_WEEKS
     from .users import fold, list_users, names_someone
 
-    # A 1:1 is both the meeting most likely to have no recordable outcome and
-    # the one whose TITLE is two people's names. Naming it here would publish
-    # a person-level judgment of the past on a team-wide surface, which is
-    # what _r_feature_unadopted earned its place by refusing to do. A title
-    # carrying any roster name is skipped rather than anonymized: a redacted
-    # 1:1 is still identifiable from the pair of hours and the cadence.
-    # The WHOLE roster, and every name in it. `list_users()` defaults to
-    # active members only, which left a departed teammate's recurring 1:1
-    # unguarded while the events stayed in the table - and this finding
-    # reaches the digest and the exec readout, which leaves. A length filter
-    # here would silently unprotect whoever has a short name.
-    # services/stakeholders.py::_roster reads the roster unfiltered for the
-    # same reason.
+    # A title that holds a roster name is skipped: a 1:1 with no outcome judges
+    # two named people, and this finding reaches the digest and the exec
+    # readout. A redacted title is no better, because the hours and the cadence
+    # identify the pair. The whole roster, because the meetings of a person who
+    # left stay in the table.
     roster = {fold(u["name"]) for u in list_users(active_only=False)}
     since = _iso(_today() - timedelta(weeks=OUTCOME_SILENT_WEEKS))
-    # Grouped in Python rather than by SQL aggregate, because every shortcut
-    # the aggregate offered inflated the number. A SQL duration sum counts an
-    # all-day row as 24 hours (schedule.py::_canon keeps a date-only
-    # starts_at date-only on purpose), a COALESCE default invents a duration
-    # for a row that has none, and MAX(attendees) multiplies EVERY instance by
-    # the largest list ever seen. A manager checks a number like "144
-    # attendee-hours" against a calendar, and one wrong receipt discredits the
-    # rule that carried it.
+    # Grouped in Python: a SQL aggregate counts a date-only row as 24 hours and
+    # multiplies every instance by the largest attendee list.
     series: dict[str, dict] = {}
     for row in db.query(
-        # 'none' counts HERE and nowhere else. Answering "nothing came out of
-        # it" clears the daily ask (schedule.py::meetings_awaiting_outcome
-        # takes 'pending' only) but it is the exact fact this rule exists to
-        # total up - filtering it out would let a series escape the weekly
-        # finding by admitting every week that it produced nothing.
+        # 'none' counts only here. meetings_awaiting_outcome asks about
+        # 'pending'.
         f"SELECT * FROM events WHERE outcome_status IN ('pending', 'none')"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         f" AND {WORKSPACE_ONLY}"
-        # today is excluded: a meeting from this morning can still record an
-        # outcome this afternoon, and the rule runs daily
         " AND starts_at >= ? AND starts_at < ?",
         (since, _iso(_today())),
     ):
         g = series.setdefault(row["title"], {"instances": 0, "hours": 0.0, "timed": 0})
         g["instances"] += 1
         start, end = row["starts_at"] or "", row["ends_at"] or ""
-        # both ends timed, or the instance contributes no hours at all. A
-        # date-only pair is an all-day block whose real length nobody recorded
         if "T" not in start or "T" not in end:
             continue
         span = (_dt(end) - _dt(start)).total_seconds() / 3600
@@ -1330,16 +1257,9 @@ def _r_meeting_no_outcome() -> list[dict]:
     for title, g in series.items():
         if g["instances"] < OUTCOME_SILENT_WEEKS:
             continue
-        # WORD boundaries, not `in`: a roster holding Ram, Ian and Ana
-        # suppressed "Program review", "Alliance sync" and "Analytics review"
-        # - three ordinary titles out of four, silently.
         if names_someone(title, roster):
             continue
         hours = round(g["hours"], 1)
-        # The hours clause is dropped, not defaulted, when no instance was
-        # timed. "at least 0.0 attendee-hours" is a worse argument than the
-        # instance count alone, and a guessed duration is how the number
-        # stopped being checkable.
         cost = f" That is at least {hours} attendee-hours." if g["timed"] else ""
         out.append(
             _finding(
@@ -1374,21 +1294,15 @@ def _r_interrupt_load() -> list[dict]:
 
     got = flow_metrics()["interrupts"]
     share = got.get("same_week_unplanned_share")
-    # withheld under the n floor, like every other verdict here: "50% was
-    # unplanned" over two tasks is noise wearing a percentage
     if share is None or share < INTERRUPT_SHARE_ALARM:
         return []
     return [
         _finding(
             "interrupt_load",
             "medium",
-            # The denominator is what portfolio.py::flow_metrics actually
-            # counts: finished in the week it was committed to, OR finished in
-            # the week it was created. Carryover is in neither, so "work that
-            # started and finished inside one week" described only the
-            # unplanned half and made the percentage read against the wrong
-            # base - the comment beside `same_week_unplanned_share` warns
-            # against exactly this restatement.
+            # What portfolio.flow_metrics counts: work finished in the week it
+            # was committed to, or in the week it was created. Carryover is in
+            # neither part.
             f"{round(share * 100)}% of the work settled in the week it belonged to"
             f" was never on that week's commitment line"
             f" ({got['unplanned']} of {got['n']}, over {got['window_weeks']} weeks)."
@@ -1442,8 +1356,8 @@ def run_findings(*, actor: str = "scheduler") -> dict:
         try:
             candidates = rule()
         except Exception:
-            # a rule broken by a future schema change must be LOUD - "silence
-            # is a valid output" only when the rules actually ran
+            # Logged, because a crashed rule and a quiet one give the same
+            # result.
             import logging
 
             logging.getLogger("skein.insights").exception("findings rule %s crashed", rule.__name__)
@@ -1459,15 +1373,12 @@ def run_findings(*, actor: str = "scheduler") -> dict:
                 # weekly as NEW rows, so suppression keys on (rule, subject)
             fid = db.execute(
                 "INSERT INTO findings (rule_id, subject, severity,"
-                # "window" is a reserved word in PostgreSQL. Quoted, not
-                # renamed: the column name reaches the API through SELECT *,
-                # so a rename would change the response body and the frontend
-                # that reads it.
+                # "window" is a reserved word in PostgreSQL. A rename changes
+                # the API, which returns SELECT *.
                 ' message, n, "window", receipt, week, created_at)'
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                # RETURNING with ON CONFLICT DO NOTHING yields no row when the
-                # finding was already recorded, so `if fid` below still means
-                # "a new row was created".
+                # No row comes back when the finding is already there, so `fid`
+                # is empty.
                 " ON CONFLICT DO NOTHING RETURNING id",
                 (
                     f["rule_id"],
@@ -1491,16 +1402,11 @@ def run_findings(*, actor: str = "scheduler") -> dict:
 def list_findings(weeks: int = 4, limit: int = 50) -> list[dict]:
     weeks = max(1, min(int(weeks), 520))
     since_week = _week(_today() - timedelta(weeks=weeks))
-    # One row per (rule_id, subject), newest week's row speaking for the run.
-    # run_findings mints one row per ISO week while a condition persists, so a
-    # flat SELECT showed the same broken chain twice - W33 "converted" beside
-    # W34 "fresh" - and a reader counted two problems where there is one.
-    # first_week says how long it has been firing; id stays the newest row's,
-    # so the disposition and convert endpoints still target a real row.
-    # ADOPTION_RULE sorts last whatever its week. It files one low row per
-    # unadopted field-guide card, after every team rule, so newest-id-first let
-    # 50 of them fill the LIMIT: /api/findings and the Planning queue
-    # (intervention.py keeps 30) lost the team's aging question.
+    # One row per (rule_id, subject): run_findings files one per ISO week while
+    # a condition lasts. The id is the newest row's, which takes the
+    # disposition.
+    #
+    # ADOPTION_RULE sorts last, or one low row per unused card fills the LIMIT.
     rows = db.query(
         "SELECT f.*, g.first_week, g.weeks_firing FROM findings f JOIN ("
         "  SELECT rule_id, subject, MAX(id) AS id, MIN(week) AS first_week,"
@@ -1512,10 +1418,7 @@ def list_findings(weeks: int = 4, limit: int = 50) -> list[dict]:
         " WHEN 'low' THEN 2 ELSE 3 END, f.id DESC LIMIT ?",
         (since_week, ADOPTION_RULE, limit),
     )
-    # Latest disposition per (rule_id, subject), NOT per finding id - that is
-    # the key _suppressed() quiets on, and the key run_findings dedupes on.
-    # Keyed by id, converting W33's row left W34's badge blank and the queue
-    # asked about work that was already converted.
+    # By (rule_id, subject), the key that _suppressed reads.
     dispo = {
         (d["rule_id"], d["subject"]): d
         for d in db.query(
@@ -1528,10 +1431,9 @@ def list_findings(weeks: int = 4, limit: int = 50) -> list[dict]:
     for r in rows:
         r["receipt"] = json.loads(r["receipt"])
         d = dispo.get((r["rule_id"], r["subject"]))
-        # A verdict carries to a newer row only while it still holds: a row
-        # that fired again after a dismissal aged out, a deferral passed, or a
-        # fix is new signal (_suppressed lets it fire), and a label keeps it
-        # out of Needs a call (intervention.py keeps unlabelled rows only)
+        # A verdict carries to a newer row only while it holds. A label takes
+        # the row out of the manager queue (intervention.py), so a condition
+        # that fired again must have none.
         applies = d is not None and (
             d["finding_id"] >= r["id"] or d["disposition"] == "converted" or _still_quiets(d)
         )
@@ -1546,8 +1448,6 @@ def digest_findings(limit: int = 3) -> list[dict]:
     Dispositioned findings are excluded: acted-on means stop nagging.
     job_stale findings collapse to one line - infra noise must not spend
     the whole team-facing budget."""
-    # ADOPTION_RULE last, the list_findings rule: one low row per unused
-    # field-guide card, filed first, took every slot from team findings
     rows = db.query(
         "SELECT * FROM findings WHERE week = ?"
         " AND id NOT IN (SELECT finding_id FROM finding_dispositions)"
@@ -1761,9 +1661,6 @@ def rule_stats() -> list[dict]:
     median days-to-disposition. TEAM aggregates about rules, never about
     people. Rules that fire a lot and get dismissed a lot are candidates for
     retirement at season end."""
-    # one disposition per finding: the LATEST is the verdict that stands
-    # (deferred-then-converted must not count in both columns), the FIRST
-    # marks time-to-action for the median
     rows = db.query(
         "WITH latest AS (SELECT finding_id, disposition FROM finding_dispositions d1"
         " WHERE id = (SELECT MAX(id) FROM finding_dispositions d2"

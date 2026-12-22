@@ -19,16 +19,14 @@ hash-chained ledger and those rows can never be rewritten (CLAUDE.md), so
 nothing here may be fed back into a stored string.
 """
 
-# Authority rows that no review-registry applier handles: CorePolicy reads
-# the agent's "mcp-tool" level for every MCP write (extensions/policy.py), so
-# the card and set_authority must offer it. Forbidden refuses on both tiers;
-# the other levels relax only the system tier, since every personal write
-# waits for its owner (agents/mcp_tools.py).
+# No review-registry applier handles these: CorePolicy reads the agent's
+# "mcp-tool" level for each MCP write (extensions/policy.py), so the card and
+# set_authority must offer it. On a personal server only `forbidden` has an
+# effect, because every write there waits for its owner (agents/mcp_tools.py).
 AUTHORITY_ONLY = frozenset({("mcp-tool", "run")})
 
-# Review records for extension executions use these fixed pseudo-entities.
-# They are not part of the legacy authority registry, but they still reach
-# the same human approval interface and therefore need stable labels.
+# Extension executions file review records under these names. They carry no
+# authority level.
 REVIEW_ONLY = frozenset(
     {
         ("extension_tool", "create"),
@@ -76,10 +74,8 @@ CAPABILITY: dict[tuple[str, str], str] = {
     ("note_edit", "update"): "change a note",
     ("playbook", "create"): "start an engagement from a playbook",
     ("promise", "create"): "make a promise",
-    # promise/update and promise_settle/update are the SAME function
-    # (promises.update_promise). The phrases match on purpose: two names for
-    # one power let a reader forbid one and believe both were closed.
-    # test_lexicon pins the duplication so it cannot be half-renamed.
+    # One function, promises.update_promise, so one phrase: two names let a
+    # reader forbid one and believe both closed (tests/test_lexicon.py).
     ("promise", "update"): "settle a promise",
     ("promise_edit", "update"): "change a promise, its due date, or who it is for",
     ("promise_settle", "update"): "settle a promise",
@@ -93,9 +89,7 @@ CAPABILITY: dict[tuple[str, str], str] = {
     ("weekly_plan", "create"): "commit tasks to a week",
 }
 
-# Collective noun for the entities that register more than one action. The
-# authority matrix is keyed on the entity alone, so its row must enumerate
-# the capabilities rather than pick one and hide the rest.
+# The matrix keys on the entity, so its row lists every action.
 PLURAL: dict[str, str] = {
     "blocker": "blockers",
     "decision": "decisions",

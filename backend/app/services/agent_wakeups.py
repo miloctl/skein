@@ -15,9 +15,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("skein")
 
-# The composed root, installed once by the lifespan. A wake worker is a bare
-# thread: without this, current_policy_engine() raises and every wake fails
-# before the provider is reached.
+# A wake worker is a bare thread, so the composed root is kept here. Without it
+# current_policy_engine() raises, and every wake fails before the provider.
 _extensions: ExtensionRegistry | None = None
 
 
@@ -68,7 +67,7 @@ _worker_running = False
 _worker_thread: threading.Thread | None = None
 _shutdown = threading.Event()
 _SAFE_STOP_REASONS = frozenset({"cancelled", "limit_turns", "limit_total_tokens"})
-# agent_runner._outcome's codes. Anything else is dropped: the reason column
+# agent_runner._outcome's codes. Any other value is dropped, because the reason
 # reaches every reader of the trigger task.
 _SAFE_OUTCOMES = frozenset({"write_refused", "write_failed", "nothing_filed"})
 
@@ -87,10 +86,8 @@ def enqueue(agent: str, task_id: int, *, requested_by: str) -> dict:
         " (agent, status, requested_by, trigger_task_id, requested_at)"
         " VALUES (?, 'pending', ?, ?, ?)"
         " ON CONFLICT (agent) DO UPDATE SET"
-        # completion_unknown does NOT coalesce: only automatic retry of an
-        # uncertain turn is forbidden, and a new human delegation is a new
-        # explicit trigger. Preserving it here left the agent unwakeable
-        # forever, because nothing else ever clears that state.
+        # completion_unknown does not coalesce: a new delegation is a new
+        # trigger, not a retry, and nothing else puts that row back to pending.
         " status = CASE"
         "   WHEN agent_wakeups.status = 'running' THEN 'running'"
         "   ELSE 'pending'"
@@ -157,8 +154,8 @@ def claim_next() -> dict | None:
 
 def _reason_code(result: dict) -> str:
     reason = str(result.get("reason") or "").lower()
-    # first: this reason ends in an exception class name, and a class such as
-    # MaxTokensReachedException would match the budget test below
+    # First: this reason ends in an exception class name, and
+    # MaxTokensReachedException would match the budget test.
     if "before any tool ran" in reason:
         return "failed_before_tools"
     if "wake cap" in reason:
@@ -227,8 +224,8 @@ def finish(claim: dict, result: dict) -> None:
                 )
             return
         if result.get("paused"):
-            # The pause raced the worker after it claimed this row but before
-            # any model call. Put the explicit delegation back for resume.
+            # The pause landed after the claim and before any model call, so
+            # the delegation goes back and waits for the resume.
             db.execute(
                 "UPDATE agent_wakeups SET status = 'pending', started_at = NULL,"
                 " finished_at = NULL, rerun_requested = 0, thread_id = '', reason = ''"
@@ -237,14 +234,13 @@ def finish(claim: dict, result: dict) -> None:
             )
             return
         if result.get("completion_unknown"):
-            # a queued rerun dies here on purpose: the abandoned turn's thread
-            # can still be alive, and only a NEW human delegation may re-pend
-            # into that risk
+            # A queued rerun ends here too: the abandoned turn can still be
+            # alive, so only a new delegation wakes the agent again.
             status_value = "completion_unknown"
             reason = "completion_unknown"
         elif row["rerun_requested"]:
-            # the rerun is a distinct human delegation that never got its
-            # turn - a failure or refusal of THIS turn does not answer it
+            # The rerun is a separate delegation that never got its turn, so
+            # the failure of this turn does not answer it.
             db.execute(
                 "UPDATE agent_wakeups SET status = 'pending', requested_at = ?,"
                 " started_at = NULL, finished_at = NULL, rerun_requested = 0,"
@@ -314,8 +310,8 @@ def status(agent: str, *, task_id: int = 0) -> dict | None:
         "started_at": row["started_at"] or "",
         "finished_at": row["finished_at"] or "",
         "reason": reason,
-        # one deployment-shape bit, on purpose: Task Peek cannot phrase
-        # "queued" honestly without knowing whether anything will drain it
+        # one deployment bit on purpose: the task panel must know whether
+        # anything will drain a queued wake
         "automation_enabled": enabled,
     }
 
@@ -338,9 +334,8 @@ def _wake_cap_reached() -> bool:
     if not config.AGENT_WAKES_PER_DAY:
         return False
     row = db.query_one(
-        # 'wake:%', never 'wake-%': ':' is outside the chat thread-id charset,
-        # so only the runner writes matching rows - a user-named 'wake-...'
-        # chat thread must not spend the workspace's daily wake allowance
+        # ":" is outside the chat thread-id charset, so a chat that a person
+        # named 'wake-...' does not spend the daily allowance
         "SELECT COUNT(*) AS n FROM usage_log WHERE thread_id LIKE 'wake:%' AND created_at >= ?",
         (db.local_midnight_utc(db.today()),),
     )
@@ -353,16 +348,14 @@ def _drain() -> None:
         from .agent_runner import run_one
         from .settings import agent_automation_enabled
 
-        # checked BEFORE claiming: a claim made while paused would finish as
-        # refused and need a fresh delegation to re-arm - left pending, the
-        # resume switch drains it with no data lost
+        # Checked before the claim: run_one refuses while paused and finish
+        # puts the row back, so this loop would claim the same row forever.
         while not _shutdown.is_set() and agent_automation_enabled() and (claim := claim_next()):
             with leases.tracked(str(claim["lease_token"]), table="agent_wakeups"):
                 try:
-                    # its own guard, not the run_one try below: a database blip
-                    # in this read must not mark a turn that never started as
-                    # completion_unknown. Not capped on error - a failing
-                    # database refuses the turn itself a moment later.
+                    # Its own guard, so a database fault here does not mark a
+                    # turn that never started as completion_unknown. An error
+                    # does not cap: a failing database refuses the turn itself.
                     capped = _wake_cap_reached()
                 except Exception:
                     log.exception("wake cap check failed for %s", claim["agent"])
@@ -391,16 +384,16 @@ def _drain() -> None:
                 try:
                     finish(claim, result)
                 except Exception:
-                    # the row stays running until the next restart's recovery; a
-                    # database that refuses this write refuses claim_next too, so
-                    # looping on would spin
+                    # The row stays running until its lease lapses and
+                    # reclaim_expired takes it. Stop here: each further claim
+                    # runs a paid turn that this database cannot settle either.
                     log.exception("wake settle failed for %s", claim["agent"])
                     break
     finally:
         with _worker_lock:
             _worker_running = False
-        # suppressed so a database fault here cannot mask the loop's own
-        # exception; a row this misses recovers at the next enqueue's kick
+        # suppressed, so a database fault here cannot mask the loop's own
+        # exception. The next lease sweep kicks again.
         with contextlib.suppress(Exception):
             if _has_pending():
                 kick()
@@ -427,8 +420,7 @@ def kick() -> bool:
         _worker_thread = threading.Thread(target=_drain, daemon=True, name="agent-wake-worker")
         _worker_thread.start()
     except Exception:
-        # thread-resource exhaustion: a wedged True here would refuse every
-        # future kick until restart with pending rows visible and undrained
+        # A flag left True refuses every later kick until a restart.
         with _worker_lock:
             _worker_running = False
         raise

@@ -24,13 +24,13 @@ log = logging.getLogger("skein.erasure")
 
 GRACE_DAYS = 30
 
-# Children before the rows they point at: tasks, milestones, memories and
-# chat_threads reference engagements with NO ACTION (core_migrations), so
-# engagements go last, after the links other rows keep to them are cleared.
-# tests/test_erasure.py checks this names every scope.CLASSIFIED table.
+# Children before the rows they point at. Tasks, milestones, memories and
+# chat_threads reference engagements with NO ACTION, so `erase` also clears
+# those links (_ENGAGEMENT_LINKS). tests/test_erasure.py checks that this names
+# every scope.CLASSIFIED table.
 _ORDER = (
-    # a private comment can sit on a parent its author later shared (a
-    # comment keeps its tier), so the parent's cascade does not reach it
+    # A private comment can sit on a parent its author later shared, so the
+    # parent's cascade does not reach it.
     "comments",
     "task_worklog",
     "blockers",
@@ -44,8 +44,6 @@ _ORDER = (
     "lessons",
     "intake_requests",
     "tasks",
-    # after its tasks, which carry routine_id with no foreign key
-    # (core_migrations/047_routines.sql), so the order is only tidiness
     "routines",
     "milestones",
     "memories",
@@ -54,17 +52,17 @@ _ORDER = (
 )
 _ENGAGEMENT_LINKS = ("tasks", "milestones", "memories", "chat_threads")
 
-# kinds a merge carries into the target account. Notifications are deleted
-# by an administrator's merge, and the 1:1 journal has its own refusal
-# (users.rename_user), so neither decides the merge refusal. Rooms left to
-# one member and folder names were never part of that refusal either.
+# The kinds that make an administrator's merge refuse. Notifications are not
+# here because that merge deletes them, and the 1:1 journal has its own refusal
+# (users.rename_user). Rooms left to one member and folder names never refuse a
+# merge.
 MERGE_CARRIED = frozenset({*scope.CLASSIFIED, "solo_chats", "private_proposals", "mcp_servers"})
 
 
 def _private_rows(table: str, name: str) -> tuple[str, tuple]:
     if table == "memories":
-        # addressed to the person at any tier: that person's alone
-        # (review._addressed, search.visible_hits)
+        # At any tier: a memory is its addressee's alone (review._addressed,
+        # search.visible_hits).
         return 'SELECT id FROM memories WHERE "user" = ?', (name,)
     column = scope.CLASSIFIED[table]
     return (
@@ -79,9 +77,8 @@ def _queries(name: str) -> dict[str, tuple[str, tuple]]:
         "SELECT id FROM chat_threads WHERE owner = ? AND kind = 'solo'",
         (name,),
     )
-    # a room whose other people all left, with no invitation pending, is
-    # readable by this person alone: an invitation accepted later would
-    # grant the whole transcript, so a pending one keeps the room
+    # A pending invitation keeps the room: accepted later, it grants the whole
+    # transcript.
     queries["rooms_alone"] = (
         "SELECT t.id FROM chat_threads t JOIN chat_members m ON m.thread_id = t.id"
         " WHERE t.kind = 'shared' AND m.person = ? AND m.left_at IS NULL"
@@ -94,16 +91,15 @@ def _queries(name: str) -> dict[str, tuple[str, tuple]]:
     )
     queries["chat_folders"] = ("SELECT name AS id FROM chat_folders WHERE owner = ?", (name,))
     # 'private' only: a crew review names an owner too, and its crew reads and
-    # judges it (review._governing_tier)
+    # judges it (review._governing_tier).
     queries["private_proposals"] = (
         "SELECT id FROM pending_changes WHERE review_owner = ? AND review_visibility = 'private'",
         (name,),
     )
     queries["mcp_servers"] = ("SELECT id FROM mcp_servers WHERE owner = ?", (name,))
     queries["notifications"] = ('SELECT id FROM notifications WHERE "user" = ?', (name,))
-    # chat input and model output the person judged; read by named
-    # administrators only (feedback.list_feedback), so it is theirs to take
-    # and theirs to lose with the account. Pulse votes store '' and stay.
+    # Chat input and model output that the person judged. No teammate reads it
+    # (feedback.list_feedback). Pulse votes store '' and stay.
     queries["feedback"] = ("SELECT id FROM feedback WHERE created_by = ?", (name,))
     return queries
 
@@ -148,8 +144,8 @@ def erase(name: str, *, actor: str = "scheduler") -> dict[str, int]:
 
     with db.transaction():
         db.name_lock(db.LOCK_IDENTITY, users.fold(name))
-        # the quota lock uploads.delete_upload takes, after the identity lock
-        # that rename_user takes first
+        # The quota lock of uploads.delete_upload, after the identity lock:
+        # rename_user takes that one first.
         db.name_lock(db.LOCK_UPLOAD, name)
         person = db.query_one("SELECT * FROM users WHERE name = ? FOR UPDATE", (name,))
         if (
@@ -190,8 +186,8 @@ def erase(name: str, *, actor: str = "scheduler") -> dict[str, int]:
                     try:
                         artifact_files.delete_after_commit(Path(row["path"]))
                     except RuntimeError:
-                        # a stored path outside the artifact root (a moved or
-                        # restored volume) must not keep every other row alive
+                        # A stored path outside the artifact root (a moved or
+                        # restored volume) must not keep every other row alive.
                         log.warning("erase: artifact #%s is outside the artifact root", row["id"])
             if table == "memories":
                 for row in rows:
@@ -222,7 +218,7 @@ def erase(name: str, *, actor: str = "scheduler") -> dict[str, int]:
 
         erased["mcp_servers"] = delete_for(name, actor=actor)
         erased["journal_notes"] = private_notes.erase_author(name)
-        # growth interests the person never shared, and their own theme
+        # Shared growth interests stay: the person chose to publish them.
         db.execute(
             "UPDATE users SET erased_at = COALESCE(erased_at, ?), theme = '',"
             " growth_interests = CASE WHEN growth_shared THEN growth_interests ELSE '' END"
@@ -230,7 +226,7 @@ def erase(name: str, *, actor: str = "scheduler") -> dict[str, int]:
             (db.now(), person["id"]),
         )
         total = sum(erased.values())
-        # a later run finds only what reached the account since, often nothing
+        # A later run finds only what reached the account since, often nothing.
         if total:
             db.log_activity(actor, "erase_private_data", f"{name}: {total} record(s)")
     return {kind: n for kind, n in erased.items() if n}

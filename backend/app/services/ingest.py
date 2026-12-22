@@ -43,10 +43,7 @@ def _payload(kind: str, body: str, actor: str) -> dict:
     if kind == "promise":
         return {"promise": body}
     if kind == "awaiting":
-        # the other direction of the same table (direction="received"). Built here
-        # rather than reusing capture.py's branch because ingest proposes and
-        # capture writes - the payload has to survive review.unappliable and
-        # then reach promises.add_promise unchanged at apply time.
+        # Received: the other direction of the promises table.
         who, rest = split_party(body)
         due, rest = split_by_date(rest or body)
         return {
@@ -62,11 +59,8 @@ def _payload(kind: str, body: str, actor: str) -> dict:
     return {"topic": body[:60], "content": body, "author": actor}
 
 
-# capture kinds → review-registry entities where the names differ.
-# Every kind services/capture.py::PATTERNS can classify MUST resolve here or
-# fall through to a real entity name: an unmapped kind reaches
-# review.propose_change, which raises, which abandons the rest of the paste
-# after some of its lines are already stored.
+# Capture kinds whose review entity has another name. An unmapped kind makes
+# review.propose_change raise, which abandons the rest of the paste.
 _ENTITY = {"request": "intake", "awaiting": "promise"}
 
 
@@ -155,11 +149,9 @@ def ingest_notes(text: str, *, actor: str, private: bool = False, event_id: int 
             unclassified.append(line)
             continue
         body = PREFIX.sub("", line).strip() or line
-        # Asked BEFORE proposing, and answered by review.py so the agent gate
-        # and this ingester cannot drift apart. propose_change would raise on
-        # the same payload, which would abandon the rest of the paste - hand
-        # the line back as unclassified instead, because that list is shown to
-        # the person who pasted it while they still have the text.
+        # Asked before proposing: propose_change raises on the same payload and
+        # abandons the rest of the paste. The line goes back to the person who
+        # pasted it.
         payload = {**_payload(kind, body, actor), **meeting}
         if review.unappliable(_ENTITY.get(kind, kind), payload) or not _assignee_reads(
             payload, meeting, actor
@@ -175,23 +167,19 @@ def ingest_notes(text: str, *, actor: str, private: bool = False, event_id: int 
                 actor=actor,
                 origin="human",
                 notify_team=False,
-                # the paster's alone: the payloads reached every reader of the
-                # queue before anyone approved them, and an approval is the
-                # share, at the tier the paster picks
+                # Theirs alone until they approve it.
                 review_visibility=scope.PRIVATE if private else scope.WORKSPACE,
                 review_owner=actor if private else "",
             )
         except review.DuplicateProposal as dup:
-            # the same notes pasted twice: name the row that already waits
-            # instead of filing a twin the reviewer would have to reject
             proposals.append(
                 {"id": dup.pending_id, "kind": kind, "line": line[:80], "already_pending": True}
             )
             continue
         proposals.append({"id": p["id"], "kind": kind, "line": line[:80]})
 
-    # the rows this paste filed; a line already pending counts nowhere, or
-    # a re-paste told the team twice about the same five
+    # Rows already pending do not count, or a second paste tells the team
+    # twice.
     new = [p for p in proposals if not p.get("already_pending")]
     db.log_activity(
         actor,

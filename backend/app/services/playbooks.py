@@ -108,8 +108,8 @@ def _content_errors(data: object, workflow_actions: set[str] | None = None) -> l
     """Use strict version 1 rules only when the file opts in explicitly."""
     if isinstance(data, dict) and "schema_version" not in data:
         errors = _legacy_errors(data)
-        # Workflow is new executable content. Validate it when present, but
-        # keep all unrelated legacy metadata and defaults backward compatible.
+        # A workflow is executable, so it is validated in an unversioned file
+        # too.
         if "workflow" in data:
             try:
                 from ..public.workflow import validate_workflow_actions, validate_workflow_shape
@@ -153,9 +153,8 @@ def list_playbooks() -> list[dict]:
             continue
         if not isinstance(data, dict):
             continue
-        # Before schema versions, a mapping could omit name and carry private
-        # metadata. Preserve that reader. An explicit schema_version opts into
-        # the strict contract.
+        # Only a declared schema_version opts into the strict checks. An
+        # unversioned file can omit name and carry private metadata.
         if "schema_version" in data and _schema_errors(data):
             continue
         out.append(
@@ -175,8 +174,7 @@ def get_playbook(slug: str) -> dict:
         raise ValueError("playbook slug must be lowercase letters, digits, - or _")
     path = _playbook_files().get(slug)
     if path is None or not path.exists():
-        # never the rejected slug back (CLAUDE.md), and the list as prose,
-        # not a Python repr
+        # An error never repeats the rejected slug.
         raise ValueError(
             "No playbook has that slug. Pick one of: "
             + ", ".join(p["slug"] for p in list_playbooks())
@@ -324,11 +322,10 @@ def instantiate(
     try:
         start = date.fromisoformat(start_date) if start_date else db.today()
     except ValueError:
-        # date's own message quotes the rejected string back
+        # The message that `date` raises quotes the rejected string.
         raise ValueError("start_date must be a date in YYYY-MM-DD form") from None
     if not 1000 <= start.year <= 9000:
-        # the milestone arithmetic below overflowed on 9999-12-31 and the
-        # generic handler said "value out of range" with no fix
+        # The milestone dates computed from it overflow near year 9999.
         raise ValueError("start_date must be a date from the year 1000 to 9000")
     workflow_result = None
     authorized_context = workflow_context
@@ -446,9 +443,8 @@ def snapshot_for(engagement_id: int) -> dict:
         path = Path(row["path"]).resolve()
     except (OSError, ValueError):
         return {}
-    # A snapshot is fail-soft, but it still turns a stored path into a file read.
-    # Without containment, one restored or hand-edited row reads any JSON file
-    # the server user can open before close-out decides that it is no snapshot.
+    # The stored path becomes a file read. Without containment, one restored or
+    # hand-edited row reads any JSON file that the server user can open.
     if not path.is_relative_to(root) or not path.is_file():
         return {}
     try:
@@ -458,11 +454,9 @@ def snapshot_for(engagement_id: int) -> dict:
         plan = json.loads(data.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return {}
-    # SHAPE, not just parseability. The file carries no version field, so the
-    # first change to the plan format would otherwise turn every older
-    # engagement's close-out panel into a permanent 500 - a list or a bare
-    # number parses fine and then raises TypeError on dict(), and a dict
-    # missing "milestones" raises KeyError deep inside close_out_diff.
+    # The file carries no version field. Without this check, a plan in an older
+    # shape makes the close-out panel answer 500 for that engagement on every
+    # visit.
     if not isinstance(plan, dict) or not all(
         isinstance(plan.get(k), list) for k in ("milestones", "tasks", "rituals")
     ):
@@ -483,9 +477,8 @@ def _snapshot(created: dict, slug: str, start: date, actor: str) -> int:
     """
     eng = created["engagement"]
 
-    # Read the stored rows rather than the create_* return values: those are
-    # deliberately minimal ({id, title, status}) and carry neither the due
-    # date nor the milestone link, which are the two things a diff needs.
+    # Read back, because the create_* results carry neither the due date nor
+    # the milestone link.
     def _rows(table: str, ids: list[int], cols: str) -> list[dict]:
         return [
             dict(r)
@@ -510,9 +503,9 @@ def _snapshot(created: dict, slug: str, start: date, actor: str) -> int:
     path = plans / f"{eng['id']}-plan-snapshot.json"
     data = json.dumps(plan, indent=2).encode("utf-8")
     content_sha256 = artifact_files.publish(path, data)
-    # the engagement's own tier, threaded like handoff.py does and for the
-    # same reason: the row carries a PATH to every milestone and task title,
-    # and list_artifacts must not hand it to somebody who could not read them
+    # Always the workspace tier: _instantiate creates a workspace engagement,
+    # and create_engagement's result names no tier. This row leads to every
+    # milestone and task title, so a tier added there must be passed here too.
     aid = db.execute(
         "INSERT INTO artifacts (engagement_id, kind, title, path, created_by, created_at,"
         " visibility, crew_id, content_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
@@ -529,8 +522,6 @@ def _snapshot(created: dict, slug: str, start: date, actor: str) -> int:
             content_sha256,
         ),
     )
-    # provenance, like every other write. handoff.py logs its artifact and this
-    # is the same shape: a file on disk that a later close reads back.
     db.log_activity(actor, "plan_snapshot", f"engagement #{eng['id']} -> artifact #{aid}")
     return aid
 
@@ -573,10 +564,8 @@ def close_out_diff(
     it through a title. The route passes the caller's own viewer instead -
     reading a diff is not the same act as publishing one.
     """
-    # the engagement first, and it RAISES rather than returning {}: the diff
-    # quotes milestone and task titles, so an unreadable engagement and one
-    # that never had a playbook must not answer alike - the second is an empty
-    # section, the first is a 404 (scope.missing gives both the same sentence)
+    # First, and it raises: an engagement the reader cannot see is a 404, and
+    # {} means that there was no playbook.
     efrag, ep = scope.visible_filter(viewer, "engagements")
     eng = db.query_one(
         f"SELECT visibility, project_class FROM engagements WHERE id = ? AND {efrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -614,34 +603,24 @@ def close_out_diff(
             f"SELECT title, due_date, completed_at FROM milestones WHERE id = ? AND {mfrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
             (m["id"], *mp),
         )
-        # A row the VIEWER cannot see is indistinguishable from a deleted one,
-        # and reporting it as dropped would tell a crew their finished work was
-        # abandoned. Refuse the whole diff instead: a partial plan yields a
-        # confident sentence about work this caller was never shown.
+        # Refuse the whole diff: reported as dropped, a milestone that this
+        # viewer cannot see reads as work the crew abandoned.
         if not row:
             return {}
-        # TWO bases, because they answer different questions and a team can
-        # produce either without the other. `re-dated` catches replanning;
-        # `finished` catches the case this feature exists for - a team that
-        # never touches its dates and lands nine weeks late. Measuring only
-        # the first rewards good date hygiene with a lesson and bad date
-        # hygiene with silence, which is backwards.
+        # Two bases. `finished` catches a team that never moves its dates and
+        # lands late, and `re-dated` catches replanning.
         planned = m["due_date"]
         if not planned:
             continue
         if row["completed_at"]:
-            # A finish date SETTLES the question, early or late - the `continue`
-            # is outside the `days > 0` test on purpose. Nested inside it, a
-            # milestone delivered six days early still fell through to the
-            # re-dated branch and reported the moved date as slip, so the
-            # drafted lesson padded the playbook for work that came in ahead.
-            # db.local_day, never completed_at[:10]: `completed_at` is a UTC
-            # timestamp and `planned` is a TEAM-local date, so the slice
-            # compares two different calendars. West of UTC, a milestone
-            # finished at 20:00 local ON its due date reads as one day late -
-            # and three of those clear PLAN_DRIFT_ALARM, so
-            # insights.py::_r_plan_drift files a permanent medium finding
-            # against an engagement that is exactly on plan.
+            # A finish date settles the question, early or late, so the
+            # `continue` is outside the `days > 0` test. Inside it, a milestone
+            # that moved and then finished early reports the moved date as
+            # slip.
+            #
+            # db.local_day, never completed_at[:10]: `completed_at` is UTC and
+            # `planned` is a team-local day. West of UTC, the slice reports
+            # work finished in the evening of its due date as one day late.
             done_day = db.local_day(row["completed_at"])
             days = (date.fromisoformat(done_day) - date.fromisoformat(planned)).days
             if days > 0:
@@ -668,9 +647,8 @@ def close_out_diff(
             f"SELECT id, title, status FROM tasks WHERE id = ? AND {tfrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
             (t["id"], *tp),
         )
-        # the same refusal as the milestone loop above, for the same reason:
-        # this title comes from the SNAPSHOT, which passed through no filter,
-        # so appending it publishes a row the caller was just refused
+        # The title comes from the snapshot, which passed no filter, so a
+        # hidden task refuses the diff as a hidden milestone does.
         if not row:
             if _exists("tasks", t["id"]):
                 return {}
@@ -678,14 +656,8 @@ def close_out_diff(
         elif row["status"] != "done":
             unfinished.append(t["title"])
 
-    # BOTH link paths, copied from engagements.py::_ship_it which carries the
-    # same comment: _instantiate creates its tasks with a milestone_id and NO
-    # engagement_id, so an engagement_id-only query matches almost nothing and
-    # this clause - the only one that names concrete titles to add to the
-    # YAML - silently never fires.
-    # keyed on ID like every other read here: _snapshot's docstring says why,
-    # and a title-keyed filter reports a RENAMED planned task as new work and
-    # recommends adding it to the YAML it is already in
+    # Both link paths: _instantiate links its tasks to a milestone and not to
+    # the engagement. Compared by id, because a renamed task is not new work.
     planned_ids = {t["id"] for t in plan["tasks"]}
     added_rows = db.query(
         f"SELECT id, title FROM tasks WHERE (engagement_id = ? OR milestone_id IN"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -703,29 +675,22 @@ def close_out_diff(
             (r["id"], *ep),
         ):
             continue
-        # cancel_event DELETES, so an absent row means the ceremony did not
-        # happen. A row that EXISTS but is hidden means the opposite, and
-        # "it did not happen" about a meeting somebody held is a false claim
-        # as well as a leak
+        # An absent row is a cancelled ritual (schedule.cancel_event deletes
+        # it). A hidden row is a ritual that somebody held.
         if _exists("events", r["id"]):
             return {}
         skipped_rituals.append(r["title"])
     diff = {
         "playbook": plan["playbook"],
-        # `drafts_lesson` joins below the dict, beside its two conditions
         "slipped": slipped,
         "unfinished_tasks": unfinished,
         "dropped_tasks": dropped_tasks,
         "added_tasks": added,
         "skipped_rituals": skipped_rituals,
     }
-    # whether closing will actually file a draft - BOTH conditions, not just
-    # the tier: engagements.py::_playbook_lesson gates on workspace, and
-    # _variance_lesson files nothing when the diff has no fixable variance.
-    # Reported on the tier alone, the reader is told a lesson is coming, none
-    # is filed, and Review shows them an empty queue.
-    # The engagement name is irrelevant to whether a lesson EXISTS, so a
-    # placeholder is passed rather than threading one in for a boolean.
+    # Two conditions for a draft: engagements._playbook_lesson files for the
+    # workspace tier alone, and _variance_lesson can have nothing to fix. The
+    # name does not change whether a lesson exists.
     diff["drafts_lesson"] = eng_tier == scope.WORKSPACE and bool(_variance_lesson(diff, "x")[0])
     return diff
 
@@ -747,10 +712,6 @@ def _variance_lesson(diff: dict, engagement_name: str) -> tuple[str, str]:
     Empty when nothing moved: a lesson saying an engagement went to plan
     teaches the next reader nothing and costs a reviewer a verdict.
     """
-    # One fact per sentence, and no semicolons - this text lands in a kickoff
-    # note that the next team reads cold (the wording standard in CLAUDE.md).
-    # Verb agreement is computed, because "1 task were added" is the sentence
-    # a reader stops trusting the number in.
     parts, fixes = [], []
     late = [s for s in diff["slipped"] if s["days"] > 0]
     if late:
@@ -776,10 +737,8 @@ def _variance_lesson(diff: dict, engagement_name: str) -> tuple[str, str]:
             f"{wording.count(n, 'ritual')} did not happen: {_listing(diff['skipped_rituals'])}."
         )
         fixes.append("Remove the rituals nobody holds, or record who runs them.")
-    # Every draft costs a reviewer a verdict, and the review queue is the
-    # team's scarcest resource. A lesson with no fix in it is one sentence
-    # restating the engagement's own conclusion - an abandoned engagement
-    # would file one every time and teach the next kickoff nothing.
+    # Every draft costs a reviewer a verdict. Without a fix, the lesson only
+    # repeats the engagement's own conclusion.
     if not fixes:
         return "", ""
     n = len(diff["dropped_tasks"]) + len(diff["unfinished_tasks"])

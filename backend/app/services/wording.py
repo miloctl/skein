@@ -101,12 +101,11 @@ def quoted(text: str, width: int = 0) -> str:
     return "'" + flatten(text, width).replace("'", "\u2019") + "'"
 
 
-# Every Unicode format character (category Cf) except U+200D, the joiner
-# emoji sequences depend on. Generated from unicodedata, pinned by
-# tests/test_review.py; the CLI and frontend/app/review/page.tsx carry the
-# same class. review._refuse_invisible refuses new proposals that carry one;
-# flatten shows the rest as <U+XXXX>, so a packet a model or a person reads
-# carries no hidden sentence and no reversed clause.
+# Every Unicode format character (category Cf) except U+200D, which emoji
+# sequences need (tests/test_review.py). cli/skein_cli.py and
+# frontend/app/review/page.tsx carry the same class. review._refuse_invisible
+# refuses a new proposal that holds one, and flatten shows the rest as
+# <U+XXXX>.
 INVISIBLE = re.compile(
     "[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e\u200b-\u200c\u200e-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f]"
 )

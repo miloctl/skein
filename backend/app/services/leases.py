@@ -168,8 +168,8 @@ def renew() -> int:
                 )
         return renewed
 
-    # Bookkeeping cannot join the worker's domain transaction or inherit a
-    # revoked parent fence. The heartbeat uses this same isolated path.
+    # A fresh context: this must not join the worker's domain transaction or
+    # inherit a revoked parent fence.
     return Context().run(independent)
 
 

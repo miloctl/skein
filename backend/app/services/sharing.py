@@ -15,10 +15,9 @@ from . import scope, work
 from .search import index_record
 
 # table -> (search entity, the row's index text). Private rows are never
-# indexed (search._is_private), so a shared row must be indexed here, in the
-# format its own service writes: collab.py (questions, decisions, standups,
-# notes), work.py (tasks), blockers.py, promises.py, intake.py. A format that
-# drifts from its service's leaves a shared row findable by other words.
+# indexed (search._is_private), so a share indexes the row here, in the format
+# its own service writes. A format that drifts leaves the shared row findable
+# by other words.
 SHAREABLE: dict[str, tuple[str, Callable[[dict], tuple[str, str]]]] = {
     "standups": (
         "standup",
@@ -40,9 +39,8 @@ SHAREABLE: dict[str, tuple[str, Callable[[dict], tuple[str, str]]]] = {
 }
 
 
-# the links each create path checks with scope.assert_relationship_contains
-# (work.py, blockers.py, engagements.py, and schedule.check_event_link for
-# the meeting a row came out of)
+# The links each create path checks with scope.assert_relationship_contains
+# (work.py, blockers.py, engagements.py, schedule.check_event_link).
 _MEETING = ("events", "event_id")
 _PARENTS: dict[str, tuple[tuple[str, str], ...]] = {
     "tasks": (("milestones", "milestone_id"), ("engagements", "engagement_id"), _MEETING),
@@ -70,33 +68,32 @@ def share_with_team(table: str, row_id: int, *, actor: str) -> dict:
         raise ValueError("This kind of record cannot be shared.")
     author = scope.CLASSIFIED[table]
     with db.transaction():
-        # FOR UPDATE: an edit landing between the check and the write would
-        # reindex the row at its old tier (search._is_private)
+        # FOR UPDATE: the index text below comes from this read, so an edit
+        # that lands in between leaves the shared row findable by its old
+        # words.
         row = db.query_one(
             f"SELECT * FROM {table} WHERE id = ? FOR UPDATE",  # noqa: S608 - table from SHAREABLE
             (row_id,),
         )
-        # the roster tier FIRST: everyone can already read that row, so saying
-        # so reveals nothing, where "no task #12" about a row the caller can
-        # open is false. Then scope.missing for a row somebody else wrote: a
-        # private one is unreadable to the caller, and the refusal must not say
-        # it exists
+        # The roster tier FIRST: everyone can already read that row, so saying
+        # so reveals nothing. A row somebody else wrote gets scope.missing: the
+        # refusal must not say that a private one exists.
         if row and row["visibility"] == scope.WORKSPACE:
             raise ValueError("Everyone on the roster already sees this.")
         if not row or row[author] != actor:
             raise scope.missing(table, row_id)
-        # a workspace row under a narrower parent is hidden by every reader
-        # (work.consistent_task_rows), so the share would report success for
-        # a row nobody else can open
+        # Every reader hides a workspace row under a narrower parent
+        # (work.consistent_task_rows), so the share would report success for a
+        # row nobody else can open.
         for parent, column in _PARENTS.get(table, ()):
             if row.get(column) and not _parent_is_workspace(parent, int(row[column])):
                 raise ValueError(
                     "This record belongs to work that fewer people can see."
                     " Share that work with the team first."
                 )
-        # the waiting_on link work.update_task holds to
-        # scope.assert_relationship_contains: without this a shared task named
-        # a crew or private row's type, id and state in portfolio.slip_forecast
+        # The rule work.update_task applies to a waiting_on link
+        # (scope.assert_relationship_contains): a row the roster reads must not
+        # point at one that fewer people can see.
         if (
             table == "tasks"
             and row.get("waiting_on_type")
@@ -114,7 +111,7 @@ def share_with_team(table: str, row_id: int, *, actor: str) -> dict:
             (scope.WORKSPACE, row_id),
         )
         entity, text = SHAREABLE[table]
-        # a void task stays out of search (work.update_task deindexes it)
+        # A void task stays out of search (work.update_task deindexes it).
         if not (table == "tasks" and row["status"] == "void"):
             index_record(entity, row_id, *text(row))
         db.log_activity(actor, "share_with_team", f"#{row_id} {scope.NOUN[table]}")

@@ -13,10 +13,8 @@ import re
 from .. import db
 from . import crews, scope
 
-# a roster name is matched whole and case-insensitively; a name with a space
-# cannot be written as one @token and is therefore not mentionable.
-# The lookbehind keeps an email localpart or ssh target (root@scout) from
-# pinging scout - a mention starts a token, it never continues one.
+# A name with a space cannot be one @token, so nobody can mention it. The
+# lookbehind keeps an email or an ssh target (root@scout) from naming scout.
 _MENTION = re.compile(r"(?<![a-z0-9])@([a-z0-9][a-z0-9._-]*)", re.ASCII | re.IGNORECASE)
 
 
@@ -31,9 +29,7 @@ def _roster() -> dict[str, tuple[str, str]]:
     }
 
 
-# fenced and inline code, dropped before any token is read. Chat is where
-# people paste shell and YAML, and `curl -H "X-User: @mira"` is not a mention
-# - it notified mira, and the chat guard then told the author it had not.
+# Code goes first: `curl -H "X-User: @mira"` in a pasted command names nobody.
 _CODE = re.compile(r"```.*?```|`[^`]*`", re.S)
 
 
@@ -43,9 +39,8 @@ def _tokens(text: str) -> list[str]:
 
 
 def _match(roster: dict[str, tuple[str, str]], token: str) -> tuple[str, str] | None:
-    # "thanks @mira." binds the sentence-final punctuation into the token
-    # (._- are legal name characters) - retry stripped, or the most common
-    # mention position never matches
+    # "thanks @mira." binds the full stop into the token, because a name can
+    # hold ._- as well, so the second try drops them
     return roster.get(token) or roster.get(token.rstrip("._-"))
 
 
@@ -162,19 +157,16 @@ def _scan_locked(
     from .notifications import notify
     from .search import _tier_of
 
-    # resolved ONCE per scan. The row's OWN tier: a comment's, never its
-    # parent's, because a crew comment stays crew after its task is shared
-    # (services/comments.py)
+    # Once per scan, and the row's OWN tier: a crew comment stays crew after
+    # its task is shared, so the parent's tier tells people outside the crew.
     own_tier = _tier_of(entity, entity_id)
     source_entity, source_id = parent or (entity, entity_id)
 
     notified = []
     for token in _tokens(text):
         hit = _match(roster, token)
-        # agents are mentionable on purpose, NOT an oversight: an agent
-        # identity reads its notifications through tools/portfolio.py::
-        # my_agent_inbox, so `@scout take this one` on a task reaches scout
-        # the way it reaches a person (pinned by test_mentions.py).
+        # Agents are mentionable on purpose: an agent reads its notices through
+        # tools/portfolio.py::my_agent_inbox.
         if not hit:
             continue
         name = hit[0]

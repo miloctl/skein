@@ -15,14 +15,14 @@ from .. import db
 from .notifications import notify
 from .users import fold, is_agent, rename_user, resolve_teammate
 
-# A request is one strong call, which a stolen key can make. It lapses after
-# this many days, and deactivation or key revocation cancels it (cancel_for),
-# so a request filed with a leaked credential cannot be confirmed later.
+# A stolen key can file a request. It lapses after this many days, and
+# deactivation or key revocation cancels it (cancel_for), so nobody can confirm
+# it later.
 EXPIRY_DAYS = 7
 
 
 def _expired_before() -> str:
-    # the db.now() format, so the text comparison orders by time
+    # The db.now() format, so the text comparison orders by time.
     return (datetime.now(UTC) - timedelta(days=EXPIRY_DAYS)).isoformat(timespec="seconds")
 
 
@@ -47,21 +47,20 @@ def request(target: str, *, actor: str) -> dict:
     if not named or fold(named) == fold(actor):
         raise ValueError("Name the other account, not this one.")
     # resolve_teammate matches agent rows too. No agent confirms on REST, so
-    # the request stays pending for good and blocks every later one from this
-    # source (one pending request per source, merge_requests_pending).
+    # the request waits for good and blocks every later one from this source
+    # (merge_requests_pending).
     if is_agent(named):
         raise ValueError(f"'{named}' is an agent identity. Name a person's account.")
     with db.transaction():
-        # both identities, sorted, before anything is read: the pending check
-        # decides the insert (merge_requests_pending), and a rename of the
-        # target landing between its lookup and the insert left a request
-        # naming a released name
+        # Both identities, sorted, before the reads that decide the insert.
+        # Without them, a rename of the target lands in between and leaves a
+        # request that names a released name. A merge the other way takes the
+        # same two locks.
         for identity in sorted({fold(actor), fold(named)}):
             db.name_lock(db.LOCK_IDENTITY, identity)
         person = resolve_teammate(target, actor, "target", allow_team=False)
         if not person or fold(person) != fold(named):
             raise ValueError("Name the other account, not this one.")
-        # a lapsed request would block a new one (merge_requests_pending)
         db.execute(
             "UPDATE merge_requests SET status = 'cancelled', settled_at = ?"
             " WHERE source = ? AND status = 'pending' AND created_at < ?",
@@ -71,8 +70,8 @@ def request(target: str, *, actor: str) -> dict:
             "SELECT 1 FROM merge_requests WHERE source = ? AND status = 'pending'", (actor,)
         ):
             raise ValueError("A merge request from this account already waits. Cancel it first.")
-        # refused here, not at confirm: there the request stayed pending and
-        # blocked every later one (users.rename_user refuses the same pair)
+        # Refused here, not at confirm: users.rename_user refuses the same
+        # pair, and the request would stay pending and block every later one.
         if db.query_one(
             "SELECT 1 FROM oidc_identities source JOIN users su ON su.id = source.user_id"
             " JOIN oidc_identities target ON target.issuer = source.issuer"
@@ -89,7 +88,7 @@ def request(target: str, *, actor: str) -> dict:
             (actor, person, db.now()),
         )
         db.log_activity(actor, "request_merge", f"#{rid}")
-        # the account's own person hears of it: a stolen key can file this
+        # A stolen key can file this, so the account's own person hears of it.
         notify(
             actor,
             f"A request to merge this account into {person} was filed from this account."
@@ -112,13 +111,12 @@ def confirm(request_id: int, *, actor: str) -> dict:
     if not seen:
         raise db.NotFound("merge request not found")
     with db.transaction():
-        # identity locks FIRST, in the order rename_user takes them: request()
-        # holds the source's before it touches this table, and a row lock
-        # taken ahead of them is the other half of a deadlock
+        # Identity locks FIRST, sorted: rename_user takes them and then settles
+        # rows of this table, so a row held ahead of them deadlocks with it.
         for identity in sorted({fold(seen["source"]), fold(seen["target"])}):
             db.name_lock(db.LOCK_IDENTITY, identity)
         row = _row(request_id)
-        # re-read under the locks: a rename or a cancel can land in between
+        # Read again under the locks: a rename or a cancel can land in between.
         if not row or row["target"] != actor or row["status"] != "pending":
             raise db.NotFound("merge request not found")
         if row["created_at"] < _expired_before():
@@ -153,8 +151,8 @@ def settle(request_id: int, *, actor: str) -> dict:
             "UPDATE merge_requests SET status = ?, settled_at = ? WHERE id = ?",
             (status, db.now(), request_id),
         )
-        # two literal calls: tests/test_activity_feed.py reads each logged
-        # action name off the source
+        # Two literal calls: tests/test_activity_feed.py reads each logged
+        # action name off the source.
         if status == "declined":
             db.log_activity(actor, "decline_merge", f"#{request_id}")
             notify(
