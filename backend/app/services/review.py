@@ -34,10 +34,9 @@ class _ApprovalFailure:
 
 
 # The verdict binds bytes, and the card shows glyphs. These format characters
-# draw nothing: a bidi override made the approved text state the opposite of
-# what the reviewer read, and a tag-block sentence rode into the context pack
-# under agent_verified provenance. wording.INVISIBLE is the same set; the
-# review page renders each one as <U+XXXX> for rows filed before this check.
+# draw nothing, so approved text could state the opposite of what the reviewer
+# read. The review page renders each one as <U+XXXX> for rows filed before this
+# check.
 def _refuse_invisible(value, path: str = "payload") -> None:
     if isinstance(value, str):
         if wording.INVISIBLE.search(value):
@@ -136,15 +135,12 @@ def unappliable(entity: str, payload: dict, action: str = "create", *, entity_id
     from .intake import DETAIL_LEN
     from .work import DESCRIPTION_LEN, TITLE_LEN
 
-    # _approve_change_locked splats a REGISTRY entity's payload beside actor=
-    # and origin=, so a payload carrying either key is a TypeError at apply -
-    # the generic handler resets the row to pending and the proposal
-    # boomerangs in the queue forever. extension_* payloads are never splatted
-    # (their apply uses the stored invocation); their fixed public keys just
-    # never collide.
+    # _approve_change_locked splats a registry entity's payload beside actor=
+    # and origin=, so either key is a TypeError at every approval. extension_*
+    # payloads are never splatted.
     requester_bound = entity in ("memory_forget", "absence")
-    # approval stamps change_id on a document write (approve_change), so a
-    # payload that carries one names a proposal it is not
+    # Approval stamps change_id on a document write, so a payload that carries
+    # one names a proposal it is not.
     document_write = entity in ("document", "document_edit")
     for reserved in (
         ("actor", "origin")
@@ -167,13 +163,9 @@ def unappliable(entity: str, payload: dict, action: str = "create", *, entity_id
     for field, cap in caps.get(entity, ()):
         if len(str(payload.get(field) or "")) > cap:
             return f"{entity} {field} must be {cap} characters or fewer"
-    # The create services' own static checks (collab.record_decision,
-    # collab.save_note, collab.ask_question, blockers.raise_blocker,
-    # promises.add_promise, work.create_milestone), asked here because a
-    # payload they refuse came back to pending on every approval, and the
-    # reviewer cannot change it. The capture grammar takes any
-    # \d{4}-\d{2}-\d{2} as a date, so "review by 2026-13-45" was one such
-    # payload; an agent's empty decision or "nuclear" impact was another.
+    # The create services' own static checks, asked here because a payload they
+    # refuse returns to pending on every approval, and the reviewer cannot
+    # change it. The capture grammar takes any \d{4}-\d{2}-\d{2} as a date.
     if action == "create":
         from .blockers import IMPACTS
 
@@ -354,8 +346,6 @@ def _propose_change_locked(
         raise ValueError(f"unsupported action for {entity} - create or update")
     if action == "update" and not entity_id:
         raise ValueError("entity_id required for updates")
-    # a proposal a reviewer must read is bounded like any other write -
-    # oversized payloads would also fail at apply and wedge in the queue
     if len(json.dumps(payload)) > 20_000:
         raise ValueError("proposal payload too large - keep it under 20k characters")
     if review_visibility not in scope.TIERS:
@@ -365,27 +355,20 @@ def _propose_change_locked(
     encoded_policy = json.dumps(policy_context or {})
     if len(encoded_policy) > 20_000:
         raise ValueError("reviewed policy context must be under 20k characters")
-    # HERE, not in one producer: the agent gate (tools/_gate.py) and the notes
-    # ingester both file proposals, and a guard in either one leaves the other
-    # storing rows that can never be approved.
+    # Here, not in a producer: the agent gate (tools/_gate.py) and the notes
+    # ingester both file proposals.
     _refuse_invisible(payload)
     _refuse_invisible(summary, "summary")
     refusal = unappliable(entity, payload, action, entity_id=entity_id)
     if refusal:
         raise ValueError(refusal)
-    # Without this check the same paste or the same agent turn, filed twice,
-    # makes two pending rows, and rejecting the duplicate counts against the
-    # proposer's demotion streak. The read below decides the
-    # insert, so it holds the lock (CLAUDE.md): two identical filings in
-    # flight both read "absent" without it. Pending rows only - a settled
-    # proposal can be re-filed, which is how a rejected one gets a second try.
-    # The requester is part of the key: the gate files as the agent, and two
-    # people asking it for the same change are two reviews, each judged on
-    # its requester (approver groups, strength). Extension invocations are
-    # not keyed at all: their payload is the public part of a call whose
-    # arguments live in the invocation store, so two different calls to one
-    # tool read as twins, and a stale one (its definition changed) must be
-    # re-filed, not pointed back at.
+    # One change filed twice makes two rows, and rejecting the duplicate counts
+    # against the proposer. Locked, because this read decides the insert.
+    # Pending rows only, so a rejected change can be filed again.
+    #
+    # The requester is in the key: two people who ask an agent for one change
+    # are two reviews. Extension calls have no key, because their payload is
+    # only the public part, so two different calls look identical.
     if not extension_entity:
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         db.name_lock(
@@ -436,16 +419,11 @@ def _propose_change_locked(
     if review_visibility == scope.PRIVATE and review_owner:
         db.log_activity(review_owner, "propose_private_change", f"#{pid}")
     else:
-        # the requester stays on the proposal row (requested_by): written
-        # into the ledger, every agent row named the person behind it to
-        # every teammate's feed, forever
+        # The requester stays on the row (requested_by). In the ledger, every
+        # teammate's feed would name the person behind each agent action.
         db.log_activity(actor, "propose_change", f"#{pid} {action} {entity}")
-    # a private proposal notifies nobody: the notice quotes its summary, and
-    # its owner finds it in their own queue. Every producer inherits this,
-    # propose_extension_invocation included. The ROW's tier decides too, so a
-    # proposal reviewed at the workspace tier about a crew or private row
-    # (a separated-duties review of an agent's "only me" time away) does not
-    # quote that row's summary to everyone.
+    # The notice quotes the summary, so a proposal that is private, or that is
+    # about a crew or private row, notifies nobody.
     governing = _governing_tier(
         {
             "entity": entity,
@@ -566,11 +544,9 @@ def _check_separation(change: dict, actor: str) -> None:
     originators = {
         fold_identity(str(change.get(column) or "")) for column in ("requested_by", "proposed_by")
     }
-    # A personal row (personal_owner) and any proposal governed at the
-    # private tier (a personal MCP call, a governed tool call on a private
-    # row) are readable by that one person (_assert_judgeable): refused
-    # here, the proposal waits for an approver who cannot exist, and the
-    # owner's only way out is a rejection that counts against the agent.
+    # One person alone can read a personal row, or a proposal governed at the
+    # private tier (_assert_judgeable). Refused here, it would wait for an
+    # approver who cannot exist.
     owner = _personal_owner_of(change)
     if owner and fold_identity(owner) == folded:
         return
@@ -616,10 +592,9 @@ def _check_policy_approver(
     groups: tuple[str, ...],
     capabilities: tuple[str, ...],
 ) -> dict[str, list[str]]:
-    # A personal row reaches its person alone (personal_owner), so no
-    # policy-named approver can read its proposal, and with the requirement
-    # kept it waited for a verdict nobody could give. Its person judges it:
-    # approver groups govern shared rows only (docs/EXTENSIONS.md).
+    # Only its person can read a personal proposal, so an approver requirement
+    # would wait forever. Approver groups govern shared rows only
+    # (docs/EXTENSIONS.md).
     if _personal_owner_of(change):
         return {"matched_groups": [], "matched_capabilities": []}
     required_groups = set(json.loads(change.get("approver_groups") or "[]"))
@@ -675,8 +650,8 @@ def _check_personal_mcp_judge(
         return
     from ..identity_names import fold_identity
 
-    # the owner, proved: a bare X-User naming the owner on a proposal the
-    # team can read would otherwise pass and start the owner's connection
+    # strong: a bare X-User naming the owner would otherwise start the owner's
+    # connection.
     if strong and fold_identity(actor) == fold_identity(owner):
         return
     required_groups = set(json.loads(change.get("approver_groups") or "[]"))
@@ -742,8 +717,8 @@ def _sponsor_override(change: dict, actor: str, note: str) -> str:
     if sponsor and actor == sponsor:
         return ""
     if not sponsor:
-        # reassignment cleared the delegation: nobody sponsors this proposal
-        # anymore, so NO verdict on it is a trust signal - reason required
+        # Reassignment cleared the delegation, so no verdict on this proposal
+        # is a trust signal.
         if not note.strip():
             raise ValueError(
                 f"task #{change['entity_id']}'s delegation was cleared -"
@@ -797,10 +772,9 @@ def _assert_judgeable(change: dict, viewer: scope.Viewer) -> None:
     tells the caller that #12 exists and is scoped (scope.missing).
     """
     tier = _governing_tier(change)
-    # a VANISHED target is not refused here, unlike _readable: there is no row
-    # left to protect, and approve_change has its own auto-reject path for it
-    # ("target vanished") that a 404 would hide behind the wrong sentence.
-    # _readable still drops it from the LIST, where the summary would show.
+    # A deleted target is not refused here: approve_change settles it as
+    # "target vanished", which a 404 would hide. _readable still drops it from
+    # the list.
     if not isinstance(tier, tuple):  # None (unscoped) or "gone" (deleted)
         return
     if not scope.can_read(tier[0], tier[1], viewer, tier[2]):
@@ -810,9 +784,8 @@ def _assert_judgeable(change: dict, viewer: scope.Viewer) -> None:
 def _extension_execution_status(result: dict, kind: str) -> str:
     if result.get("status") == "completion_unknown":
         return "completion_unknown"
-    # Only the tool executors have a closed status vocabulary. A public
-    # command returns the row it wrote, and a task row's own status is not
-    # an execution outcome.
+    # Only the tool executors have a closed status vocabulary. A public command
+    # returns the row it wrote, with that row's own status.
     if kind in ("mcp_tool", "tool") and result.get("status") in ("failed", "timed_out", "refused"):
         return "failed"
     workflow = result.get("workflow")
@@ -841,13 +814,9 @@ def approve_change(
     extension_executor: Callable[[dict, int], dict] | None = None,
     policy_registry=None,
 ) -> dict:
-    # Serialize current-state policy resolution, the verdict claim, and the
-    # resulting write, so a project relink or a policy-relevant state change
-    # cannot race a durable approval. Nested service transactions join this
-    # one. The boundary is the transaction plus the target-row hold that
-    # _approve_change_locked takes once it knows what the proposal is about
-    # (services/policy_context.py::hold_resource) - a read alone locks
-    # nothing.
+    # One transaction for the policy refresh, the claim and the write. A read
+    # locks nothing, so the guard against a relink is the target-row hold in
+    # _approve_change_locked.
     with db.transaction():
         result = _approve_change_locked(
             change_id,
@@ -903,10 +872,9 @@ def _approve_change_locked(
     change = db.query_one("SELECT * FROM pending_changes WHERE id = ?", (change_id,))
     if not change:
         raise db.NotFound(f"pending change #{change_id} not found")
-    # Hold the row the verdict is ABOUT, now that the proposal says which one.
-    # The policy is re-evaluated below against that row's current state, and a
-    # relink landing between the two would settle the proposal under a rule
-    # chosen for the project it used to belong to.
+    # Hold the row the verdict is ABOUT: the policy below is decided on its
+    # current state, and a relink in between would settle the proposal under
+    # the wrong project's rule.
     from . import policy_context
 
     try:
@@ -915,48 +883,44 @@ def _approve_change_locked(
         payload = {}
     if change["entity"] in ("delegation", "authority") and isinstance(payload, dict):
         # Both applies claim the agent's name, and users.rename_user claims it
-        # and then rewrites this task and this proposal. Claimed after either
-        # row, the two deadlock (tests/test_lock_order.py). Normalized the way
+        # before it rewrites these rows. Claimed after either row, the two
+        # deadlock (tests/test_lock_order.py). Normalized as
         # users.ensure_agent_identity does it, or the keys differ.
         from ..identity_names import fold_identity
 
         agent = str(payload.get("agent") or "").strip()[:64]
         db.name_lock(db.LOCK_IDENTITY, fold_identity(agent))
-    # An update is about entity_id. A create's policy context comes from the
-    # parent its payload names (policy_context.for_change), so hold that.
-    # task_completion is about its task: held under any other name, the
-    # apply locks the proposal row and then the task, the reverse of a
-    # direct close (work.update_task), and the two deadlock.
+    # An update is about entity_id, and a create is about the parent its
+    # payload names (policy_context.for_change). task_completion is held as its
+    # task: held under another name, the apply locks the proposal row and then
+    # the task, the reverse of work.update_task, and the two deadlock.
     if change.get("entity_id"):
         held = "task" if change["entity"] == "task_completion" else str(change["entity"])
         policy_context.hold_resource(held, int(change["entity_id"]))
     else:
-        # top down, the order engagements.update_engagement locks a rename
-        # in (the engagement, then its milestones); bottom up, the two
-        # deadlock. The meeting comes FIRST: schedule.update_event holds the
-        # event and then, relinking it, its new engagement, and the create
-        # services probe the event before their insert checks the engagement.
-        # Taken after the engagement here, the two deadlock.
+        # Top down, the order engagements.update_engagement locks in. The
+        # meeting comes FIRST: schedule.update_event holds the event before its
+        # engagement, and the create services probe it first. Any other order
+        # deadlocks.
         for key, parent in (
             ("event_id", "event"),
             ("engagement_id", "engagement"),
             ("milestone_id", "milestone"),
             ("task_id", "task"),
-            # a comment's other parents (services/comments.py), held before the
-            # policy refresh reads a blocker's project through its task
+            # a comment's other parents (services/comments.py)
             ("decision_id", "decision"),
             ("blocker_id", "blocker"),
         ):
             if isinstance(payload, dict) and str(payload.get(key) or "").isdigit():
                 policy_context.hold_resource(parent, int(payload[key]))
     _assert_judgeable(change, viewer)
-    # settle the already-reviewed case before any gating, so a non-sponsor
-    # isn't told to fetch a note for a verdict that already happened
+    # Before any gating, so nobody is told to write a note for a verdict that
+    # already happened.
     if change["status"] != "pending":
         raise ValueError(f"change #{change_id} already {change['status']}")
-    # Before the policy refresh: it reads the deleted row
-    # (policy_context.for_change) and raises NotFound, so the proposal stayed
-    # pending, and _readable lists a deleted target to nobody.
+    # Before the policy refresh, which reads a deleted row as unclassified. A
+    # rule that denies those would leave the proposal pending, and _readable
+    # lists a deleted target to nobody.
     if _target_tier(change) == "gone":
         return _settle_vanished(change, actor, "the record was deleted")
     _check_personal_mcp_judge(change, actor, reviewer_groups, reviewer_capabilities, strong)
@@ -966,8 +930,8 @@ def _approve_change_locked(
         reviewer_groups,
         reviewer_capabilities,
     )
-    # again on the requirement the refresh recomputed: one that is now empty
-    # leaves the call to its owner
+    # Again, on the requirement the refresh recomputed: an empty one leaves the
+    # call to its owner.
     _check_personal_mcp_judge(change, actor, reviewer_groups, reviewer_capabilities, strong)
     _check_separation(change, actor)
     _check_team_memory_approver(change, actor)
@@ -984,16 +948,16 @@ def _approve_change_locked(
                 " see a private proposal. Reject it to withdraw it, then ask again."
             ) from None
         raise
-    # The direct authority endpoint requires an administrator. The proposal
-    # path must not be the weaker door to the same kill switch.
+    # The direct authority endpoint requires an administrator, and this is a
+    # second door to the same kill switch.
     if change["entity"] == "authority":
         if not strong:
             raise ValueError(wording.strong_identity_required("Authority changes"))
         if not administrator:
             raise PermissionError(wording.not_administrator(actor, "approve an authority change"))
 
-    # resolve the handler BEFORE claiming - a stale entity/action must not
-    # leave the row marked approved with nothing applied
+    # Resolved BEFORE the claim, or a stale entity or action leaves the row
+    # approved with nothing applied.
     is_extension = (change["entity"], change["action"]) in lexicon.REVIEW_ONLY
     executor = extension_executor
     if is_extension:
@@ -1026,9 +990,8 @@ def _approve_change_locked(
         (json.dumps(qualifications), change_id),
     )
     try:
-        # The verdict claim belongs to the outer transaction. The apply gets a
-        # savepoint of its own. If it fails, roll back its partial domain writes
-        # before the handler records a durable pending or rejected settlement.
+        # A savepoint for the apply alone: a failure rolls back its partial
+        # writes, and the handlers below still record the settlement.
         with db.savepoint():
             if is_extension:
                 if executor is None:
@@ -1047,14 +1010,10 @@ def _approve_change_locked(
                     ),
                 )
             else:
-                # Compound applies (playbook, weekly_plan) land atomically or
-                # not at all. A failed apply returns safely to the review queue.
                 if fn is None:
                     raise ValueError("the core review handler is missing")
-                # A stored proposal can predate a static check added since.
-                # Repeating approval cannot fix its fields, so it must leave
-                # the queue (TerminalReject below) rather than return to
-                # pending on every verdict.
+                # A stored proposal can predate a static check. No approval can
+                # fix its fields, so it must leave the queue.
                 refusal = unappliable(
                     change["entity"],
                     payload,
@@ -1063,35 +1022,30 @@ def _approve_change_locked(
                 )
                 if refusal:
                     raise db.TerminalReject(refusal)
-                # authorship stays with the proposer: created_by must say who
-                # wrote it, not who clicked approve (the verdict is recorded on
-                # the pending_changes row + activity)
+                # created_by names who wrote it. This row and activity name the
+                # reviewer.
                 author = change["proposed_by"] or actor
-                # authority alone applies as the REVIEWER: the verdict is the
-                # substantive act (this path already requires a strong
-                # administrator), and `updated_by`/the ledger answer "who
-                # granted this" - a streak-filed promotion otherwise records
-                # the scheduler as the granter of a human-authorized elevation.
+                # Authority applies as the REVIEWER: `updated_by` answers "who
+                # granted this", and a streak-filed promotion would otherwise
+                # name the scheduler.
                 if change["entity"] == "authority":
                     author = actor
                 if change["entity"] in ("memory_forget", "absence"):
-                    # The proposer owns the provenance, not the targeted memory.
-                    # Overwrite even a legacy payload's requester: model-authored
-                    # arguments cannot authorize removal of somebody else's row,
-                    # or make a private window about somebody else.
+                    # The proposal's own requester decides whose row this can
+                    # touch. unappliable refuses a payload that names one.
                     payload["requester"] = change.get("requested_by") or author
                 if change["entity"] == "absence":
-                    # a proposal filed before the tool named a tier meant the
-                    # roster, and absences.add_absence now reads no tier as
-                    # "only the person away"
+                    # A proposal filed before the tool named a tier meant the
+                    # roster, and absences.add_absence reads no tier as
+                    # private.
                     payload.setdefault("visibility", scope.WORKSPACE)
                 if change["entity"] == "delegation":
-                    # a new agent identity is minted only on a strong verdict
-                    # (services/delegation.py::delegate_task)
+                    # Only a strong verdict mints a new agent identity
+                    # (delegation.delegate_task).
                     payload["mint_authorized"] = bool(strong)
                 if change["entity"] in ("document", "document_edit"):
-                    # the revision names the proposal it came from
-                    # (docs/intent/document-revisions.md, D8)
+                    # The revision names the proposal it came from
+                    # (docs/intent/document-revisions.md, D8).
                     payload["change_id"] = change["id"]
                 if change["action"] == "update":
                     result = fn(
@@ -1100,21 +1054,12 @@ def _approve_change_locked(
                 else:
                     result = fn(**payload, actor=author, origin="agent_verified")
     except db.NotFound as exc:
-        # the proposal's own target vanished (event cancelled via REST, row
-        # hard-deleted): re-approving can never succeed, so a pending reset
-        # would boomerang forever - settle it as rejected, on the record
+        # The target is deleted, so no approval can ever succeed.
         return _settle_vanished(change, actor, str(exc))
     except db.TerminalReject as exc:
-        # a permanent policy block (an agent's own delegated-done proposal):
-        # re-approving can never succeed, so settle it rejected like a vanished
-        # target instead of resetting to pending, where it would clutter the
-        # queue until a human rejected it by hand
-        # reviewed_strong is cleared with it. `_claim` stamped the reviewer's
-        # own strength a moment ago, and the demotion streak counts consecutive
-        # strong non-override rejections (services/delegation.py::trust_scores)
-        # - so an automatic settle of a moot proposal would read as a human
-        # judging the agent's work badly, and walk it down a rung for work
-        # nobody rejected.
+        # Permanent, like a deleted target. reviewed_strong is cleared because
+        # nobody judged the agent's work: a strong rejection counts toward a
+        # demotion (delegation.trust_scores).
         db.execute(
             "UPDATE pending_changes SET status = 'rejected', reviewed_strong = 0,"
             " review_note = ? WHERE id = ?",
@@ -1124,18 +1069,15 @@ def _approve_change_locked(
         _clear_review_ping(change_id)
         return _ApprovalFailure(ValueError(f"could not apply and auto-rejected: {exc}"))
     except Exception as exc:
-        # ANY OTHER failure (IntegrityError, lock timeout, stale state)
-        # resets the claim - an approved-but-never-applied proposal would
-        # vanish from the queue. The reviewer's note survives the reset.
+        # Any other failure returns the proposal to the queue. Approved but
+        # never applied, it would vanish.
         busy = isinstance(exc, db.BUSY_ERRORS)
         from ..agents.mcp_tools import MCPServerNotReady
         from ..extensions.registry import DirectoryOutage
 
-        # An input error's text is written for the reader (a TypeError is a
-        # proposal payload with a field its service does not take). Anything
-        # else is our own state (a storage fault, a bug) and its text can carry
-        # server paths or Postgres internals, which neither the note nor the
-        # response may repeat: main.py's handlers answer it without them.
+        # Only an input error's text is written for the reader. A fault in our
+        # own state can carry server paths or Postgres internals, so neither
+        # the note nor the response repeats it.
         said_for_reader = isinstance(exc, (ValueError, TypeError, PublicError)) or (
             isinstance(exc, PermissionError) and exc.errno is None
         )
@@ -1162,12 +1104,10 @@ def _approve_change_locked(
                 " error_code = 'EXECUTION_FAILED' WHERE change_id = ?",
                 (change_id,),
             )
-        # A busy database, a connection that dropped between
-        # _revalidate_policy and the call (another request's forget or
-        # deadline strike), and a directory that stopped answering before
-        # the executor's own requester refresh are 503 with Retry-After
-        # (main.py), not a 400 that reads as a bad request. Our own faults
-        # go to main.py's handlers as they are: a 500 without internals.
+        # main.py answers a busy database, a dropped MCP connection and a
+        # silent directory with 503 and Retry-After, and our own faults with a
+        # 500 without internals. Wrapped in a ValueError, each reads as a bad
+        # request.
         if busy or not said_for_reader or isinstance(exc, (MCPServerNotReady, DirectoryOutage)):
             return _ApprovalFailure(exc)
         return _ApprovalFailure(
@@ -1224,14 +1164,10 @@ def _revalidate_policy(
         )
 
         saved_subject = policy_subject_from_data(subject_data)
-        # Rejection never executes the invocation. Resolve the executable
-        # contract before refreshing its requester so removal of an entire
-        # workplace module (including its directory resolver) cannot strand a
-        # durable proposal forever. Approval still requires a current
-        # directory identity and remains closed.
-        # A rejection's failures here propagate: _reject_change_locked is
-        # the one place that settles them, and it decides whether the stored
-        # approver requirement stands.
+        # A rejection resolves the contract before it refreshes the requester:
+        # a removed module takes its directory resolver with it, and the
+        # proposal could then never be settled. Failures propagate to
+        # _reject_change_locked, which settles them.
         if not approving:
             saved_current = policy_input_from_data(policy_data, saved_subject)
             _current_extension_review(change, registry, saved_current, approving=False)
@@ -1247,9 +1183,8 @@ def _revalidate_policy(
         except (KeyError, TypeError, ValueError, PublicError) as exc:
             from ..agents.mcp_tools import MCPServerNotReady
 
-            # It names its own fix (wait, then approve again). "Request a new
-            # review" sends the reviewer to a new proposal that fails the
-            # same way.
+            # This error names its own fix. "Request a new review" would lead
+            # to a proposal that fails the same way.
             if not approving or isinstance(exc, MCPServerNotReady):
                 raise
             raise PermissionError(
@@ -1258,9 +1193,9 @@ def _revalidate_policy(
         decision = state.decision or registry.policy_engine.decide(state.request)
         if decision.effect == PolicyEffect.DENY:
             _moot(change, approving, "The current workplace policy denies this reviewed action.")
-        # The next qualification check must use current requirements. Reusing
-        # the proposal-time group would let a removed group reject work or
-        # require a reviewer to hold both the old and new grants.
+        # The qualification check must use the CURRENT requirement: the stored
+        # one lets a removed group decide, or asks for both the old and new
+        # grants.
         change["approver_groups"] = json.dumps(
             decision.approver_groups if decision.effect == PolicyEffect.REVIEW else ()
         )
@@ -1440,14 +1375,13 @@ def _current_extension_review(
             },
         )
     if kind == "public_command":
-        # The saved policy input already names the command, its resource, and
-        # the project the write lands in. Re-decide against the CURRENT
-        # subject so a group the reviewer lost since the proposal counts.
+        # Decided again for the requester as the directory describes them now,
+        # so a group they lost since the proposal counts.
         return _CurrentExtensionReview(current)
     if kind == "mcp_tool":
         from ..agents.mcp_tools import reviewed_policy_contract
 
-        # Rejection runs nothing, so it never starts the owner's connection.
+        # A rejection runs nothing, so it never starts the owner's connection.
         request, contract, version_matches = reviewed_policy_contract(
             invocation,
             current.subject,
@@ -1475,12 +1409,10 @@ def _current_extension_review(
         request = replace(current, resource=resource)
         if invocation.get("workflow_kind") == "playbook_policy":
             return _CurrentExtensionReview(request)
-        # The requester's own playbook.create right, decided HERE with the
-        # step's own policy so both settle the same way: a DENY that arrived
-        # after filing moots the proposal (403, stale on reject). Decided in
-        # the executor instead, the refusal falls into the apply-failure path,
-        # resets the claim, and answers 400 with the row left pending.
-        # routes/api.py keeps its executor check as the last line.
+        # The requester's own playbook.create right, decided HERE so that a
+        # DENY that arrived after filing settles the proposal as stale. Decided
+        # in the executor (routes/api.py checks it again), it counts as an
+        # apply failure: a 400, with the row left pending.
         from ..extensions.policy import PolicyEffect, PolicyInput, PolicyResource
         from .policy_context import playbook_context
 
@@ -1545,8 +1477,7 @@ def _clear_review_ping(change_id: int) -> None:
 
     if mark_pending_change_read(change_id) == 0:
         # Rows from before 002_link_review_notifications.sql have no typed
-        # link. Without this fallback, resolving one leaves its notification
-        # unread forever.
+        # link.
         mark_read_matching(f"Review needed: #{change_id} ")
 
 
@@ -1563,16 +1494,10 @@ def reject_change(
     policy_registry=None,
     send_back: bool = False,
 ) -> dict:
-    # Rejection is a durable policy verdict, settled by the same CAS approval
-    # uses (_claim, UPDATE ... WHERE status = 'pending'), so two reviewers
-    # cannot both settle one change.
-    #
-    # It does NOT hold the target row the way approve_change does: rejection
-    # writes nothing to the target, so a relink landing mid-decision can only
-    # record the refusal against a stale policy domain, never mutate the
-    # wrong row. A send-back is the exception: its wake depends on the task's
-    # delegate, so _send_back_target holds the task first. Add hold_resource
-    # here if a rejection ever gains a target write.
+    # No hold on the target row: a rejection writes nothing to it, and _claim's
+    # compare-and-swap stops a second verdict. A send-back is the exception
+    # (_send_back_target). Add hold_resource here if a rejection ever gains a
+    # target write.
     with db.transaction():
         return _reject_change_locked(
             change_id,
@@ -1599,9 +1524,8 @@ def _send_back_target(change: dict, note: str) -> None:
         raise ValueError("A task goes back with a note. Write what the agent must change.")
     from . import policy_context
 
-    # held first, as approve_change holds it: the delegate read below decides
-    # the wake, and a reassignment committing between the read and the
-    # enqueue would wake an agent that no longer holds the task
+    # Held first: this read decides the wake, and a reassignment before the
+    # enqueue would wake an agent that no longer holds the task.
     policy_context.hold_resource("task", int(change["entity_id"]))
     task = db.query_one(
         "SELECT status, delegated_agent FROM tasks WHERE id = ?", (change["entity_id"],)
@@ -1634,29 +1558,25 @@ def _reject_change_locked(
     change = db.query_one("SELECT * FROM pending_changes WHERE id = ?", (change_id,))
     if not change:
         raise db.NotFound(f"pending change #{change_id} not found")
-    # a reject is a verdict too: it feeds rejection streaks and demotion, and
-    # it settles a proposal against a row this caller cannot read
+    # A rejection is a verdict too: it feeds demotion.
     _assert_judgeable(change, viewer)
     if change["status"] != "pending":
         raise ValueError(f"change #{change_id} already {change['status']}")
     if send_back:
         _send_back_target(change, note)
-    # Its target is gone, so this verdict judges nothing the agent did:
-    # approve_change's target-vanished branch settles the same proposal with
-    # reviewed_strong = 0 for that reason.
+    # The target is deleted, so this verdict judges nothing the agent did.
     if _target_tier(change) == "gone":
         change["_stale_contract"] = True
-    # The same bar as approving one. A rejected demotion is a declined
-    # safety brake, and delegation._judged_pairs mutes the pair for 28 days.
+    # The same bar as an approval: a rejected demotion mutes the pair for 28
+    # days (delegation._judged_pairs).
     if change["entity"] == "authority":
         if not strong:
             raise ValueError(wording.strong_identity_required("Authority changes"))
         if not administrator:
             raise PermissionError(wording.not_administrator(actor, "reject an authority change"))
-    # A rejection executes nothing, so a proposal whose policy can no longer
-    # be recomputed (requester or agent deactivated, task relinked, module
-    # removed) settles as stale. Raising here leaves it in the queue forever,
-    # refused by Approve and Reject alike.
+    # A rejection runs nothing, so a proposal whose policy can no longer be
+    # computed settles as stale. Raised instead, neither Approve nor Reject
+    # could ever clear it.
     from ..agents.mcp_tools import MCPServerNotReady
     from ..extensions.registry import DirectoryUnavailable
 
@@ -1671,9 +1591,8 @@ def _reject_change_locked(
                 approving=False,
             )
     except (DirectoryUnavailable, MCPServerNotReady):
-        # Nothing is gone: the directory or the owner's MCP server cannot
-        # answer right now, so the stored requirement holds. Clearing it lets
-        # anyone reject gated work while either one is down.
+        # An outage, not a removal: the stored requirement holds, or anyone
+        # could reject gated work while the directory or the server is down.
         change["_stale_contract"] = True
     except (KeyError, TypeError, ValueError, PermissionError, PublicError):
         change["approver_groups"] = "[]"
@@ -1691,24 +1610,20 @@ def _reject_change_locked(
         qualifications = {"withdrawn_by_owner": True}
     if change.get("_stale_contract"):
         qualifications["stale_contract"] = True
-    # symmetric with approve: a non-sponsor reject feeds rejection streaks
-    # (demotion input), so it needs the same reason-on-record
+    # A rejection feeds demotion, so a non-sponsor needs a reason on record
+    # here too.
     sponsor = _sponsor_override(change, actor, note)
-    # A stale verdict judged a contract that can no longer run, not the
-    # agent's work, so it must not count toward a demotion streak
-    # (delegation.trust_scores counts reviewed_strong rows). approve_change's
-    # auto-rejections clear it for the same reason.
+    # Only a judgment of the agent's work counts toward a demotion
+    # (delegation.trust_scores reads reviewed_strong).
     from ..identity_names import fold_identity
 
     counts = (
         strong
         and not change.get("_stale_contract")
-        # an owner withdrawing a request they may no longer approve judged
-        # the requirement, not the agent's work
+        # an owner who withdraws judged the requirement, not the work
         and not qualifications.get("withdrawn_by_owner")
-        # nor does an owner dropping their own personal MCP call: counted,
-        # it would depend on whether this process holds the connection (a
-        # cold one marks the rejection stale)
+        # an owner dropping their own personal MCP call: counted, the result
+        # would depend on whether this process holds the connection
         and fold_identity(_personal_mcp_owner(change)) != fold_identity(actor)
     )
     _claim(change_id, "rejected", note, actor, counts, override=bool(sponsor))
@@ -1734,8 +1649,8 @@ def _reject_change_locked(
         return {"id": change_id, "status": "rejected"}
     from . import agent_wakeups
 
-    # an explicit human request for one more turn (docs/AGENT-WAKEUPS.md,
-    # Non-goals): a rejection alone never wakes the agent
+    # An explicit human request for one more turn. A rejection alone wakes
+    # nobody (docs/AGENT-WAKEUPS.md, Non-goals).
     agent_wakeups.enqueue(change["proposed_by"], int(change["entity_id"]), requested_by=actor)
     return {"id": change_id, "status": "rejected", "sent_back": True}
 
@@ -1760,22 +1675,16 @@ _DIFF_TABLES = {
     "memory_forget": "memories",
 }
 
-# What table an entity's proposal TARGETS. A superset of _DIFF_TABLES, which
-# answers a narrower question (what can be rendered as a before/after) and so
-# omits the two entities whose payload is not a column set: task_completion
-# carries a free-text work summary, question_assign carries an assignee.
-# _readable needs the TARGET: read off _DIFF_TABLES, both of those bypass the
-# tier check entirely, and every reader sees a crew task's acceptance payload
-# in the review queue, on the dashboard, and in the stats.
+# The table an entity's proposal TARGETS, for the tier check. Wider than
+# _DIFF_TABLES, which holds only what renders as a before and after. An entity
+# missing here skips the check, and every reader sees its payload
+# (tests/test_review.py fails on one).
 _TARGET_TABLE = {
     **_DIFF_TABLES,
-    # updates _DIFF_TABLES cannot render (their payload is not a column set)
+    # updates whose payload is not a column set
     "task_completion": "tasks",
     "question_assign": "questions",
-    # every CREATE. These have no target row yet, so _DIFF_TABLES never needed
-    # them - but the tier the row WOULD take is in the payload, and without an
-    # entry here _readable has nothing to look up and keeps the proposal, body
-    # and all, for every reader.
+    # creates: their payload declares the tier the row will take
     "task": "tasks",
     "milestone": "milestones",
     "question": "questions",
@@ -1792,21 +1701,15 @@ _TARGET_TABLE = {
     "memory": "memories",
     "absence": "absences",
     "delegation": "tasks",
-    # after approval result_id is the comment's own id, so the comment's tier
-    # governs, never "tasks": that would read task #<comment id>
+    # After approval result_id is the comment's own id, so "tasks" here would
+    # read task #<comment id>.
     "comment": "comments",
 }
 
-# A CREATE whose subject is a row that ALREADY EXISTS names it in the payload.
-# `delegation` is the case: delegate_task(task_id=...) changes a task that has
-# its own tier, so there is nothing to declare in the payload and nothing in
-# `entity_id`, which propose_change only requires for updates. Without this
-# map such a proposal is shown to every reader AND judgeable by them - a
-# non-member can approve a delegation of a crew task they cannot see.
-#
-# Each value lists (table, payload key) pairs, and the first key the payload
-# carries wins: a comment names exactly one of three parents, and a pending
-# reply takes its parent's tier, so a non-member neither reads nor approves it.
+# A create that changes an EXISTING row names it in the payload, and that row's
+# tier governs. Without this map a non-member can approve a delegation of a
+# crew task they cannot see. The first key the payload carries wins: a comment
+# names exactly one parent.
 _CREATE_PARENT = {
     "delegation": (("tasks", "task_id"),),
     "comment": (("tasks", "task_id"), ("decisions", "decision_id"), ("blockers", "blocker_id")),
@@ -1821,17 +1724,16 @@ def _create_parent(entity: str, payload: dict) -> tuple[str, object]:
     return "", None
 
 
-# Entities that address no scoped row at all, and why. Kept as an explicit
-# list rather than an absence, so tests/test_review.py can prove _registry
-# gained nothing that silently skips the tier check.
+# Entities that address no scoped row, and why. tests/test_review.py fails on a
+# registry entity in neither map.
 _UNTARGETED = {
     "playbook": "instantiates a whole engagement tree, no single target row",
     "weekly_plan": "commits a set of task ids, each already tier-checked on its own",
     "authority": "an agent's permission matrix, which carries no tier",
 }
 
-# columns worth showing a reviewer when a proposal would DESTROY the row -
-# an empty payload must never mean an uninformed verdict
+# What a reviewer sees when a proposal would DESTROY the row: its payload is
+# empty.
 _DESTRUCTIVE_VIEW = {
     "note_delete": ("topic", "content"),
     "memory_forget": ("topic", "content", "user"),
@@ -1895,21 +1797,17 @@ def change_diff(
         return {"id": change_id, "diff": None}
     payload = json.loads(change["payload"])
     if change["entity"] == "document_edit":
-        # artifacts has no `old` or `new` column, so the generic field diff
-        # shows a lone dash beside the new text. The row filter above already ran,
-        # so only a reader of the document sees its lines.
+        # artifacts has no `old` or `new` column, so the field diff below would
+        # show nothing beside the new text.
         from .documents import proposal_diff
 
         return {"id": change_id, "diff": proposal_diff(int(change["entity_id"]), payload)}
     if table == "events":
-        # an event stores its times in naive UTC, and a proposal carries them
-        # as typed, on the team clock (schedule._canon). Shown raw, the two
-        # columns differ by the zone offset, and a one-hour move reads as a
-        # move of several hours
+        # events stores naive UTC, and a proposal carries team-clock times
+        # (schedule._canon). Shown raw, a one-hour move reads as several hours.
         row = {**row, **{k: db.local_wall(row[k]) for k in ("starts_at", "ends_at") if row.get(k)}}
     doomed = _DESTRUCTIVE_VIEW.get(change["entity"])
     if doomed:
-        # deletion diff: show what would be destroyed; proposed side is empty
         current = {k: (row.get(k) if row else None) for k in doomed}
         return {
             "id": change_id,
@@ -1950,8 +1848,7 @@ def mark_seen(
     return {"seen": n}
 
 
-# rows per query: the check pages through every pending row, and one
-# unbounded read would hold the whole queue in memory
+# One unbounded read would hold the whole queue in memory.
 _STRANDED_PAGE = 500
 
 
@@ -2033,22 +1930,17 @@ def review_stats(viewer: scope.Viewer = scope.NOBODY, *, admin: bool = False) ->
     )
     from . import users
 
-    # people out, everything else in - NOT `is_agent`, which drops the system
-    # actors as well: review_authority files every promotion under `scheduler`,
-    # which owns no users row, so the whole authority entity disappears from
-    # this table. Another person's `<name>-mcp` is left out on purpose, so
-    # this table counts fewer rows than by_entity above: its verdicts are
-    # that person's judgment (users.person_agent_visible).
+    # NOT `is_agent`: review_authority files under `scheduler`, which owns no
+    # users row, so the authority entity would disappear. Another person's
+    # `<name>-mcp` is left out, so this table counts fewer rows than by_entity.
     by_proposer = [
         row
         for row in by_proposer
         if not users.is_human(row["proposed_by"])
         and users.person_agent_visible(row["proposed_by"], viewer.name, admin=admin)
     ]
-    # the only list here that carries row TEXT. The aggregates above count
-    # rows per entity and per proposer, which discloses nothing; `summary` is
-    # built by the producer out of the target row's own title, so a rejected
-    # proposal against a crew note republished it to the whole roster.
+    # The only list here that carries row TEXT, so it takes the reader's
+    # filter.
     rejection_reasons = _readable(
         db.query(
             "SELECT entity, entity_id, summary, review_note, reviewed_by, proposed_by,"
@@ -2067,7 +1959,6 @@ def review_stats(viewer: scope.Viewer = scope.NOBODY, *, admin: bool = False) ->
         )
         if r["m"] is not None
     )
-    # stats.median, never an inline copy: two copies of one median drift apart
     from . import stats
 
     n = len(minutes)
@@ -2107,8 +1998,7 @@ def season_readout(viewer: str = "", *, admin: bool = False) -> dict:
 
     s = pulse_season()
     since = s["start_ts"]
-    # hand and routine counts from one join, the one trust_scores reads, so
-    # the season and the trust rows cannot disagree about which is which
+    # The join trust_scores reads, so the season and the trust rows agree.
     verdicts = (
         db.query_one(
             "SELECT COUNT(*) FILTER (WHERE rt.routine_id IS NULL) AS settled,"  # noqa: S608 - ROUTINE_JOIN is a module constant
@@ -2139,10 +2029,8 @@ def season_readout(viewer: str = "", *, admin: bool = False) -> dict:
         " ORDER BY updated_at DESC",
         (since,),
     )
-    # A ledger row has no task column, so the split reads the id the detail
-    # starts with (delegation.delegate_task writes "#<task> -> <agent> ...").
-    # Ledger rows never change, and hand plus routine equals every
-    # delegate_task row in the window.
+    # A ledger row has no task column, so the split reads the id that
+    # delegation.delegate_task writes first in the detail.
     started = (
         db.query_one(
             "SELECT COUNT(*) FILTER (WHERE t.routine_id IS NULL) AS hand,"
@@ -2177,8 +2065,7 @@ def season_readout(viewer: str = "", *, admin: bool = False) -> dict:
             " GROUP BY p.proposed_by ORDER BY proposed DESC",
             (since,),
         )
-        # people out, system actors in - review_stats states why is_agent
-        # would be the wrong filter here
+        # not `is_agent`: see review_stats
         if not is_human(r["proposed_by"])
         and person_agent_visible(r["proposed_by"], viewer, admin=admin)
     ]
@@ -2298,8 +2185,8 @@ def _target_tier(change: dict) -> tuple[str, int | None, str] | str | None:
     if table not in scope.CLASSIFIED:
         return None
     try:
-        # indexed, not .get(): a reader that selected neither column resolved
-        # every create as workspace and published it (_readable's callers)
+        # Indexed, not .get(): a caller that did not select `payload` must fail
+        # here, not publish every create as workspace.
         payload = json.loads(change["payload"]) if change["payload"] else {}
     except (TypeError, ValueError):
         payload = {}
@@ -2320,10 +2207,6 @@ def _target_tier(change: dict) -> tuple[str, int | None, str] | str | None:
             else "gone"
         )
 
-    # a create with no parent row: the tier it WOULD land at is declared here.
-    # Absent because the caller chose none, and absent because the caller never
-    # selected the payload column - both mean workspace, and neither can
-    # disclose a body the reader is not already being shown.
     return _declared_tier(table, payload)
 
 
@@ -2333,7 +2216,7 @@ def _governing_tiers(rows: list[dict]) -> list[tuple[str, int | None, str] | str
     waiting: dict[tuple[str, int], list[int]] = {}
     for index, change in enumerate(rows):
         if str(change.get("review_visibility") or scope.WORKSPACE) != scope.WORKSPACE:
-            # one row at a time: private reviews are the requester's own few
+            # One at a time: a requester has few private reviews.
             resolved[index] = _private_review_tier(change)
             continue
         if any(change["entity"] == entity for entity, _action in lexicon.REVIEW_ONLY):
@@ -2348,7 +2231,7 @@ def _governing_tiers(rows: list[dict]) -> list[tuple[str, int | None, str] | str
             resolved[index] = None
             continue
         try:
-            # indexed, not .get(): see _governing_tier
+            # Indexed, not .get(): see _target_tier.
             payload = json.loads(change["payload"]) if change["payload"] else {}
         except (TypeError, ValueError):
             payload = {}
@@ -2435,14 +2318,13 @@ def _readable(rows: list[dict], viewer: scope.Viewer) -> list[dict]:
     out = []
     for r, tier in zip(rows, _governing_tiers(rows), strict=True):
         if tier is None:
-            # no scoped row to be judged by (weekly_plan, authority, playbook).
-            # Keeping these is what makes the queue usable at all.
+            # No scoped row to be judged by. Dropped, these would empty the
+            # queue.
             out.append(r)
         elif not isinstance(tier, tuple):
-            # "gone": the target row is DELETED. We cannot prove the viewer
-            # could read it and the summary still quotes it, so this fails
-            # closed - anything else makes deleting the row the way to
-            # publish it.
+            # "gone": the target row is DELETED and the summary still quotes
+            # it, so this fails closed. Anything else makes deleting the row
+            # the way to publish it.
             continue
         elif scope.can_read(tier[0], tier[1], viewer, tier[2]):
             out.append(r)
@@ -2697,8 +2579,8 @@ def list_changes(
             allow_unclassified=allow_unclassified,
         )
     else:
-        # a settled verdict and its note can be judgment of a person
-        # (settled_visible). Pending rows stay: the review flow decides those.
+        # A settled verdict and its note can be a judgment of a person. Pending
+        # rows stay: the review flow decides those.
         rows = settled_visible(
             _settled_changes_page(status, viewer, limit, resource_filter, allow_unclassified),
             viewer.name,
@@ -2714,43 +2596,34 @@ def list_changes(
             f" WHERE change_id IN ({marks})"
         )
         execution = {int(row["change_id"]): row for row in db.query(sql, tuple(invocation_ids))}
-    # only the pairs on THIS page: trust_scores computes for every pair in
-    # the settled history, and a queue of 200 rows from one proposer would
-    # otherwise pay for every agent the deployment has ever had.
+    # Only the pairs on THIS page: trust_scores runs a query for each pair.
     from .users import person_agent_visible
 
     record = _trust_by_pair({(r["proposed_by"], r["entity"]) for r in rows}) if rows else {}
     evidence_rows: list[dict] = []
     for r in rows:
         r["payload"] = json.loads(r["payload"])
-        # The saved decision carries the requester's resolved roles,
-        # capabilities and directory attributes, plus the resource attributes
-        # the rule inspected. filter_policy_resources already strips it from
-        # the rows it returns; this is the other reader of the same column.
+        # The saved decision carries the requester's roles and directory
+        # attributes.
         r.pop("policy_context", None)
         r["policy_obligations"] = json.loads(r.get("policy_obligations") or "[]")
         r["approver_groups"] = json.loads(r.get("approver_groups") or "[]")
         r["approver_capabilities"] = json.loads(r.get("approver_capabilities") or "[]")
-        # what this proposal is CALLED, resolved here so the header, the
-        # checkbox label and the notification cannot drift apart
         r["label"] = lexicon.phrase(r["entity"], r["action"])
         if stored := execution.get(int(r["id"])):
             r["execution_status"] = stored["status"]
             r["execution_error_code"] = stored["error_code"]
-        # the UI shows whose verdict this is - acceptance belongs to the sponsor
+        # Acceptance belongs to the sponsor, so the UI names them.
         if r["entity"] == "task_completion":
             r["sponsor"] = _sponsor_of(r)
-            # the KEY is absent when there is no evidence, never an empty
-            # object: `{}` is truthy in JavaScript, so the renderer's
-            # `c.evidence ? <AcceptanceEvidence …>` guard passes and the
-            # component reads `.length` of an absent worklog - one deleted or
-            # unreadable task takes down the whole Approvals list, which is the
-            # surface where that proposal gets cleaned up
+            # No KEY when there is no evidence, never an empty object: `{}`
+            # passes the web guard `c.evidence ?`, and one unreadable task then
+            # takes down the whole Approvals list.
             evidence = _acceptance_evidence(r, viewer)
             if evidence:
                 r["evidence"] = evidence
                 evidence_rows.append(evidence)
-        # a person agent's approval record is that person's judgment
+        # A person agent's approval record is that person's judgment.
         r["record"] = (
             record.get((r["proposed_by"], r["entity"]))
             if person_agent_visible(r["proposed_by"], viewer.name)
@@ -2766,14 +2639,10 @@ def list_changes(
     return rows
 
 
-# How many worklog notes ride along with an acceptance proposal. The sponsor
-# needs the shape of the work and its latest state, not the whole log - the
-# panel behind the task link holds all of it (frontend/components/task-peek).
+# The whole log is in the task panel (frontend/components/task-peek.tsx).
 _EVIDENCE_NOTES = 5
 
-# Entities a criterion can name whose current state the evidence card shows.
-# Only tables with a status column; lesson/finding/intake/proposal render as
-# text in the criterion and get no chip.
+# Entities with a status column. The others stay text in the criterion.
 _CRITERIA_STATUS = {
     "task": "tasks",
     "milestone": "milestones",
@@ -2858,14 +2727,9 @@ def _acceptance_evidence(change: dict, viewer: scope.Viewer) -> dict:
     task_id = change["entity_id"]
     if not task_id:
         return {}
-    # viewer-filtered, like every other read of a scoped table. The proposal
-    # row already passed `_readable`, but that tests the SUMMARY's target and
-    # this query returns the task's own title and forge link - a second read
-    # needs its own filter or it is a second door onto the same row.
+    # A second read of a scoped row needs its own filter.
     tfrag, tp = scope.visible_filter(viewer, "tasks")
     task = db.query_one(
-        # acceptance_criteria is the sponsor's own definition of done, written
-        # at delegation - the verdict below is the read it was written for
         "SELECT id, title, status, delegated_agent, forge_url,"  # noqa: S608 - scope.visible_filter emits only bound marks
         " acceptance_criteria FROM tasks"
         f" WHERE id = ? AND {tfrag}",
@@ -2873,20 +2737,15 @@ def _acceptance_evidence(change: dict, viewer: scope.Viewer) -> dict:
     )
     if not task:
         return {}
-    # Whether the person judging this is the person who was on the hook when
-    # the work was submitted. Authority follows the CURRENT sponsor by design
-    # (pending_changes.sponsor_at_submission, 001_baseline.sql), so this is a receipt and not a refusal:
-    # a reviewer must see the handover before they press Approve.
+    # A receipt, not a refusal: authority follows the CURRENT sponsor, and the
+    # reviewer must see the handover before the verdict.
     was = str(change.get("sponsor_at_submission") or "")
     now = _sponsor_of(change)
     handover = was if was and was != now else ""
     try:
-        # actor = the VIEWER's own name, never the proposer's. The proposer is
-        # the delegated agent, and passing its name would open the delegation
-        # door on behalf of whoever happened to load the queue - a crew
-        # worklog served to a reviewer outside the crew. Passed this way the
-        # door opens for exactly one reader, the sponsor, which is the same
-        # pair report_progress lets write.
+        # The VIEWER's own name, so the door opens for the sponsor alone. The
+        # proposer is the delegate, and that name would open a crew's worklog
+        # to whoever loads the queue.
         notes = list_worklog(
             task_id,
             limit=_EVIDENCE_NOTES,
@@ -2894,12 +2753,9 @@ def _acceptance_evidence(change: dict, viewer: scope.Viewer) -> dict:
             actor=viewer.name,
         )
     except db.NotFound:
-        # A SCOPE refusal only, never a bare Exception: the reviewer still has
-        # to be able to REJECT a proposal whose task went private or vanished,
-        # and this surface is where that clean-up happens - but a real database
-        # fault swallowed here renders as "no notes were filed" beside live
-        # Approve controls, which is a different sentence with a different
-        # meaning.
+        # NotFound only: the proposal must stay rejectable when its task is
+        # gone, but a database fault shown as "no notes" would mislead the
+        # reviewer.
         notes = []
     return {
         **task,
@@ -2930,34 +2786,19 @@ def _trust_by_pair(wanted: set[tuple[str, str]]) -> dict[tuple[str, str], dict]:
     )
     from .users import is_agent
 
-    # Why no streak CAN form, when none can - the same sentence Team → Agents
-    # renders above its trust card. In trusted-header mode a verdict is
-    # weak, so `recent_streak` is 0 for everyone: without this the row reads
-    # "8 of 8 approved (100%) · no run of approvals", which states a perfect
-    # record and no run of approvals in one breath, and the promotion line
-    # never appears. An operator's fix, not a wait.
-    # remedy=False: this sentence rides every proposal card, and the env-var
-    # instruction inside the full version is the operator's, not the
-    # reviewer's - Team → Agents keeps the version that says the fix.
+    # Why no streak CAN form, when none can. remedy=False: the setting is the
+    # operator's to change, not the reviewer's.
     blocked = trust_blocked(remedy=False)
-    # one scan for the whole page: promotion_blocked below would otherwise
-    # re-read every authority proposal per row (services/delegation.py)
+    # One scan for the page, not one per row.
     judged = _judged_pairs(_authority_cutoff())
     out: dict[tuple[str, str], dict] = {}
     for t in trust_scores(wanted):
-        # AGENT proposers only. Ingest files proposals under the person who
-        # pasted the notes (services/ingest.py, origin='human'), and /review is
-        # team-visible - so keying this on the proposer alone would put one
-        # teammate's approval history in front of the whole roster, which is
-        # person-level data judging the PAST. The anti-surveillance rule is
-        # enforced in the service layer, not by hoping a caller filters.
-        # It is also the wrong question: the record exists to decide whether an
-        # AGENT has earned more autonomy. Nobody scores a colleague's rate.
+        # AGENT proposers only: a person's approval rate is not for the roster
+        # to see.
         if not is_agent(t["agent"]):
             continue
-        # a pair whose only verdicts came from routines has no hand record
-        # (delegation.ROUTINE_JOIN): the card would state "0 of 0 approved"
-        # beside the weekly acceptance it asks the sponsor to judge
+        # Every verdict on this pair came from a routine
+        # (delegation.ROUTINE_JOIN), so the card would state "0 of 0 approved".
         if not t["proposed"]:
             continue
         out[(t["agent"], t["entity"])] = {
@@ -2967,16 +2808,9 @@ def _trust_by_pair(wanted: set[tuple[str, str]]) -> dict[tuple[str, str], dict]:
             "streak": t["recent_streak"],
             "streak_blocked": blocked,
             "level": t.get("effective_level", t["current_level"]),
-            # said at the verdict, where the approval that earns it happens.
-            # Only when this verdict is the one that closes the streak AND a
-            # promotion is actually available from here - trust_scores makes
-            # the same `review` check for its own suggestion.
-            # asks delegation, never restates its rule: promotion_blocked
-            # refuses the ALWAYS_REVIEW and NO_AUTHORITY entities and stays
-            # silent for 28 days after a human declines. task_completion is
-            # in NO_AUTHORITY and is also the entity a delegated agent
-            # proposes on MOST, so a restatement here promises a promotion
-            # that can never be filed, on the common case.
+            # Only on the verdict that closes the streak, and only where
+            # delegation lets a promotion be filed: task_completion never can
+            # be, and it is what a delegated agent proposes most.
             "promotes_at": (
                 TRUST_STREAK
                 if t["recent_streak"] == TRUST_STREAK - 1
