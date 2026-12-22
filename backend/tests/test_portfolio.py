@@ -139,6 +139,13 @@ def test_a_readout_compares_with_the_day_of_the_last_one(client, fresh_db, monke
     md = exec_readout(actor="tester")["markdown"]
     assert "## What changed since 2026-08-05" in md
     assert f"'Atlas'**: green → {now['health']}" in md
+    # A second readout replaces the first of the same day. Compared with that
+    # one, it says that nothing changed.
+    fresh_db.execute(
+        "UPDATE artifacts SET created_at = '2026-08-12T14:00:00+00:00'"
+        " WHERE title = 'Exec readout 2026-08-12'"
+    )
+    assert exec_readout(actor="tester")["markdown"] == md
 
 
 def test_a_first_readout_claims_no_change(client):

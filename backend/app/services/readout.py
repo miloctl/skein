@@ -65,11 +65,12 @@ def exec_readout(*, actor: str = "system") -> dict:
         lines.append("- none active")
 
     # The day the previous readout covered. health_changes defaults to
-    # yesterday, which hides a change from earlier in the week.
+    # yesterday, which hides a change from earlier in the week. Today's own
+    # readout is not the previous one: this one replaces it.
     prior = db.query_one(
         "SELECT created_at FROM artifacts WHERE kind = 'readout' AND created_at < ?"
         " ORDER BY created_at DESC LIMIT 1",
-        (db.now(),),
+        (db.local_midnight_utc(db.today()),),
     )
     # local_day, never [:10]: health_snapshots.day is the team day. Sliced, a
     # late evening readout west of UTC compares with a later snapshot and the

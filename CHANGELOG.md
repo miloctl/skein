@@ -33,6 +33,7 @@ keeps its existing `minimum_core` and needs no change.
 - The manager queue lists two more findings: an external promise due in the next 7 days, and a high share of resolved blockers that escalated first. Before, it left them out as repeats of rows that it does not contain. A stalled review queue leaves the manager queue when the old proposals are settled, also when a new proposal waits.
 - The engagement page lists that engagement's overdue promises in "What this needs". Before, only the manager queue did. Open work on that page is now cut to 50 rows after the workplace rules apply, so a list with a hidden task still shows "50+".
 - A crew task that is due and has no owner now shows on the My Day of each crew member, and a private one on its author's. Before, it was on nobody's My Day.
+- A second exec readout on the same day keeps its "What changed since" section. Before, it compared itself with the first one, which it replaces, and the section disappeared.
 
 ### Operations
 
