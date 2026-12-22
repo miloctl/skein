@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 
 from .. import db
-from . import artifact_files, erasure, private_notes, scope, uploads, work
+from . import artifact_files, comments, erasure, policy_context, private_notes, scope, uploads, work
 from .projection_policy import ProjectionPolicy
 
 # One line that names a record in the list. Memories (memory.forget) and
@@ -115,24 +115,73 @@ def _private(table: str) -> str:
 
 
 def _permitted(table: str, rows: list[dict], policy: ProjectionPolicy) -> list[dict]:
+    if policy.allows_unclassified():
+        # The core policy alone denies a row whose parent this person can no
+        # longer read. Here that hides their own record from them, with no
+        # other place to find it.
+        return rows
+    if table == "comments":
+        # A comment has no project of its own: the record it is on decides, as
+        # in routes/api.py::_decide_comment.
+        parents = {
+            row["id"]: comments.parent_of(row["task_id"], row["decision_id"], row["blocker_id"])
+            for row in rows
+        }
+        contexts = policy_context.resource_contexts(list(parents.values()), policy.viewer)
+        return [
+            row
+            for row in rows
+            if (parent := parents[row["id"]]) in contexts
+            and policy.permits(*parent, contexts[parent])
+        ]
     entity = _POLICY_ENTITY.get(table)
-    rows = policy.filter_rows(entity, rows) if entity else rows
-    if table == "tasks":
-        # A link to a record the person can no longer read is only an id, and
-        # still names it.
-        rows = work.redact_task_relationships(rows, policy.viewer, policy.permits)
+    return policy.filter_rows(entity, rows) if entity else rows
+
+
+# A link to a record the person can no longer read is only an id, and still
+# names it. The tasks have their own redaction, which also judges policy.
+_LINKS = {
+    "engagement_id": "engagements",
+    "milestone_id": "milestones",
+    "task_id": "tasks",
+    "decision_id": "decisions",
+    "blocker_id": "blockers",
+    "event_id": "events",
+}
+
+
+def _without_hidden_links(rows: list[dict], viewer: scope.Viewer) -> list[dict]:
+    for column, target in _LINKS.items():
+        ids = sorted({row[column] for row in rows if row.get(column)})
+        if not ids:
+            continue
+        frag, params = scope.visible_filter(viewer, target)
+        marks = ",".join("?" * len(ids))
+        readable = {
+            row["id"]
+            for row in db.query(
+                f"SELECT id FROM {target} WHERE id IN ({marks}) AND {frag}",  # noqa: S608 - names from _LINKS
+                (*ids, *params),
+            )
+        }
+        for row in rows:
+            if row.get(column) not in readable and column in row:
+                row[column] = None
     return rows
 
 
 def list_private(table: str, person: str, policy: ProjectionPolicy) -> list[dict]:
     _kind(table)
+    links = ", task_id, decision_id, blocker_id" if table == "comments" else ""
     rows = db.query(
-        f"SELECT id, left({LABELS[table]}, 120) AS label, created_at FROM {table}"  # noqa: S608 - table and label from LABELS
+        f"SELECT id, left({LABELS[table]}, 120) AS label, created_at{links} FROM {table}"  # noqa: S608 - table and label from LABELS
         f" WHERE {_private(table)} ORDER BY id DESC LIMIT 200",
         (scope.PRIVATE, person),
     )
-    entity = _POLICY_ENTITY.get(table)
-    return policy.filter_rows(entity, rows) if entity else rows
+    return [
+        {key: row[key] for key in ("id", "label", "created_at")}
+        for row in _permitted(table, rows, policy)
+    ]
 
 
 def delete_private(table: str, row_id: int, *, actor: str) -> dict:
@@ -185,7 +234,12 @@ def export(person: str, policy: ProjectionPolicy) -> dict:
             f"SELECT * FROM {table} WHERE {_private(table)} ORDER BY id",  # noqa: S608 - table from scope.CLASSIFIED
             (scope.PRIVATE, person),
         )
-        records[table] = _permitted(table, rows, policy)
+        rows = _permitted(table, rows, policy)
+        records[table] = (
+            work.redact_task_relationships(rows, policy.viewer, policy.permits)
+            if table == "tasks"
+            else _without_hidden_links(rows, policy.viewer)
+        )
     for row in records["artifacts"]:
         # A server path maps the data volume.
         row.pop("path", None)

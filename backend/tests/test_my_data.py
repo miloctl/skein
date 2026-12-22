@@ -125,6 +125,9 @@ class _DenyRegulated(ProjectionPolicy):
     def permits(self, entity, entity_id, attributes):
         return attributes.get("project_type") != "regulated"
 
+    def allows_unclassified(self):
+        return False
+
 
 def _policy(person: str) -> ProjectionPolicy:
     return _DenyRegulated(None, None, "skein.rest.get.my-data", "rest", scope.Viewer(person, True))
@@ -271,3 +274,49 @@ def test_the_export_carries_every_revision_of_a_private_document(client):
         (1, "first draft"),
         (2, "second draft"),
     ]
+
+
+def test_a_comment_passes_the_policy_of_the_record_it_is_on(client):
+    """The rule removed the regulated task from the export, and the text of
+    the person's comment on it stayed."""
+    ava = _strong(client, "ava")
+    regulated = client.post(
+        "/api/engagements",
+        json={"name": "Audit prep", "project_class": "regulated", "visibility": "private"},
+        headers=ava,
+    ).json()["id"]
+    for title, engagement in (("audit plan", regulated), ("garden", 0)):
+        task = client.post(
+            "/api/tasks",
+            json={"title": title, "visibility": "private", "engagement_id": engagement},
+            headers=ava,
+        ).json()["id"]
+        r = client.post(f"/api/tasks/{task}/comments", json={"body": f"on {title}"}, headers=ava)
+        assert r.status_code == 200, r.text
+    listed = my_data.list_private("comments", "ava", _policy("ava"))
+    assert [set(row) for row in listed] == [{"id", "label", "created_at"}]
+    assert listed[0]["label"] == "on garden"
+    rows = my_data.export("ava", _policy("ava"))["records"]["comments"]
+    assert [row["body"] for row in rows] == ["on garden"]
+
+
+def test_a_private_record_stays_yours_when_you_leave_the_crew_above_it(client):
+    """The hidden parent hid the person's own private rows too: the count said
+    1, the list was empty, and nothing showed the id to delete it by."""
+    from app.services import blockers, crews, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    ava = _strong(client, "ava")
+    crew = crews.create_crew("Ops", actor="bo")["id"]
+    crews.add_member(crew, "ava", actor="bo")
+    parent = work.create_milestone("Theirs", actor="bo", visibility="crew", crew_id=crew)["id"]
+    shared = work.create_task("Shared", actor="bo", visibility="crew", crew_id=crew)["id"]
+    mine = work.create_task("mine", milestone_id=parent, actor="ava", visibility="private")["id"]
+    blockers.raise_blocker("stuck", task_id=shared, actor="ava", visibility="private")
+    crews.remove_member(crew, "ava", actor="bo")
+    assert [r["id"] for r in client.get("/api/my-data/tasks", headers=ava).json()] == [mine]
+    records = client.get("/api/my-data/export", headers=ava).json()["records"]
+    # an id alone still names the hidden record
+    assert [(r["title"], r["milestone_id"]) for r in records["tasks"]] == [("mine", None)]
+    assert [(r["title"], r["task_id"]) for r in records["blockers"]] == [("stuck", None)]

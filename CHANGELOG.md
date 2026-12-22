@@ -29,6 +29,7 @@ keeps its existing `minimum_core` and needs no change.
 - When you delete an attached image or PDF, the stored history of each solo chat that discussed it is now cleared, as it already was for a text file. Before, the answers about the file stayed in the history. This applies to files attached after this upgrade: an older chat does not record which image or PDF it read. To remove an older one, delete the chat.
 - The portfolio health that an agent or an MCP client reads no longer names the person beside a stale task, as the readout already did. The dashboard still names them.
 - The forecast card on Insights no longer counts private and crew milestones in its number of finished milestones.
+- My data lists, exports and deletes your own private records when they are linked to a project or a crew that you can no longer read. Before, it hid them, and no other page showed them. The export leaves out the id of the linked record. A deployment with workplace rules still applies them here.
 
 ### Operations
 
