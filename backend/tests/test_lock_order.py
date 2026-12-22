@@ -367,6 +367,22 @@ def test_a_blocker_close_holds_its_task_before_the_blocker(fresh_db, monkeypatch
     assert order[:2] == ["tasks", "blockers"], order
 
 
+def test_the_escalation_sweep_holds_its_tasks_in_id_order(fresh_db, monkeypatch):
+    """The sweep is one transaction over every due blocker. In the order of
+    the blockers, it can hold one task and wait for a week plan that holds
+    the other."""
+    from app.services import blockers
+
+    ta = work.create_task("ta", actor="tester")["id"]
+    tb = work.create_task("tb", actor="tester")["id"]
+    for task in (tb, ta):
+        blockers.raise_blocker("Vendor key", task_id=task, actor="tester")
+    db.execute("UPDATE blockers SET created_at = '2020-01-01T00:00:00+00:00'")
+    taken = _row_locks(monkeypatch)
+    assert len(blockers.sweep_escalations()) == 2
+    assert [row for row in taken if row[0] == "tasks"] == [("tasks", ta), ("tasks", tb)]
+
+
 def test_the_prune_writes_shared_tables_in_rename_order(fresh_db, monkeypatch):
     """retention.prune is one transaction, and so is a rename. For the tables
     both write, the prune follows users._ATTRIBUTION, the order a plain

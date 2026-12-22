@@ -35,6 +35,7 @@ keeps its existing `minimum_core` and needs no change.
 - A crew task that is due and has no owner now shows on the My Day of each crew member, and a private one on its author's. Before, it was on nobody's My Day.
 - A second exec readout on the same day keeps its "What changed since" section. Before, it compared itself with the first one, which it replaces, and the section disappeared.
 - The notice about a decision past its review-by date no longer goes to a decider who left the decision's crew. The notice quotes the title.
+- An edit of a blocker's owner now takes a name from the roster, as a new blocker does, and refuses any other. Before, a typo was stored, and the escalation notice reached nobody. The escalation sweep no longer deadlocks with a write that holds two of the same tasks.
 
 ### Operations
 

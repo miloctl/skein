@@ -131,6 +131,26 @@ def test_a_crew_blocker_cannot_be_handed_to_an_outsider(fresh_db):
     assert row["owner"] == "bo"
 
 
+def test_a_blocker_edit_takes_an_owner_from_the_roster(fresh_db):
+    """A notice matches the owner's name exactly. A typo reads as an owned
+    blocker that tells nobody when it escalates."""
+    from app.services import blockers, users
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    bid = blockers.raise_blocker("Outage", owner="ava", actor="ava")["id"]
+    with pytest.raises(ValueError, match="owner is not an active teammate"):
+        blockers.edit_blocker(bid, owner="bbo", actor="ava")
+    blockers.edit_blocker(bid, owner="Bo", actor="ava")
+
+    def owner():
+        return fresh_db.query_row("SELECT owner FROM blockers WHERE id = ?", (bid,))["owner"]
+
+    assert owner() == "bo"
+    blockers.edit_blocker(bid, owner="-", actor="ava")
+    assert owner() == ""
+
+
 @pytest.mark.parametrize("owner", ["", "bo"])
 def test_a_crew_escalation_tells_no_one_outside_the_crew(fresh_db, owner):
     """The notice quotes the title. Without an owner the fallback is "team",

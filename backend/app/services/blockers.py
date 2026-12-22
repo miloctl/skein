@@ -244,6 +244,9 @@ def _edit_blocker_locked(
     # The new owner is checked too: sweep_escalations quotes the title to
     # whoever `owner` names.
     if fields.get("owner"):
+        from .users import resolve_teammate
+
+        fields["owner"] = resolve_teammate(str(fields["owner"]), actor, "owner")
         scope.assert_readable_by(
             row["visibility"], row["crew_id"], str(fields["owner"]), label="owner", author=actor
         )
@@ -470,7 +473,9 @@ def _sweep_escalations_locked() -> list[dict]:
     """Flip aged open blockers to escalated; called by the scheduler and tests."""
     escalated = []
     now_dt = datetime.now(UTC)
-    for b in db.query("SELECT * FROM blockers WHERE status = 'open'"):
+    # In task order, as every write that holds two tasks takes them. The sweep
+    # is one transaction, so another order can deadlock with one of those.
+    for b in db.query("SELECT * FROM blockers WHERE status = 'open' ORDER BY task_id, id"):
         created = datetime.fromisoformat(b["created_at"])
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
@@ -478,11 +483,6 @@ def _sweep_escalations_locked() -> list[dict]:
             # The task before this blocker's write, as in resolve_blocker. The
             # notice carries a policy snapshot of the task's engagement, so a
             # relink in between files a notice that describes two projects.
-            #
-            # The sweep is one transaction, so from the second due blocker on,
-            # a task hold follows the earlier blockers' row locks. That is out
-            # of the usual order, and can deadlock with a write that holds two
-            # of these tasks.
             from . import policy_context
 
             if b["task_id"]:
