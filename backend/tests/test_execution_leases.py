@@ -238,8 +238,9 @@ def test_concurrent_command_bridges_preserve_every_exchange(fresh_db, monkeypatc
 
 
 def test_solo_model_session_has_one_acquisition_across_callers(fresh_db):
-    from app.services.chat_threads import finish_model_turn, start_model_turn
+    from app.services.chat_threads import claim_thread, finish_model_turn, start_model_turn
 
+    claim_thread("same-session", "tester")
     first = start_model_turn("same-session")
     with pytest.raises(fresh_db.ResourceBusy):
         start_model_turn("same-session")

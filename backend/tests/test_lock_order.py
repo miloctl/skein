@@ -554,6 +554,7 @@ def test_a_model_turn_holds_its_lease_before_the_session_lock(fresh_db, monkeypa
         steps.append(f"{namespace}:{name}")
         real_lock(namespace, name)
 
+    chat_threads.claim_thread("t", "tester")
     monkeypatch.setattr(db, "claim_job", claim_spy)
     monkeypatch.setattr(db, "name_lock", lock_spy)
     chat_threads.start_model_turn("t")

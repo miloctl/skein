@@ -1,5 +1,7 @@
 """Chat threads: folders, transcripts, rehydration, deletion."""
 
+import pytest
+
 
 def _read_chat(client, message, thread="t-hist"):
     with client.stream("POST", "/api/chat", json={"thread_id": thread, "message": message}) as resp:
@@ -633,6 +635,38 @@ def test_a_chat_cannot_be_deleted_while_a_turn_answers_it(client, fresh_db):
     assert client.delete("/api/chats/t-busy").status_code == 409
     chat_threads.finish_model_turn("t-busy", key)
     assert client.delete("/api/chats/t-busy").status_code == 200
+
+
+def test_a_turn_on_a_deleted_chat_is_refused(fresh_db):
+    """The route claims the chat, then the turn. A delete between the two
+    leaves a turn that writes a session with no chat, and delete, retention
+    and erasure all find a session through its chat."""
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-gone", "tester")
+    chat_threads.delete_thread("t-gone", "tester")
+    for session in ("t-gone", chat_threads.persona_session_id("t-gone", "growth-mentor")):
+        with pytest.raises(fresh_db.NotFound):
+            chat_threads.start_model_turn(session)
+    assert fresh_db.query("SELECT 1 FROM job_runs WHERE job LIKE 'chat-turn:%'") == []
+
+
+def test_a_delete_waits_for_a_turn_that_is_starting(fresh_db):
+    """The delete reads the leases, then deletes. Without the hold it does not
+    see a lease that commits in between, and removes the chat under the turn."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-race", "tester")
+    with ThreadPoolExecutor(1) as pool:
+        with fresh_db.transaction():
+            chat_threads.start_model_turn("t-race")
+            delete = pool.submit(chat_threads.delete_thread, "t-race", "tester")
+            assert not wait([delete], timeout=1).done
+        with pytest.raises(fresh_db.Conflict):
+            delete.result(10)
+    assert fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-race'")
 
 
 def test_a_chat_cannot_be_deleted_while_a_specialist_answers_it(client, fresh_db):

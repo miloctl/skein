@@ -39,6 +39,14 @@ def start_model_turn(thread_id: str) -> str:
         # in that order (leases.lock_fences), and the reverse deadlocks with
         # it.
         db.name_lock(db.LOCK_SESSION, thread_id)
+        # The owner can delete the chat after claim_thread. FOR SHARE makes a
+        # delete wait, and then find this lease. Without a chat, the turn
+        # writes a session that no delete, prune or erasure finds.
+        if not db.query_one(
+            "SELECT 1 FROM chat_threads WHERE id = ? FOR SHARE",
+            (thread_id.partition(PERSONA_SEP)[0],),
+        ):
+            raise db.NotFound("No chat was found.")
     return token
 
 
@@ -656,20 +664,26 @@ def delete_thread(thread_id: str, owner: str) -> dict:
     per-persona session variants) AND its flock traces - a deleted chat is
     gone."""
     _own(thread_id, owner)
-    # A turn in flight still writes its reply and its session, and both need
-    # the rows this deletes. A persona turn leases `<thread>:<slug>`.
-    if db.query_one(
-        "SELECT 1 FROM job_runs WHERE (job = ? OR left(job, ?) = ?)"
-        " AND NULLIF(lease_until, '')::timestamptz > clock_timestamp() LIMIT 1",
-        (
-            f"chat-turn:{thread_id}",
-            len(f"chat-turn:{thread_id}{PERSONA_SEP}"),
-            f"chat-turn:{thread_id}{PERSONA_SEP}",
-        ),
-    ):
-        raise db.Conflict("This chat is answering a message. Wait for the reply, then delete it.")
-    remove_thread(thread_id)
-    db.log_activity(owner, "delete_chat", f"thread {thread_id}")
+    with db.transaction():
+        # Before the lease read: a turn that starts holds this row until its
+        # lease is visible (start_model_turn).
+        db.query("SELECT 1 FROM chat_threads WHERE id = ? FOR UPDATE", (thread_id,))
+        # A turn in flight still writes its reply and its session, and both
+        # need the rows this deletes. A persona turn leases `<thread>:<slug>`.
+        if db.query_one(
+            "SELECT 1 FROM job_runs WHERE (job = ? OR left(job, ?) = ?)"
+            " AND NULLIF(lease_until, '')::timestamptz > clock_timestamp() LIMIT 1",
+            (
+                f"chat-turn:{thread_id}",
+                len(f"chat-turn:{thread_id}{PERSONA_SEP}"),
+                f"chat-turn:{thread_id}{PERSONA_SEP}",
+            ),
+        ):
+            raise db.Conflict(
+                "This chat is answering a message. Wait for the reply, then delete it."
+            )
+        remove_thread(thread_id)
+        db.log_activity(owner, "delete_chat", f"thread {thread_id}")
     return {"id": thread_id, "deleted": True}
 
 

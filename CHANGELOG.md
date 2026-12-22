@@ -39,6 +39,7 @@ keeps its existing `minimum_core` and needs no change.
 - The event list reads `from_date` as a day or a time on the team's clock, for `GET /api/events` and the `list_events` agent tool. Before, it compared the value with UTC, so a list from today lost the early morning east of UTC and showed the evening before west of it.
 - The close panel no longer promises a lesson when an engagement was closed before, or when a lesson for it already waits in Approvals. In each case with no lesson, it states only that closing drafts none. Before, it gave "not workspace-wide" as the reason every time.
 - An edited intake request is still found by its project class. Before, an edit removed the class from the search index until a full reindex.
+- A chat turn and a delete of the same chat no longer cross. Before, a delete between the two steps of a turn's start left a stored model session that no delete, prune or erasure could find.
 
 ### Operations
 
