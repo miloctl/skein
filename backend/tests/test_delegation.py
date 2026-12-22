@@ -752,6 +752,26 @@ def test_a_note_from_a_crew_task_stays_with_the_crew_after_a_share(fresh_db):
     assert len(delegation.list_worklog(tid, viewer=scope.Viewer("ava", True))) == 1
 
 
+def test_a_sponsor_reads_the_crew_notes_their_own_crew_membership_opens(fresh_db):
+    """The delegation adds to what a sponsor reads. In place of their own
+    read, a share hid the crew's earlier notes from the sponsor on the
+    Approvals card, and every other crew member still read them."""
+    from app.services import crews, delegation, scope, sharing, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("Plan", actor="ava", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    delegation.report_progress(tid, "crew-only finding", actor="scout")
+    sharing.share_with_team("tasks", tid, actor="ava")
+    ava = scope.Viewer("ava", True)
+    assert len(delegation.list_worklog(tid, viewer=ava, actor="ava")) == 1
+    # the delegate alone holds no crew, so the door stays at the task's tier
+    assert delegation.list_worklog(tid, actor="scout") == []
+
+
 def test_a_worklog_limit_from_a_model_is_clamped(fresh_db):
     """PostgreSQL refuses a negative LIMIT."""
     from app.services import delegation

@@ -311,13 +311,16 @@ def list_worklog(
     # Clamped here because callers forward a limit that a model chose, and
     # PostgreSQL refuses a negative LIMIT.
     limit = max(1, min(int(limit or 50), 50))
-    # A party to the delegation reads the log without the tier filter, because
-    # report_progress lets the same two write it. Checked per task, so it opens
-    # no other task.
-    party = False
+    # A party to the delegation reads the log without the tier filter on the
+    # task, because report_progress lets the same two write it. Checked per
+    # task, so it opens no other task.
+    party = None
     if actor:
-        row = db.query_one("SELECT delegated_agent, sponsor FROM tasks WHERE id = ?", (task_id,))
-        party = row is not None and actor in (row["delegated_agent"], row["sponsor"])
+        row = db.query_one(
+            "SELECT delegated_agent, sponsor, visibility, crew_id FROM tasks WHERE id = ?",
+            (task_id,),
+        )
+        party = row if row and actor in (row["delegated_agent"], row["sponsor"]) else None
     # Filtered like the worklog below, so a hidden task answers the same as an
     # absent one. Task ids are sequential.
     tfrag, tp = scope.visible_filter(viewer, "tasks")
@@ -326,19 +329,17 @@ def list_worklog(
         (task_id, *tp),
     ):
         raise scope.missing("tasks", task_id)
+    # Filtered on the note's own tier, which can be narrower than the task's.
+    frag, vp = scope.visible_filter(viewer, "task_worklog")
     if party:
         # Bounded by the task's current tier: a note written while the task was
         # a crew's stays the crew's after a share (comments.delegate_door).
-        task_row = db.query_one("SELECT visibility, crew_id FROM tasks WHERE id = ?", (task_id,))
+        # Added to the reader's own filter, never in its place, or a sponsor
+        # reads fewer notes than the rest of the crew.
         from .comments import delegate_door
 
-        door, door_params = delegate_door(task_row) if task_row else ("1 = 0", [])
-        return db.query(
-            f"SELECT * FROM task_worklog WHERE task_id = ? AND {door} ORDER BY id DESC LIMIT ?",  # noqa: S608 - bound marks
-            (task_id, *door_params, limit),
-        )
-    # Filtered on the note's own tier, which can be narrower than the task's.
-    frag, vp = scope.visible_filter(viewer, "task_worklog")
+        door, door_params = delegate_door(party)
+        frag, vp = f"({door} OR {frag})", [*door_params, *vp]
     return db.query(
         f"SELECT * FROM task_worklog WHERE task_id = ? AND {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
         " ORDER BY id DESC LIMIT ?",
