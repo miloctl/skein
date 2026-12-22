@@ -24,6 +24,7 @@ keeps its existing `minimum_core` and needs no change.
 - In the ranked queue, a finding that only states a fact no longer shows a part of that fact as the next action. A missed promise showed the promise text and the recipient there. A meeting or an engagement with " - " in its name keeps its instruction.
 - An approval of a delegation or an authority change no longer deadlocks with a rename of the same agent.
 - When a crew's task is shared with the whole team, its sponsor still reads the crew's earlier worklog notes on the Approvals card if they are in that crew. Before, every other crew member could read those notes and the sponsor could not.
+- An edit of a task, milestone, note, question, blocker, request or engagement refuses a field that it does not know with a 422. Before, it ignored the field and answered 200, so an edit with `visibility` looked successful and changed nothing. A client that sends extra fields in a PATCH must remove them.
 
 ### Operations
 

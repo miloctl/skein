@@ -925,6 +925,7 @@ def get_notes(
 
 
 class NotePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     topic: str = Field("", max_length=200)
     content: str = Field("", max_length=20_000)
 
@@ -3579,6 +3580,7 @@ def post_milestone(body: MilestoneIn, user: CurrentUser):
 
 
 class MilestonePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     # caps match MilestoneIn - see the note on TaskPatch
     status: str = Field("", max_length=20)
     title: str = Field("", max_length=work.TITLE_LEN)
@@ -3640,6 +3642,7 @@ def post_task(
 
 
 class TaskPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     # a field that TaskIn also has carries the same cap
     # (tests/test_patch_cap_parity.py): a create-time bound that a PATCH can
     # step around is not a bound, and the oversized value lands in the list
@@ -3881,6 +3884,7 @@ def post_question(body: QuestionIn, user: CurrentUser):
 
 
 class QuestionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     assigned_to: str = Field(max_length=64)
 
 
@@ -4148,6 +4152,7 @@ class ResolveIn(BaseModel):
 
 
 class BlockerEditIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     title: str = Field("", max_length=200)
     detail: str = Field("", max_length=4000)
     owner: str = Field("", max_length=64)
@@ -4243,6 +4248,7 @@ class ScoreIn(BaseModel):
 
 
 class IntakeEditIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     title: str = Field("", max_length=200)
     detail: str = Field("", max_length=4000)
 
@@ -4945,6 +4951,7 @@ def post_engagement(body: EngagementIn, user: CurrentUser):
 
 
 class EngagementPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     status: str = Field("", max_length=20)
     name: str = Field("", max_length=120)  # rename propagates to milestone labels
     summary: str = Field("", max_length=4000)

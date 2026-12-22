@@ -68,3 +68,23 @@ def test_a_patch_never_loosens_a_create_cap(name, patch, create):
         if cap is None or cap > want:
             offenders.append(f"{name}.{field} max_length={cap} > {create.__name__}.{field}={want}")
     assert not offenders, "; ".join(offenders)
+
+
+def test_a_patch_refuses_a_field_it_does_not_know():
+    """An ignored field answers 200 for a change that never happened: a
+    `visibility` in a task edit left the task readable to the whole team."""
+    from app.main import app
+
+    spec = app.openapi()
+    bodies = {
+        path: item["patch"]["requestBody"]["content"]["application/json"]["schema"]
+        for path, item in spec["paths"].items()
+        if "requestBody" in item.get("patch", {})
+    }
+    assert len(bodies) >= 8, sorted(bodies)
+    lax = []
+    for path, schema in bodies.items():
+        model = spec["components"]["schemas"][schema["$ref"].rsplit("/", 1)[1]]
+        if model.get("additionalProperties") is not False:
+            lax.append(path)
+    assert lax == []
