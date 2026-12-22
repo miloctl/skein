@@ -222,6 +222,42 @@ def test_a_task_past_the_display_cap_keeps_its_agent_and_its_queue_row(fresh_db,
     assert ("task", unowned) in [(a["entity"], a["entity_id"]) for a in out["next_actions"]]
 
 
+def test_a_filtered_task_leaves_its_place_on_the_list(fresh_db, monkeypatch):
+    """The page shows "50+" at the cap. Cut before the filter, the list comes
+    back short of the cap and reads as all of the open work."""
+    from app.services import engagements, users, work
+
+    monkeypatch.setattr(engagement_brief, "TASK_CAP", 1)
+    users.ensure_user("ava")
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    denied = work.create_task("first", engagement_id=eng, priority="urgent", actor="ava")["id"]
+    shown = work.create_task("second", engagement_id=eng, actor="ava")["id"]
+
+    out = engagement_brief.brief(
+        eng,
+        scope.Viewer("ava", True),
+        lambda entity, row_id, _context: (entity, row_id) != ("task", denied),
+    )
+    assert [t["id"] for t in out["tasks"]] == [shown]
+
+
+def test_an_overdue_promise_reaches_the_engagement_it_names(fresh_db):
+    """The queue ranks a late promise near the top. This page said that
+    nothing in the queue belongs to its engagement."""
+    from app.services import engagements, promises, users
+
+    users.ensure_user("ava")
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    other = engagements.create_engagement("Orion", actor="ava")["id"]
+    late = promises.add_promise(
+        "send the redlines", engagement_id=eng, due_date="2020-01-01", actor="ava"
+    )["id"]
+    assert [(a["entity"], a["entity_id"]) for a in _brief("ava", eng)["next_actions"]] == [
+        ("promise", late)
+    ]
+    assert _brief("ava", other)["next_actions"] == []
+
+
 def test_a_shared_task_does_not_publish_its_older_crew_note(fresh_db):
     """A note keeps the tier that its task had. When the author shares a crew
     task with the team, the notes written before that stay in the crew."""

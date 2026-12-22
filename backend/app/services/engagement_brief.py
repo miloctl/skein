@@ -86,6 +86,9 @@ def brief(
     milestones = policy_context.filter_resource_rows(
         "milestone", milestones, viewer, resource_filter
     )
+    # Cut to TASK_CAP only where the list is returned. The filters run after
+    # the query, and the delegated card and `_mine` need every open task: a
+    # task past the cap still has an agent and a row in the queue.
     tasks = redact_task_relationships(
         consistent_task_rows(
             db.query(
@@ -93,8 +96,7 @@ def brief(
                 f" AND {engagement_member_sql()}"
                 " AND t.status NOT IN ('done', 'void')"
                 " ORDER BY CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1"
-                " WHEN 'medium' THEN 2 ELSE 3 END, t.due_date IS NULL, t.due_date, t.id"
-                f" LIMIT {TASK_CAP}",
+                " WHEN 'medium' THEN 2 ELSE 3 END, t.due_date IS NULL, t.due_date, t.id",
                 (*tp, engagement_id, engagement_id),
             ),
             viewer,
@@ -103,44 +105,12 @@ def brief(
         resource_filter,
     )
     tasks = policy_context.filter_resource_rows("task", tasks, viewer, resource_filter)
-    # What each agent carries, with its last note. Its own query, because
-    # `tasks` is capped for display: a delegated task past the cap would leave
-    # this card while the acceptance queue still names it.
-    delegated_rows = consistent_task_rows(
-        db.query(
-            f"SELECT t.* FROM tasks t WHERE {tfrag}"  # noqa: S608 - scope.visible_filter emits only bound marks
-            " AND (t.engagement_id = ? OR t.milestone_id IN"
-            "      (SELECT id FROM milestones WHERE engagement_id = ?))"
-            " AND t.status NOT IN ('done', 'void') AND t.delegated_agent != ''"
-            " ORDER BY t.id",
-            (*tp, engagement_id, engagement_id),
-        ),
-        viewer,
+    delegated = _delegated(sorted(tasks, key=lambda t: t["id"]), viewer)
+    pfrag, pp = scope.visible_filter(viewer, "promises")
+    promises = db.query(
+        f"SELECT id FROM promises WHERE engagement_id = ? AND {pfrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
+        (engagement_id, *pp),
     )
-    delegated_rows = policy_context.filter_resource_rows(
-        "task", delegated_rows, viewer, resource_filter
-    )
-    delegated = _delegated(
-        redact_task_relationships(delegated_rows, viewer, resource_filter), viewer
-    )
-
-    # `_mine` matches against every open task, not the capped list. Otherwise
-    # the card says that nothing in the queue belongs here while a later task
-    # has a row.
-    all_task_rows = consistent_task_rows(
-        db.query(
-            f"SELECT t.id FROM tasks t WHERE {tfrag}"  # noqa: S608 - scope.visible_filter emits only bound marks
-            " AND (t.engagement_id = ? OR t.milestone_id IN"
-            "      (SELECT id FROM milestones WHERE engagement_id = ?))"
-            " AND t.status NOT IN ('done', 'void')",
-            (*tp, engagement_id, engagement_id),
-        ),
-        viewer,
-    )
-    all_task_rows = policy_context.filter_resource_rows(
-        "task", all_task_rows, viewer, resource_filter
-    )
-    task_ids = {r["id"] for r in all_task_rows}
     blockers = _linked_blockers(engagement_id, viewer)
     blockers = policy_context.filter_resource_rows("blocker", blockers, viewer, resource_filter)
     lessons = db.query(
@@ -214,7 +184,7 @@ def brief(
             "moved_from": moved["from"] if moved else None,
         },
         "milestones": milestones,
-        "tasks": tasks,
+        "tasks": tasks[:TASK_CAP],
         "blockers": blockers,
         "delegated": delegated,
         "lessons": lessons,
@@ -228,8 +198,12 @@ def brief(
         "next_actions": _mine(
             interventions(viewer, limit=QUEUE_SCAN, resource_filter=resource_filter),
             engagement_id,
-            task_ids,
-            blockers,
+            {
+                "engagement": {engagement_id},
+                "task": {t["id"] for t in tasks},
+                "blocker": {b["id"] for b in blockers},
+                "promise": {p["id"] for p in promises},
+            },
         ),
         "queue_scanned": QUEUE_SCAN,
     }
@@ -283,24 +257,16 @@ def _delegated(tasks: list[dict], viewer: scope.Viewer) -> list[dict]:
 def _mine(
     queue: list[dict],
     engagement_id: int,
-    task_ids: set[int],
-    blockers: list[dict],
+    mine: dict[str, set[int]],
 ) -> list[dict]:
-    """The queue rows that belong to this engagement.
+    """The queue rows that belong to this engagement, matched by entity and id.
 
-    Matched against the rows this brief already listed, never by re-running the
-    queries: a second set of predicates would let the portfolio queue and this
-    one recommend different things about the same engagement.
+    Which rows need action is the queue's decision alone: a second set of
+    predicates here would let the portfolio queue and this page recommend
+    different things about the same engagement.
     """
-    # `promise` and `decision` rows are absent, so they reach a reader through
-    # the portfolio queue alone. A decision names no engagement. A promise can
-    # name one (promises.engagement_id), but its queue row does not carry it.
+    # `decision` is absent from `mine`, because a decision names no engagement.
     # The queue emits no `milestone` row.
-    mine = {
-        "engagement": {engagement_id},
-        "task": task_ids,
-        "blocker": {b["id"] for b in blockers},
-    }
     kept = [r for r in queue if r["entity_id"] in mine.get(r["entity"], set())]
     # A finding names its engagement in the receipt, and intervention.py links
     # that row to this page.
