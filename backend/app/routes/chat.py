@@ -162,8 +162,9 @@ def _attachment_prompt(
         fmt = Path(row["path"]).suffix.lstrip(".").lower()
         media = "image" if fmt in uploads.IMAGES else "document"
         titles.append(row["title"])
+        pointer = session_store.file_pointer(artifact_id, row["title"])
         if media == "image" and media in accepted:
-            blocks.append({"image": {"format": fmt, "source": {"bytes": data}}})
+            blocks += [{"image": {"format": fmt, "source": {"bytes": data}}}, pointer]
             continue
         # TEXT BEFORE the document block, and the format checked as well as the
         # kind. A provider's document support is per FORMAT, not per kind:
@@ -184,14 +185,14 @@ def _attachment_prompt(
             # something the turn itself observed.
             described = describe_image(data, fmt, thread_id)
             if described:
-                blocks.append(session_store.attached_image_block(row["title"], described))
+                blocks += [session_store.attached_image_block(row["title"], described), pointer]
                 continue
         if (
             media == "document"
             and media in accepted
             and (document_formats is None or fmt in document_formats)
         ):
-            blocks.append(
+            blocks += [
                 {
                     "document": {
                         "format": fmt,
@@ -202,8 +203,9 @@ def _attachment_prompt(
                         "name": _document_name(row["title"], artifact_id),
                         "source": {"bytes": data},
                     }
-                }
-            )
+                },
+                pointer,
+            ]
             continue
         # Named, not dropped: the person can see the file reached the turn and
         # that this deployment's provider cannot open it.

@@ -274,9 +274,8 @@ def delete_upload(artifact_id: int, owner: str) -> dict:
         artifact_files.delete_after_commit(path)
         # The model's answers and a summary can quote the file without its
         # name, so every session of the owner's solo chats that holds its
-        # pointer goes, and the chats stay. Only a text file leaves a pointer:
-        # a PDF or an image leaves its name alone
-        # (agents/session_store.py::_stored_block).
+        # pointer (agents/session_store.py::file_pointer) goes, and the chats
+        # stay.
         db.execute(
             "DELETE FROM sessions WHERE session_id IN ("
             " SELECT DISTINCT m.session_id FROM session_messages m"

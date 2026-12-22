@@ -222,6 +222,12 @@ def attached_image_block(title: str, described: str) -> dict:
     return {"text": wording.fence("attached-image", described, name=title) + f"\n{_IMAGE_NOTE}"}
 
 
+def file_pointer(artifact_id: int, name: str) -> dict:
+    """The stored trace of one attached file. uploads.delete_upload finds the
+    chats to clear by this text, so every kind of file must leave one."""
+    return {"text": f"[attached file #{artifact_id}: {name}]"}
+
+
 def _name_marker(name: str) -> dict:
     return {"text": f"[attached file: {name}]" if name else "[attached file]"}
 
@@ -239,7 +245,7 @@ def _stored_block(block: Any) -> dict | None:
     if not isinstance(text, str):
         return None
     if text.endswith(_FILE_NOTE) and (head := _FILE_HEAD.match(text)):
-        return {"text": f"[attached file #{head[1]}: {head[2]}]"}
+        return file_pointer(int(head[1]), head[2])
     if text.endswith(_IMAGE_NOTE) and (head := _IMAGE_HEAD.match(text)):
         # a description is a copy of the image, and it outlives the image
         # once stored: it goes the way of the image bytes
@@ -255,7 +261,8 @@ def _without_attachment_bytes(payload: dict) -> dict:
     AND be replayed to the provider on every later turn - an 8 MB PDF billed
     once per message thereafter.
 
-    So the bytes are a property of ONE turn, and the history keeps a name. No
+    So the bytes are a property of ONE turn, and the history keeps a name and
+    an id (file_pointer, which routes/chat.py puts beside the bytes). No
     agent tool can read a person's upload (tools/files.py), so a later turn
     about an image or a PDF needs the file attached again. A text file is
     stored as a pointer instead, which _with_attached_text turns back into
@@ -306,7 +313,7 @@ def _current_text(artifact_id: int, name: str, owner: str) -> dict:
     into a turn for good."""
     from ..services import handoff, uploads
 
-    pointer = {"text": f"[attached file #{artifact_id}: {name}]"}
+    pointer = file_pointer(artifact_id, name)
     if not owner:
         return pointer
     try:
@@ -316,7 +323,7 @@ def _current_text(artifact_id: int, name: str, owner: str) -> dict:
         # as it does for an image or a PDF
         return _name_marker(name)
     if row["path"].rsplit(".", 1)[-1].lower() not in TEXT_FORMATS:
-        return _name_marker(name)
+        return pointer
     try:
         return attached_file_block(artifact_id, row["title"], uploads.upload_bytes(row))
     except handoff.ArtifactUnreadable:
