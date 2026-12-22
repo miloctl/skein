@@ -1,6 +1,7 @@
 """Central configuration, loaded from environment / .env."""
 
 import json
+import logging
 import math
 import os
 import sysconfig
@@ -183,6 +184,22 @@ def _structured(name: str) -> tuple[str, str, str]:
     except TypeError:
         # YAML has types JSON does not, dates first among them
         return "", f"{name}_FILE holds a value that is not JSON, such as a date.", "file"
+
+
+def _flag(name: str, default: bool) -> bool:
+    """An on/off setting. An unknown word keeps the default and says so: read
+    as off, a typo turns separated duties off in silence. SKEIN_AGENT_REVIEW
+    does not use this, because only `0` may open that gate."""
+    value = os.getenv(name, "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    if value:
+        logging.getLogger("skein.config").warning(
+            "%s has an unknown value. Set it to 1 or 0. Skein uses %d.", name, default
+        )
+    return default
 
 
 # The PostgreSQL server. No default and no fallback: a default that resolved
@@ -1008,7 +1025,7 @@ EMBED_PROVIDERS: dict[str, dict] = {
     "ollama": {"default_model": None, "base_url": "forbidden", "key_env": "OLLAMA_API_KEY"},
 }
 
-EMBEDDINGS_ENABLED = os.getenv("SKEIN_EMBEDDINGS", "0") == "1"
+EMBEDDINGS_ENABLED = _flag("SKEIN_EMBEDDINGS", False)
 EMBED_PROVIDER = os.getenv("SKEIN_EMBED_PROVIDER", "openai").lower()
 EMBED_MODEL = os.getenv("SKEIN_EMBED_MODEL", "")
 EMBED_API_KEY = os.getenv("SKEIN_EMBED_API_KEY", "")
@@ -1108,13 +1125,13 @@ AGENT_REVIEW = os.getenv("SKEIN_AGENT_REVIEW", "").strip() != "0"
 # person who asked an agent to act is usually the only one who can judge the
 # result. On a shared row, a workplace policy rule that names approver groups
 # still applies, and both checks must pass.
-REVIEW_SEPARATION = os.getenv("SKEIN_REVIEW_SEPARATION", "0") == "1"
+REVIEW_SEPARATION = _flag("SKEIN_REVIEW_SEPARATION", False)
 
 # With SKEIN_TURN_GUARD=1, a chat turn that wrote nothing in answer to a
 # capture-prefixed message costs ONE extra model round trip to give the agent a
 # chance to file it. Off by default: the guard's honest note is free and needs
 # no provider, the re-prompt is neither.
-TURN_GUARD = os.getenv("SKEIN_TURN_GUARD", "0") == "1"
+TURN_GUARD = _flag("SKEIN_TURN_GUARD", False)
 
 # How a long conversation is kept inside the model's context window.
 #   sliding - drop the oldest messages. Free, loses them.
@@ -1206,7 +1223,7 @@ CONTEXT_PIN_FIRST = _ctx_num("SKEIN_CONTEXT_PIN_FIRST", 0, int, low=0, high=1000
 # (strands/models/_defaults.py) and assumes 200k for the rest; a MODELS
 # entry's context_tokens overrides both (agents/team_agent.py::_model), which
 # is what makes this fire correctly on a small local model.
-CONTEXT_PROACTIVE = os.getenv("SKEIN_CONTEXT_PROACTIVE", "0") == "1"
+CONTEXT_PROACTIVE = _flag("SKEIN_CONTEXT_PROACTIVE", False)
 
 # joined with a space, not a semicolon: every fault terminates itself, and
 # user-visible functional text carries no semicolons (CLAUDE.md wording rules)
@@ -1342,7 +1359,7 @@ AGENT_RUNNER = [a.strip() for a in os.getenv("SKEIN_AGENT_RUNNER", "").split(","
 # Background jobs (blocker sweep, daily digest, daily backup). Disabled in tests.
 # More than one process can run the scheduler: services/jobs.py::run_job
 # leases each firing, so a second process skips a firing the first one holds.
-SCHEDULER_ENABLED = os.getenv("SKEIN_SCHEDULER", "1") == "1"
+SCHEDULER_ENABLED = _flag("SKEIN_SCHEDULER", True)
 
 # Optional integrations: each one activates only when its config is set.
 

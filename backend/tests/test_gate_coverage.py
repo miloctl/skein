@@ -405,7 +405,8 @@ def test_a_failing_ungated_writer_reports_the_failure(fresh_db):
 
 
 @pytest.mark.parametrize(
-    ("value", "held"), [("", 1), ("1", 1), ("true", 1), ("on", 1), (" 1", 1), ("0", 0), (" 0 ", 0)]
+    ("value", "held"),
+    [("", 1), ("1", 1), ("true", 1), ("false", 1), (" 1", 1), ("0", 0), (" 0 ", 0)],
 )
 def test_only_zero_opens_agent_writes(value, held):
     """The gate reads its variable at import, so each value needs a fresh
