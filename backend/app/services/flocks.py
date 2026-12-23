@@ -246,19 +246,27 @@ def record_trace(
     """One flock turn, as the diamond view reads it. Called from the chat
     route's close path, which also runs on a cancelled stream - a turn the
     user stopped still produced spend, so it still owes a trace."""
-    return db.execute(
-        'INSERT INTO flock_traces (thread_id, "user", flock, members, synthesis, created_at)'
-        " VALUES (?, ?, ?, ?, ?, ?)"
-        " RETURNING id",
-        (
-            thread_id,
-            user,
-            flock,
-            json.dumps(members),
-            json.dumps(synthesis) if synthesis else None,
-            db.now(),
-        ),
-    )
+    with db.transaction():
+        # A flock holds no turn lease, so its chat can be deleted while the
+        # members answer. FOR SHARE makes a delete wait, and it then takes this
+        # row (chat_threads.delete_thread).
+        if not db.query_one(
+            "SELECT 1 FROM chat_threads WHERE id = ? AND owner = ? FOR SHARE", (thread_id, user)
+        ):
+            return 0
+        return db.execute(
+            'INSERT INTO flock_traces (thread_id, "user", flock, members, synthesis, created_at)'
+            " VALUES (?, ?, ?, ?, ?, ?)"
+            " RETURNING id",
+            (
+                thread_id,
+                user,
+                flock,
+                json.dumps(members),
+                json.dumps(synthesis) if synthesis else None,
+                db.now(),
+            ),
+        )
 
 
 def list_traces(owner: str, thread_id: str = "", flock: str = "", limit: int = 20) -> list[dict]:

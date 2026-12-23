@@ -742,6 +742,19 @@ def test_deleting_a_chat_takes_its_flock_traces(client, fresh_db):
     assert [t["thread_id"] for t in client.get("/api/flocks/traces").json()] == ["t-other"]
 
 
+def test_a_late_flock_leaves_no_trace_of_a_deleted_chat(client, fresh_db):
+    """A flock holds no turn lease, so its chat can go while the members
+    answer. Another person can then claim the id."""
+    from app.services import chat_threads, flocks
+
+    chat_threads.claim_thread("t-flock", "tester")
+    assert client.delete("/api/chats/t-flock").status_code == 200
+    flocks.record_trace("t-flock", "tester", "delivery", [])
+    chat_threads.claim_thread("t-flock", "mallory")
+    flocks.record_trace("t-flock", "tester", "delivery", [])
+    assert fresh_db.query("SELECT id FROM flock_traces") == []
+
+
 def test_a_late_reply_does_not_recreate_a_deleted_chat(client, fresh_db):
     """Flock and command turns hold no turn lease, so the reply they log after
     a delete must not bring the chat back."""

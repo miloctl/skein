@@ -30,21 +30,20 @@ TITLE_LEN = 60
 
 
 def start_model_turn(thread_id: str, owner: str, attachments: Sequence[int] = ()) -> str:
+    from . import uploads
+
     with db.transaction():
         token = db.claim_job(f"chat-turn:{thread_id}", "turn", lease_seconds=leases.LEASE_SECONDS)
         if not token:
             raise db.ResourceBusy(
                 "The model session is in use. Wait for the current turn to finish."
             )
-        if attachments:
-            # The route has read these files. uploads.delete_upload looks for
-            # this lease under the same lock, so a delete either finds it or
-            # ends the turn here.
-            from . import uploads
-
-            db.name_lock(db.LOCK_UPLOAD, owner)
-            for artifact_id in attachments:
-                uploads.owned_upload(artifact_id, owner)
+        # uploads.delete_upload looks for this lease under the same lock, so a
+        # delete either finds it or ends the turn here. A turn with no new file
+        # takes it too: it reads the earlier ones again from its session.
+        db.name_lock(db.LOCK_UPLOAD, owner)
+        for artifact_id in attachments:
+            uploads.owned_upload(artifact_id, owner)
         # The lease row before the session lock: a fenced session write locks
         # in that order (leases.lock_fences), and the reverse deadlocks with
         # it.
