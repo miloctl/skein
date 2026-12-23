@@ -244,7 +244,8 @@ def test_an_ancient_row_does_not_own_the_top_forever(client, fresh_db):
 def test_a_finding_receipt_with_stored_rows_names_counts_not_dicts():
     """review_stall stores its pending proposals whole. str() on that list
     printed a page of Python dicts into the meeting agenda - the receipt is
-    the count and the ids, and the rows themselves stay on /insights."""
+    the count, and the rows themselves stay on /insights. No rule judged the
+    rows here, so their ids stay out."""
     from app.services.intervention import _finding_receipt
 
     line = _finding_receipt(
@@ -256,8 +257,10 @@ def test_a_finding_receipt_with_stored_rows_names_counts_not_dicts():
             },
         }
     )
-    assert line == "pending: 3 rows (#4, #5, #13), oldest days: 5.3"
-    assert "{" not in line and "'" not in line
+    assert line == "pending: 3 rows, oldest days: 5.3"
+    # task_abandoned stores its one task whole.
+    task = {"message": "m", "receipt": {"task": {"id": 7, "title": "port the exporter"}}}
+    assert _finding_receipt(task) == "task #7"
 
 
 def _finding_row(rule_id: str) -> dict:

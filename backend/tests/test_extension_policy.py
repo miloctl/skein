@@ -6526,8 +6526,12 @@ def test_interventions_judge_a_finding_by_the_record_it_quotes(fresh_db):
 
     assert response.status_code == 200
     assert "DENIED" not in response.text
-    for kind in ("promise", "question", "task"):
+    for kind in ("promise", "question"):
         assert f"PERMITTED {kind}" in response.text
+    # task_abandoned names its task by id alone. `task` is the permitted one.
+    (denied_task,) = [i for kind, i in denied if kind == "task"]
+    assert f"task #{task}" in response.text.lower()
+    assert f"task #{denied_task}" not in response.text.lower()
 
 
 def test_unkeyed_derivatives_fail_closed_for_an_exact_denied_task(fresh_db):

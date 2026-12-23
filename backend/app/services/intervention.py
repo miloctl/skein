@@ -241,12 +241,12 @@ def _finding_receipt(finding: dict) -> str:
         stem = key[:-3] if key.endswith("_id") else ""
         if stem in refs.TARGETS and isinstance(value, int):
             parts.append(f"{stem} #{value}")
+        elif isinstance(value, dict) and key in refs.TARGETS:
+            parts.append(f"{key} #{value.get('id')}")
         elif isinstance(value, list):
-            # A rule can store whole rows (review_stall). The count and the ids
-            # are the receipt.
-            ids = [v["id"] for v in value if isinstance(v, dict) and isinstance(v.get("id"), int)]
-            named = f" ({', '.join(f'#{i}' for i in ids[:5])})" if ids else ""
-            parts.append(f"{key.replace('_', ' ')}: {wording.count(len(value), 'row')}{named}")
+            # A rule can store whole rows (review_stall). Only their count is in
+            # the queue: no workplace rule judged each row.
+            parts.append(f"{key.replace('_', ' ')}: {wording.count(len(value), 'row')}")
         else:
             parts.append(f"{key.replace('_', ' ')}: {value}")
     return ", ".join(parts) if parts else finding["message"]
