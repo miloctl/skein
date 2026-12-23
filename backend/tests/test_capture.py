@@ -194,3 +194,16 @@ def test_a_strong_requesters_mock_line_is_theirs_alone(client, fresh_db):
         r["title"]: r["visibility"] for r in fresh_db.query("SELECT title, visibility FROM tasks")
     }
     assert tiers == {"file the claim": "private", "file the other claim": "workspace"}
+
+
+@pytest.mark.parametrize("split", ["split_by_date", "split_review_by"])
+def test_a_long_run_of_separators_does_not_hold_the_server(split):
+    """A pasted line can be 64 KB. With a match tried at each separator, the
+    time grows with the square of the length, to about 40 seconds."""
+    import time
+
+    from app.services import capture
+
+    started = time.perf_counter()
+    assert getattr(capture, split)("a" + ", " * 8000 + "x")[0] == ""
+    assert time.perf_counter() - started < 0.5

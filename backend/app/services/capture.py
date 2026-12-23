@@ -64,9 +64,17 @@ _NOT_A_NAME = frozenset(
     ("the", "a", "an", "this", "that", "these", "those", "we", "they", "it", "our", "his", "her")
 )
 # `decision: … review by 2026-10-01` feeds the half-life sweep
-_REVIEW_BY = re.compile(r"[\s,;\u2014\u2013-]*\breview by\s+(?P<date>\d{4}-\d{2}-\d{2})\s*$", re.I)
+#
+# The lookbehind lets a match start only where a run of separators starts. At
+# each separator, a 64 KB line of them holds the process for 40 seconds.
+_REVIEW_BY = re.compile(
+    r"(?<![\s,;\u2014\u2013-])[\s,;\u2014\u2013-]*\breview by\s+(?P<date>\d{4}-\d{2}-\d{2})\s*$",
+    re.I,
+)
 # The chaser runs on this date: a received promise without one is never nudged.
-_BY_DATE = re.compile(r"[\s,;\u2014\u2013-]*\bby\s+(?P<date>\d{4}-\d{2}-\d{2})\s*$", re.I)
+_BY_DATE = re.compile(
+    r"(?<![\s,;\u2014\u2013-])[\s,;\u2014\u2013-]*\bby\s+(?P<date>\d{4}-\d{2}-\d{2})\s*$", re.I
+)
 
 
 def split_party(body: str) -> tuple[str, str]:
