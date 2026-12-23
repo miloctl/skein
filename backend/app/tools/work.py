@@ -1,8 +1,8 @@
 """Milestone/task tools - thin wrappers over app.services.work.
 
 Every mutation routes through tools/_gate.py: the (agent, entity) authority
-level decides direct write vs review proposal, and SKEIN_AGENT_REVIEW=1
-governs only the default "review" level.
+level decides direct write vs review proposal, and SKEIN_AGENT_REVIEW governs
+only the default "review" level.
 """
 
 import json

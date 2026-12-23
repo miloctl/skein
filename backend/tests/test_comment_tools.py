@@ -67,6 +67,24 @@ def test_forbidden_stops_the_delegates_comment(fresh_db, entity):
     assert db.query_one("SELECT 1 FROM comments") is None
 
 
+def test_a_task_moved_to_another_agent_takes_no_unreviewed_comment(fresh_db, monkeypatch):
+    """The tool reads the delegate, then posts with no review. A reassignment
+    between the two lets an agent write on work that it no longer holds."""
+    task = _delegated()
+    users.ensure_user("bard", kind="agent")
+    real = comments.open_delegate
+
+    def reassigned_after_the_read(task_id):
+        agent = real(task_id)
+        delegation.delegate_task(task, "bard", "ava", actor="ava", origin="human")
+        return agent
+
+    monkeypatch.setattr(comments, "open_delegate", reassigned_after_the_read)
+    out = _as("scout", "post_comment", body="hello", task_id=task)
+    assert "not an open task delegated to you" in out["error"]
+    assert db.query_one("SELECT 1 FROM comments") is None
+
+
 def test_a_consulted_agent_does_not_comment(fresh_db):
     task = _delegated()
     set_force_review(True)

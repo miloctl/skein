@@ -14,35 +14,24 @@ TRANSITIONS = {
     "pr_merged": "done",
 }
 
-# `task/42-fix-login` is what `skein task start 42` writes (docs/FEATURES.md,
-# "Branch-aware git flow"), plus the prefixed forms people type by hand:
-# `feature/task-42`, `fix/task-42-x`.
+# `task/42-fix-login`, which `skein task start 42` writes (docs/FEATURES.md,
+# "Branch-aware git flow"), and hand-typed forms such as `feature/task-42`.
 _BRANCH = re.compile(r"(?:^|/)task[/-](\d{1,9})(?:[-/]|$)", re.ASCII | re.IGNORECASE)
-# The text fallback needs a CLOSING VERB, not just the word "task". "Blocked
-# by task 2 until Friday" names a task it must never close, and `\b…\s+task`
-# is also what stops `subtask 3` and `multitask 5` from matching. A bare `#42`
-# is excluded for its own reason: that is how the forge numbers ITS issues, so
-# matching it would close Skein task 42 for a PR about Gitea issue 42.
+# A CLOSING VERB is required: "Blocked by task 2" names a task it must not
+# close, and a bare `#42` is the forge's own issue number.
 #
-# Separators are fixed-width ([ \t]?), never `\s*`: `\s*#?\s*` is ambiguous,
-# so a run of n spaces after "task" backtracks n+1 ways at every position -
-# 31 seconds of blocked event loop for an 80 KB title, measured.
+# Fixed-width separators ([ \t]?), never `\s*`: a long run of spaces then
+# backtracks quadratically, and `re` holds the GIL for the whole match.
 _TEXT = re.compile(
     r"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed))[ \t]+task[ \t]?#?[ \t]?(\d{1,9})\b",
     re.ASCII | re.IGNORECASE,
 )
-# The line `skein pr-body` writes (cli/skein_cli.py). _TEXT needs a space
-# after the verb, so it cannot read `Closes-Task: #42`. A line of its own, in
-# the body only: `Refs-Task` names a task without closing it, and a Push Hook
-# commit message is never read, because every commit on a task branch
-# carries a Refs-Task trailer (prepare-commit-msg, COMMIT_MSG_HOOK) and most
-# of them are work in progress. Fixed-width separators for the backtracking
-# reason _TEXT gives.
+# The line `skein pr-body` writes (cli/skein_cli.py), which _TEXT cannot read.
+# A whole line, in the body only: `Refs-Task`, which the commit hook adds on a
+# task branch, closes nothing.
 _TRAILER = re.compile(r"^Closes-Task:[ \t]?#?(\d{1,9})\b", re.MULTILINE | re.IGNORECASE | re.ASCII)
-# the payload is already bounded by MAX_FORGE_BODY, and _TEXT is linear, so
-# these are correctness bounds only: a branch name or title longer than this
-# is not a ref anyone typed. The BODY is scanned whole - a closing verb at the
-# end of a long pull request description is exactly the case that must work.
+# Correctness bounds: a longer branch name or title is not a ref anyone typed.
+# The body is scanned whole, because the closing line is at its end.
 _SCAN = {"branch": 200, "title": 400}
 
 
@@ -50,9 +39,8 @@ def match_task(branch: str = "", title: str = "", body: str = "") -> int | None:
     """Branch name first: it is the only field a person cannot retitle later."""
     for pattern, text, cap in (
         (_BRANCH, branch, _SCAN["branch"]),
-        # before any prose: `skein pr-body` puts the task description above
-        # this line and the commit subjects below it, and a "fixed task 7"
-        # there must not close task 7 in place of the task the line names
+        # Before any prose: a description or a commit subject can say "fixed
+        # task 7".
         (_TRAILER, body, None),
         (_TEXT, title, _SCAN["title"]),
         (_TEXT, body, None),
@@ -84,16 +72,11 @@ def _clean_url(url: str) -> str:
     passes a scheme check and breaks the first renderer that builds markup by
     hand."""
     url = (url or "").strip()[:2000]
-    # schemes are case-insensitive; a forge configured with an uppercase base
-    # URL would otherwise lose every link
     if not url.lower().startswith(("https://", "http://")):
         return ""
-    # ALLOWLIST. Every blocklist here has leaked: it missed form feed, then
-    # U+2028, then the 31 C1 controls and every bidi override - and
-    # `https://good.test/‮gpj.exe` renders reversed in an href. RFC 3986
-    # has no non-ASCII characters, so anything else belongs percent-encoded.
-    # 0x21-0x7E: isprintable() is True for U+0020, and a space ends an
-    # unquoted attribute exactly the way the form feed did
+    # An ALLOWLIST: a blocklist misses control and bidi characters that
+    # renderers obey. 0x21, not isprintable(): a space ends an unquoted
+    # attribute.
     if not all(0x21 <= ord(c) <= 0x7E for c in url):
         return ""
     if any(c in url for c in "\"'<>`"):
@@ -102,8 +85,7 @@ def _clean_url(url: str) -> str:
         parts = urlsplit(url)
     except ValueError:
         return ""
-    # a netloc carrying credentials renders as a convincing link to somewhere
-    # else entirely - `https://git.example@evil.test/x`
+    # `https://git.example@evil.test/x` reads as a link to git.example.
     if "@" in parts.netloc or not parts.hostname:
         return ""
     return url
@@ -131,10 +113,8 @@ def forge_event(
     row already says what moved; who pushed is the forge's business."""
     if kind not in TRANSITIONS:
         raise ValueError(f"kind must be one of {tuple(TRANSITIONS)}")
-    # REFUSE, never merely un-name. An agent pushing `task/42-x` would reach
-    # work.update_task through the human path with the review gate behind it,
-    # and dropping the login from the ledger would hide that, not stop it.
-    # An agent's writes belong to the gated tool surface.
+    # Refused, not only un-named: an agent's writes belong to the gated tools,
+    # and this path has no review gate.
     if is_agent_login(login):
         return {"ignored": "an agent identity moves work through its gated tools, not the forge"}
     task_id = match_task(branch, title, body)
@@ -145,27 +125,19 @@ def forge_event(
         return {"ignored": f"task #{task_id} not found"}
     status = TRANSITIONS[kind]
     url = _clean_url(url)
-    # a push to a merged task's branch must not reopen finished work - the
-    # forge reports activity, and activity on a done task is not a regression
     if task["status"] == "done" and status != "done":
         return {"task_id": task_id, "ignored": "task is already done"}
-    # delegated work closes on the sponsor's verdict, never on a side channel:
-    # whoever merged the pull request is not necessarily the sponsor, and
-    # submit_for_acceptance is the only path that records a verdict
+    # Only the sponsor accepts delegated work, and whoever merged the request
+    # is not always the sponsor.
     if status == "done" and task["delegated_agent"]:
         return {"task_id": task_id, "ignored": "task is delegated - the sponsor accepts it"}
-    # The TRANSITION is the write, not the link. Once a task is in the status
-    # an event means, nothing more is recorded: the ordinary push → open PR →
-    # push-review-fixes cycle alternates between the branch page and the PR
-    # link, and a URL-keyed guard writes a permanent hash-chained row on every
-    # hop. A caller-supplied string must never decide whether we write.
+    # The transition is the write, not the link: the URL changes between
+    # pushes, and a guard keyed on it writes a permanent ledger row each time.
     if task["status"] == status:
         return {"task_id": task_id, "ignored": f"task is already {status}"}
     work.update_task(
         task_id,
         status=status,
-        # the link is carried by the transition that earns it, so a merge
-        # leaves the PR and a first push leaves the branch page
         forge_url=url,
         actor=actor,
         origin="forge",
@@ -174,11 +146,9 @@ def forge_event(
     return {"task_id": task_id, "status": status, "url": url}
 
 
-# _dict/_str, on EVERY nested read below: the route only guards the top level
-# (webhooks.py refuses a non-dict payload), so `{"ref": 1}` or `"pusher": "x"`
-# raised AttributeError here - and main.py maps no AttributeError to a 4xx, so
-# a signed caller turned one wrong-typed field into a 500. A wrong-typed field
-# coerces to empty and the payload reads as "not an event that moves work".
+# The route checks only the top level (routes/webhooks.py). A wrong-typed
+# nested field must read as empty: an AttributeError here is a 500 that a
+# signed caller can cause.
 def _dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
@@ -186,8 +156,8 @@ def _dict(value) -> dict:
 def _str(value) -> str:
     if not isinstance(value, str):
         return ""
-    # a lone surrogate is valid JSON and invalid UTF-8: quote() and the
-    # database raise on it, and the codec message repeats the input back
+    # A lone surrogate is valid JSON and invalid UTF-8: quote() and the
+    # database raise on it, and the codec message repeats the input back.
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
@@ -226,11 +196,9 @@ def parse_gitea(event: str, payload: dict) -> dict | None:
         if not ref.startswith("refs/heads/"):
             return None  # a tag or a note, not a branch
         branch = ref[len("refs/heads/") :]
-        # NEVER compare_url. It names two shas, so it points at one diff
-        # rather than at the work, and it is empty on the push that CREATES
-        # the branch - the push that starts the task. The branch page is
-        # stable and outlives every commit on it. quote() because a ref may
-        # carry characters that break a URL.
+        # Never compare_url: it names one diff, and it is empty on the push
+        # that creates the branch. quote(), because a ref can carry URL
+        # characters.
         url = f"{repo}/src/branch/{quote(branch, safe='/')}" if repo else ""
         login = _str(_dict(payload.get("pusher")).get("login")) or sender
         return {"kind": "branch_push", "branch": branch, "url": url, "login": login}
@@ -262,12 +230,10 @@ def parse_gitlab(kind: str, payload: dict) -> dict | None:
     if kind == "push":
         ref = _str(payload.get("ref"))
         after = _str(payload.get("after"))
-        # a branch deletion is a push whose `after` is all zeros: 40 of them,
-        # or 64 in a SHA-256 repository
+        # A branch deletion is a push whose `after` is all zeros.
         if not ref.startswith("refs/heads/") or (after and not after.strip("0")):
             return None
         branch = ref[len("refs/heads/") :]
-        # the branch page, for the reason parse_gitea gives
         url = f"{web_url}/-/tree/{quote(branch, safe='/')}" if web_url else ""
         return {
             "kind": "branch_push",
@@ -295,17 +261,15 @@ def parse_gitlab(kind: str, payload: dict) -> dict | None:
         }
     if kind == "pipeline":
         run = _dict(payload.get("object_attributes"))
-        # `manual`: the run stopped at a blocking manual job, and no job
-        # failed. A branch with a deploy gate ends every run this way, so
-        # without this a red blocker there never resolves. Running, pending, canceled and
-        # skipped say nothing about the branch.
+        # `manual`: the run stopped at a deploy gate and no job failed. The
+        # other states say nothing about the branch.
         status = {"failed": "failure", "success": "success", "manual": "success"}.get(
             _str(run.get("status"))
         )
-        # A merge request pipeline carries the SOURCE branch as its `ref`, so a
-        # fork's `main` would read as this project's main. A child pipeline
-        # reports its parent's branch, so a green parent after a red child
-        # would resolve the blocker the child filed. A tag pipeline's ref is a tag.
+        # A merge request pipeline carries the SOURCE branch, so a fork's
+        # `main` reads as this project's. A child pipeline reports its parent's
+        # branch, so a green parent would resolve the blocker its red child
+        # filed.
         if (
             status is None
             or run.get("tag")
@@ -318,8 +282,8 @@ def parse_gitlab(kind: str, payload: dict) -> dict | None:
         repo = repo if _PROJECT_PATH.fullmatch(repo) else ""
         branch = _ref_name(_str(run.get("ref")))
         default_branch = _ref_name(_str(project.get("default_branch")))
-        # here, not only in ci.ci_event: an event that files nothing must not
-        # spend the shared rate bucket (routes/webhooks.py::gitlab_webhook)
+        # Here as well as in ci.ci_event: an event that files nothing must not
+        # spend the shared rate bucket (routes/webhooks.py::gitlab_webhook).
         if (
             not repo
             or not branch
@@ -369,8 +333,8 @@ def apply_delivery(
         mapped = parse_gitea(event, payload)
     namespace = _namespace(provider, repository.lower())
     with db.transaction():
-        # Receipt locks precede resource locks on every forge path. An insert
-        # outside this transaction can lose an event before its task commits.
+        # Receipt locks come before resource locks on every forge path. The
+        # receipt commits with the task, or a failed apply loses the event.
         if delivery:
             db.name_lock(4_216_030, namespace + delivery)
             receipt = db.query_one(
@@ -383,8 +347,8 @@ def apply_delivery(
                         "The delivery ID names a different payload. Send the original delivery."
                     )
                 return {"ignored": "this delivery was already applied"}
-            # Gitea receipts from before 028_forge_receipts.sql have no repository namespace. Keep their
-            # conservative suppression, but never mint another unscoped key.
+            # Receipts from before 028_forge_receipts.sql are job_runs rows
+            # with no repository. Read here, never written.
             if db.query_one(
                 "SELECT 1 FROM job_runs WHERE job = 'forge-delivery' AND run_key = ?", (delivery,)
             ):
@@ -395,9 +359,10 @@ def apply_delivery(
                 if provider == "gitlab"
                 else "only push and pull_request events move work"
             }
-        # Gitea redelivery changes the UUID, not the signed bytes. The bigint
-        # lock space cannot collide with db.name_lock's two-int keys: nesting
-        # another name_lock here can invert receipt/task lock order on a hash collision.
+        # A Gitea resend has a new UUID and the same signed bytes. A bigint
+        # key, because its lock space never collides with db.name_lock: on a
+        # hash collision a second name_lock here can invert the receipt and
+        # task locks.
         fingerprint = _namespace(namespace, event, body_digest)
         lock_key = int.from_bytes(bytes.fromhex(fingerprint)[:8], signed=True)
         db.query("SELECT pg_advisory_xact_lock(?::bigint)", (lock_key,))
@@ -407,9 +372,9 @@ def apply_delivery(
         ):
             result = {"ignored": "this delivery was already applied"}
         elif mapped["kind"] == "pipeline":
-            # the CI door's own action, so one workplace rule governs both
-            # doors (routes/webhooks.py::ci_webhook). A DENY raises inside this
-            # transaction: no blocker, no receipt, and a resend can retry.
+            # The CI door's own action, so one workplace rule governs both
+            # (routes/webhooks.py::ci_webhook). A DENY raises here and leaves
+            # no receipt, so a resend can retry.
             enforce_decision(
                 registry.policy_engine.decide(
                     PolicyInput(
@@ -427,13 +392,10 @@ def apply_delivery(
                     )
                 )
             )
-            # `forge`, a system actor: every feed shows the row, and it names
-            # no person. A red build is a fact about the branch, so there is
-            # no login check. ci_event nests its own name_lock after the two
-            # above, the order the fingerprint comment warns about: a hash
-            # collision with another delivery's receipt key can deadlock, and
-            # PostgreSQL then aborts one side, which answers 503
-            # (db.BUSY_ERRORS) and a resend applies it.
+            # ci_event takes its own name_lock after the two above. A hash
+            # collision with another delivery's receipt key can deadlock:
+            # PostgreSQL aborts one side, that delivery answers 503
+            # (db.BUSY_ERRORS), and a resend applies it.
             result = ci.ci_event(
                 mapped["repo"],
                 mapped["branch"],
@@ -446,8 +408,8 @@ def apply_delivery(
             task_id = match_task(
                 mapped.get("branch", ""), mapped.get("title", ""), mapped.get("body", "")
             )
-            # absent to policy as well: a DENY on a private task answered 403
-            # where a nonexistent id answers 200 (_reachable_task)
+            # Absent to policy as well: a DENY on a private task answers 403,
+            # where an id that does not exist answers 200.
             if task_id and not _reachable_task(task_id):
                 task_id = None
             if task_id:

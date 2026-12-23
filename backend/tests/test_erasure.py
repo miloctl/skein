@@ -240,6 +240,38 @@ def test_the_erase_keeps_what_others_read_and_takes_what_only_they_read(client, 
     assert not db.query_one("SELECT 1 FROM chat_folders WHERE owner = 'leaver'")
 
 
+def test_a_room_stays_only_while_another_person_can_read_it(fresh_db):
+    """An invitation accepted after the erase grants the whole transcript, so
+    a pending one keeps the room. An agent beside the leaver is nobody."""
+    from app.services import chat_threads
+
+    users.ensure_human_identity("leaver")
+    users.ensure_human_identity("ava")
+    invited = chat_threads.create_shared_chat("Handover", "leaver")["id"]
+    chat_threads.invite_to_shared_chat(invited, "leaver", "ava", share_history=True)
+    with_agent = chat_threads.create_shared_chat("Career", "leaver")["id"]
+    chat_threads.add_shared_chat_agent(with_agent, "leaver", "growth-mentor", share_history=False)
+
+    users.set_active("leaver", False, actor="ava")
+    _backdate_deactivation("leaver", erasure.GRACE_DAYS)
+    erasure.erase_due()
+    left = [row["id"] for row in db.query("SELECT id FROM chat_threads WHERE kind = 'shared'")]
+    assert left == [invited]
+
+
+def test_the_erase_keeps_shared_growth_interests_and_clears_the_theme(fresh_db):
+    """The person chose to publish shared interests. A theme is their own
+    setting, and nobody else reads it."""
+    users.ensure_human_identity("leaver")
+    users.set_growth_interests("leaver", "staff engineer", actor="leaver")
+    db.execute("UPDATE users SET growth_shared = TRUE, theme = 'dusk' WHERE name = 'leaver'")
+    users.set_active("leaver", False, actor="ava")
+    _backdate_deactivation("leaver", erasure.GRACE_DAYS)
+    erasure.erase_due()
+    person = db.query_row("SELECT * FROM users WHERE name = 'leaver'")
+    assert (person["growth_interests"], person["theme"]) == ("staff engineer", "")
+
+
 def test_a_file_outside_the_artifact_root_does_not_stop_the_erase(client, fresh_db):
     """A moved or restored volume leaves stored paths outside the root, and
     one of them rolled back the whole erase every day."""

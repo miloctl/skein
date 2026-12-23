@@ -41,17 +41,12 @@ def _short_id_hit(q: str) -> dict | None:
     return {**row, "rank": None} if row else None
 
 
-# entity name -> the table it lives in, for the tier lookup below. Only the
-# entities index_record is called with; scope.CLASSIFIED holds the tier map.
 _ENTITY_TABLE = {
     "blocker": "blockers",
-    # a comment's own tier, which mentions._reaches needs: without it _tier_of
-    # answers None, _reaches answers True for everybody, and a crew comment
-    # notifies a non-member. Comments are never indexed (index_record's callers).
+    # Never indexed. mentions._reaches reads the tier here, and without it a
+    # crew comment notifies a non-member.
     "comment": "comments",
     "decision": "decisions",
-    # a document's tier is its artifact row's: visible_hits, _is_private and
-    # _embeddable read it from there, so a private document is never indexed
     "document": "artifacts",
     "engagement": "engagements",
     "event": "events",
@@ -65,7 +60,7 @@ _ENTITY_TABLE = {
     "standup": "standups",
     "task": "tasks",
 }
-# the `kind=` values GET /api/search accepts, in the entity's own name
+# The `kind=` values that GET /api/search accepts.
 INDEXED_KINDS = frozenset(_ENTITY_TABLE) - {"comment"}  # never indexed, see above
 
 
@@ -125,10 +120,8 @@ def visible_hits(hits: list[dict], viewer: "scope.Viewer", reader: str = "") -> 
             continue
         row = rows.get((table, h["entity_id"]))
         if row is None:
-            # the source row is GONE and this is a stale index entry. Only
-            # note, event and memory deindex on delete, and task on void, so
-            # the other entities reach here - and a hit whose row cannot be
-            # tier-checked must not be served.
+            # The source row is gone. A hit whose tier cannot be checked is not
+            # served.
             continue
         if table == "memories" and row[2] and row[2] != reader:
             continue  # scope.CLASSIFIED's author column for memories IS the addressee
@@ -157,15 +150,9 @@ def _is_private(entity: str, entity_id: int) -> bool:
 
 
 def index_record(entity: str, entity_id: int, title: str, body: str) -> None:
-    # (entity, entity_id) is the upsert key and carries the UNIQUE index the
-    # ON CONFLICT clause needs - dropping that index turns every reindex into
-    # a duplicate row rather than an update.
-    # tsv is a GENERATED column: nothing here writes it, and nothing may, or
-    # the index and the text beside it can disagree.
     with db.transaction():
         if _is_private(entity, entity_id):
-            # and remove any row a previous, non-private version left behind:
-            # a record demoted to private must not stay searchable
+            # A record demoted to private leaves the index.
             deindex_record(entity, entity_id)
             return
         db.execute(
@@ -175,28 +162,20 @@ def index_record(entity: str, entity_id: int, title: str, body: str) -> None:
             " SET title = excluded.title, body = excluded.body",
             (entity, entity_id, title, body),
         )
-    # The embed is an HTTP round-trip of up to ~5s. Callers run index_record
-    # inside db.transaction() (review.approve_change, playbooks.instantiate,
-    # intake.disposition_request) - inline, the round-trip would hold the
-    # caller's transaction open for its duration, and every row it has written
-    # stays locked against concurrent updates. Deferred to after commit it holds
-    # nothing, and a rollback drops the embed along with the row it would have
-    # described. The index write above stays inside the transaction - it is
-    # the authoritative index.
+    # After commit: the embed is an HTTP call of up to 5 seconds, and inline it
+    # holds the caller's row locks that long. A rollback drops it.
     text = f"{title}\n{body}"
     if not db.on_commit(lambda: _maybe_embed(entity, entity_id, text)):
         _maybe_embed(entity, entity_id, text)
 
 
 def deindex_record(entity: str, entity_id: int) -> None:
-    """Hard-deleted rows must leave the index too - search and /ask must
-    never cite a record that no longer exists. The vector goes with it: an
-    orphaned embedding can't leak content (snippets come from search_index),
-    but it outranks live records and silently burns a semantic result slot
-    per query, forever."""
-    # One transaction so the index row and its vector go together: between
-    # two statements a reader can otherwise see a deleted record still cited
-    # by search, or an embedding with nothing to cite.
+    """Hard-deleted rows must leave the index too. visible_hits drops a hit
+    whose row is gone, but the index holds the full text, and so does every
+    backup of it. The vector goes with it: an orphaned embedding can't leak
+    content (snippets come from search_index), but it outranks live records
+    and silently burns a semantic result slot per query, forever."""
+    # Together, or a reader finds a vector with nothing to cite.
     with db.transaction():
         db.execute(
             "DELETE FROM search_index WHERE entity = ? AND entity_id = ?",
@@ -208,38 +187,26 @@ def deindex_record(entity: str, entity_id: int) -> None:
         )
 
 
-# Function words the OR fallback drops. Without this, "why is the vendor
-# contract blocked" ORs in `the`, which matches most rows in the database:
-# the one relevant blocker came back ranked beside four unrelated tasks whose
-# only tie to the question was that word. Words of 1-2 characters never reach
-# here (the length filter below takes them), so this holds 3+ only.
+# Words the any-word fallback drops. PostgreSQL drops most of them too, but not
+# `every`, `also` or `must`, and those match too many rows. Closed-class words
+# ONLY. People search for a status or a domain noun, so `done`, `open`, `new`,
+# `need` and `want` are absent on purpose, and `may` is also a month.
 #
-# Closed-class words ONLY. A status or a domain noun has to survive, because
-# those ARE what people search for -- `done`, `open`, `out` (out-of-scope),
-# `off` (off-call), `new`, `own`, `need`, `want` are all absent on purpose.
-# `will` and `may` are absent for a second reason: one is a person's name and
-# the other is a month, and this list cannot tell either from the auxiliary.
 # fmt: off
 _STOPWORDS = frozenset({
-    # articles, conjunctions, prepositions
     "the", "and", "but", "for", "nor", "yet", "with", "from",
     "into", "onto", "over", "under", "about", "after", "before", "between",
     "during", "than", "upon", "via", "per",
-    # pronouns and determiners
     "you", "your", "yours", "our", "ours", "their", "theirs", "its",
     "his", "her", "hers", "they", "them", "this", "that", "these",
     "those", "there", "here",
-    # question words
     "what", "which", "who", "whom", "whose", "why", "when", "where",
     "how",
-    # quantifiers
     "any", "all", "some", "each", "every", "other", "another", "such",
     "both", "same",
-    # auxiliaries
     "are", "was", "were", "been", "being", "has", "have", "had",
     "does", "did", "doing", "can", "could", "should", "shall", "might",
     "must",
-    # degree and negation
     "not", "only", "just", "also", "very", "too", "more", "most",
     "less", "least", "then",
 })
@@ -260,8 +227,7 @@ def fallback_terms(q: str) -> list[str]:
     tokens = q.split()
     words = [w for w in tokens if len(w) > 2 and w.strip(".,;:!?").lower() not in _STOPWORDS]
     if words and (len(words) > 1 or len(words) != len(tokens)):
-        # bounded: one tsquery per word, OR-ed, and a 20k-character chat
-        # message (every turn recalls memories by its text) cost a second
+        # One tsquery per word, and a chat message can hold 20,000 characters.
         return words[:FALLBACK_WORDS]
     return []
 
@@ -278,14 +244,9 @@ def ask(
     synthesis can be layered on top later, but the citations ARE the answer.
     NOTE for any future UI: snippets contain literal <b> markup from FTS -
     render as text or strip it; never innerHTML indexed user content."""
-    # viewer forwarded to BOTH searches: taking the parameter and dropping it
-    # left /ask serving every crew and private row through the one surface
-    # whose whole job is to quote them back
     hits = search(q, limit, viewer=viewer, row_filter=row_filter, reader=reader)
     note = ""
     if not hits:
-        # natural phrasing rarely matches as a phrase - fall back to OR of
-        # the meaningful words, rank-ordered, and say so
         words = fallback_terms(q)
         if words:
             hits = search(
@@ -330,11 +291,8 @@ def search(
     if not q.strip():
         return []
     if terms:
-        # `||` is OR between tsqueries. Built by OR-ing one PARAMETERIZED
-        # plainto_tsquery per word rather than by pasting a tsquery string
-        # together: a hand-built expression makes every search word a parse
-        # surface, and one stray `!` or `:*` from a user's question is then a
-        # syntax error on a public endpoint.
+        # One bound plainto_tsquery per word. In a tsquery string built by
+        # hand, a stray `!` or `:*` from a question is a syntax error.
         expr = " || ".join(["plainto_tsquery('english', ?)"] * len(terms))
         params: tuple = tuple(terms)
     else:
@@ -349,15 +307,12 @@ def search(
         " ts_rank_cd(tsv, q.query) AS rank"
         " FROM search_index, q WHERE tsv @@ q.query"
         + (" AND entity = ?" if entity else "")
-        # DESC, because ts_rank_cd scores a better match HIGHER.
         + " ORDER BY rank DESC LIMIT ?",
-        # over-fetch, because the tier is checked AFTER the match: a page of
-        # hits that are all scoped would otherwise come back empty
+        # Over-fetched, because the tier is checked after the match.
         (*params, *([entity] if entity else []), limit * 4),
     )
     hits = visible_hits(hits, viewer or scope.NOBODY, reader)[:limit]
-    # the by-id fetch is its own door: `note 4` resolves a row without
-    # matching anything, so the tier has to be checked here too
+    # `note 4` resolves a row without a match, so it needs its own tier check.
     direct = None if terms else _short_id_hit(q)
     if direct and entity and direct["entity"] != entity:
         direct = None
@@ -372,8 +327,7 @@ def search(
         hits = [direct, *rest[: limit - 1]]
     if len(hits) < limit:
         seen = {(h["entity"], h["entity_id"]) for h in hits}
-        # ask for every row FTS already holds as well: they are skipped below,
-        # and asking only for the free slots left some of them empty
+        # Plus the rows FTS holds already, which are skipped below.
         for s in semantic_search(q, limit + len(seen), entity=entity):
             if len(hits) >= limit:
                 break
@@ -403,11 +357,8 @@ def search(
     return row_filter(hits) if row_filter is not None else hits
 
 
-# The optional embedding layer, active when configured. Provider-aware via
-# config.EMBED_*: openai, openai_compatible, or ollama - all speak the OpenAI
-# /v1/embeddings shape, so one client covers them. Gates read config at CALL
-# time, not import: an import-time value copy goes stale when tests reload
-# config.
+# Config is read at call time: an import-time copy goes stale when tests reload
+# it.
 
 
 _embed_client = None
@@ -462,11 +413,8 @@ def _maybe_embed(entity: str, entity_id: int, text: str) -> None:
         )
         _embed_warned = False
     except Exception as exc:
-        # best-effort by design - FTS remains authoritative - but not silent:
-        # a dead endpoint with valid config is otherwise invisible (/health
-        # only reports CONFIG faults). Once per outage, not per write. The
-        # missing row is the repair queue: embed_missing (the embed-reconcile
-        # job) finds and heals it, so no per-row state is kept here.
+        # Best effort, because full text stays authoritative, and logged once
+        # per outage. embed_missing finds the missing row and repairs it.
         if not _embed_warned:
             _embed_warned = True
             logging.getLogger("skein").warning(
@@ -579,13 +527,9 @@ def semantic_search(q: str, limit: int = 10, entity: str = "") -> list[dict]:
         return []
     try:
         qv = _embed(q)
-        # the whole table for this model, JSON-parsed and cosine-scored in
-        # Python on every request. Known and DEFERRED, not overlooked:
-        # There is no vector index here (pgvector is not installed), so the
-        # real fix is a cached matrix
-        # with write invalidation or a bounded candidate set - its own
-        # change. Gated behind EMBED_READY (off by default), so the keyless
-        # deployment never pays it.
+        # shortcut: every vector of this model is parsed and scored in Python
+        # per request, because pgvector is not installed. Add a cached matrix
+        # or a candidate bound when embeddings are on at scale.
         rows = db.query(
             "SELECT entity, entity_id, vector FROM embeddings WHERE model = ?"  # noqa: S608 - a fixed fragment; the entity is bound
             + (" AND entity = ?" if entity else ""),
@@ -600,11 +544,8 @@ def semantic_search(q: str, limit: int = 10, entity: str = "") -> list[dict]:
         nb = sum(x * x for x in b) ** 0.5
         return dot / (na * nb) if na and nb else 0.0
 
-    # json.loads INSIDE the guard, not below it. A corrupt embeddings.vector is
-    # our own state, and JSONDecodeError subclasses ValueError, which main.py
-    # maps to 400 - telling the caller their query was invalid when it was not,
-    # with a raw parser message as the fix. Skip the bad row: one unreadable
-    # vector must not take down search and /ask for every query.
+    # Inside the loop: JSONDecodeError is a ValueError, which main.py maps to
+    # 400, and one unreadable vector must not stop every search.
     scored = []
     for r in rows:
         try:
@@ -615,11 +556,8 @@ def semantic_search(q: str, limit: int = 10, entity: str = "") -> list[dict]:
             )
             continue
         score = cos(qv, vector)
-        # the floor is what makes "no semantic match" expressible. Sorting
-        # alone always yields `limit` rows, so without this a query sharing
-        # nothing with the corpus still fills the page and search can never
-        # answer "nothing matches" once embeddings are on (config.py records
-        # how to retune it for a different embedding model).
+        # Without a floor every query fills the page, because sorting always
+        # yields rows (config.EMBED_MIN_SCORE).
         if score < config.EMBED_MIN_SCORE:
             continue
         scored.append({"entity": r["entity"], "entity_id": r["entity_id"], "score": score})

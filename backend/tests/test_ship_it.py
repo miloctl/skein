@@ -26,6 +26,40 @@ def test_the_recap_note_carries_the_closers_origin(fresh_db, origin):
         assert n["origin"] == origin, f"{n['topic']} recorded origin={n['origin']!r}"
 
 
+def test_a_private_close_keeps_its_recap_and_lesson_private(fresh_db):
+    """The recap and the experiment's lesson quote the engagement's name, and
+    so does the notice to the team. Any one of them publishes a private
+    engagement."""
+    from app.services import engagements, users
+
+    users.ensure_user("ava")
+    eng = engagements.create_engagement(
+        "Quiet probe",
+        kind="experiment",
+        timebox_end="2030-01-01",
+        actor="ava",
+        visibility="private",
+    )
+    engagements.update_engagement(eng["id"], status="closed", conclusion="achieved", actor="ava")
+    rows = fresh_db.query("SELECT visibility FROM notes UNION ALL SELECT visibility FROM lessons")
+    assert rows == [{"visibility": "private"}] * 2
+    assert fresh_db.query("SELECT message FROM notifications WHERE \"user\" = 'team'") == []
+
+
+def test_the_recap_counts_work_linked_only_through_a_milestone(fresh_db):
+    """A task on a milestone can carry no engagement of its own, so a count
+    by engagement_id alone leaves it out."""
+    from app.services import engagements, work
+
+    eng = engagements.create_engagement("Atlas", actor="ava")["id"]
+    gate = work.create_milestone("Cutover", project="Atlas", actor="ava")["id"]
+    task = work.create_task("wire the gate", milestone_id=gate, actor="ava")["id"]
+    work.update_task(task, status="done", actor="ava")
+    engagements.update_engagement(eng, status="closed", conclusion="achieved", actor="ava")
+    recap = fresh_db.query_row("SELECT content FROM notes WHERE topic = 'shipped-Atlas'")
+    assert "1 tasks done" in recap["content"]
+
+
 def test_ship_it_counts_only_linked_blockers(client, fresh_db):
 
     e = client.post("/api/engagements", json={"name": "Scoped"}).json()

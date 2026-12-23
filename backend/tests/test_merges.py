@@ -81,6 +81,24 @@ def test_a_merge_request_names_a_person(fresh_db):
     assert merges.request("bob", actor="ava")["status"] == "pending"
 
 
+def test_a_request_never_names_an_account_renamed_under_it(fresh_db, monkeypatch):
+    """The target is looked up again under the identity locks. A rename that
+    lands before them leaves a request naming a released name, and nobody can
+    sign in as that name to confirm or decline it."""
+    for name in ("ava", "bob"):
+        users.ensure_user(name)
+    real_lock = db.name_lock
+
+    def rename_first(namespace, name):
+        db.execute("UPDATE users SET name = 'robert' WHERE name = 'bob'")
+        real_lock(namespace, name)
+
+    monkeypatch.setattr(db, "name_lock", rename_first)
+    with pytest.raises((ValueError, db.NotFound)):
+        merges.request("bob", actor="ava")
+    assert db.query("SELECT 1 FROM merge_requests") == []
+
+
 def test_either_account_can_stop_a_merge_request(fresh_db):
     for name in ("ava", "ava2", "cy"):
         users.ensure_user(name)

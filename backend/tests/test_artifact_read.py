@@ -7,6 +7,8 @@ browser can open. The bodies were reachable only by shelling into the
 container.
 """
 
+import os
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -276,6 +278,26 @@ def test_a_generated_report_does_not_thread_references_inside_titles(client):
     assert not any(t["entity"] == "decision" for t in threads)
 
 
+def test_an_apostrophe_in_a_heading_hides_no_reference_below_it(client):
+    """The readout prints "This week's findings" above its findings. An
+    apostrophe that pairs with a quote on a later line takes each reference
+    between the two for part of a title."""
+    from app.services import insights, promises
+
+    asked = collab.ask_question("Who signs the data plan?", "ava")
+    db.execute(
+        "UPDATE questions SET created_at = ? WHERE id = ?",
+        ((db.today() - timedelta(days=20)).isoformat() + "T00:00:00+00:00", asked["id"]),
+    )
+    insights.run_findings()
+    promises.add_promise(
+        "Send the runbook", "the client", (db.today() + timedelta(days=3)).isoformat(), actor="ava"
+    )
+    body = client.get(f"/api/artifacts/{_readout(client)['id']}").json()
+    assert f"Question #{asked['id']}" in body["markdown"]
+    assert ("question", asked["id"]) in {(t["entity"], t["id"]) for t in body["threads"]}
+
+
 def test_a_ritual_hands_back_an_id_that_reads_back(client):
     """The whole point of returning artifact_id: the ritual's own response is
     the only place the id is knowable without re-listing every artifact and
@@ -490,3 +512,25 @@ def test_a_row_whose_file_vanished_is_our_fault_not_the_callers(client):
     )
     with pytest.raises(RuntimeError, match="no file on disk"):
         handoff.read_artifact(art["id"], scope.Viewer("tester", True))
+
+
+def test_a_path_that_is_no_regular_file_is_never_opened(client, monkeypatch):
+    """A read of a FIFO waits for a writer that never comes, and each request
+    for that artifact takes one more worker thread for good."""
+    art = _readout(client)
+    pipe = Path(config.DATA_DIR) / "artifacts" / "pipe.md"
+    os.mkfifo(pipe)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"opened {self.name}"))
+    db.execute("UPDATE artifacts SET path = ? WHERE id = ?", (str(pipe), art["id"]))
+    with pytest.raises(handoff.ArtifactUnreadable, match="no file on disk"):
+        handoff.read_artifact(art["id"], scope.NOBODY)
+
+
+def test_an_oversized_file_is_refused_before_it_is_read(client, monkeypatch):
+    """The read holds the whole file in the worker, and FastAPI then
+    serializes a second copy of it."""
+    art = _readout(client)
+    monkeypatch.setattr(handoff, "MAX_ARTIFACT_BYTES", 4)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: pytest.fail(f"opened {self.name}"))
+    with pytest.raises(handoff.ArtifactUnreadable, match="too large"):
+        handoff.read_artifact(art["id"], scope.NOBODY)

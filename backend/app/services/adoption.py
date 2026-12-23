@@ -11,42 +11,27 @@ from .. import db
 
 SURFACES = ("web", "cli", "chat", "mcp", "webhook", "api")
 
-# Buffered, not written per call: every authenticated request lands here, and
-# a per-call upsert costs a round trip on the hot path. The buffer
-# drains on the first record_use after FLUSH_SECONDS, when adoption() reads,
-# and at app shutdown - on an idle process the tail sits buffered until one
-# of those. Counts buffered at a crash, and a batch whose write fails, are
-# lost - accepted, these rows are reach counters, not an audit record.
-# Process-local like ratelimit; conftest zeroes FLUSH_SECONDS and clears the
-# buffer between tests.
+# Buffered: a per-call upsert costs every authenticated request a round trip.
+# It drains on the first record_use after FLUSH_SECONDS, when adoption() reads,
+# and at shutdown. A crash or a failed write loses counts, and these are reach
+# counters, not an audit record.
 FLUSH_SECONDS = 30.0
 _pending: dict[tuple[str, str, str], int] = {}
 _pending_lock = Lock()
-# -inf, never 0.0: time.monotonic()'s reference point is arbitrary (boot on
-# Linux), so 0.0 reads as "flushed at boot" - on a host up for less than
-# FLUSH_SECONDS the first record_use buffers instead of flushing, which is
-# what test_record_use_buffers_between_flushes pins. -inf means "never
-# flushed" at any uptime and for any FLUSH_SECONDS.
+# -inf, never 0.0: time.monotonic() counts from boot on Linux, so 0.0 reads as
+# a recent flush on a host that just started.
 _last_flush = float("-inf")
 
 
 def _write(batch: dict[tuple[str, str, str], int]) -> None:
-    # suppression per row, not around the loop: one failing upsert must not
-    # drop the rest of the batch with it.
-    #
-    # db.savepoint() is what makes that suppression SAFE. This runs inside the
-    # request's transaction (extensions/fastapi.py wraps mutating routes), and
-    # in PostgreSQL a failed statement aborts the whole transaction - so a
-    # swallowed error here left every later statement in the request failing
-    # with InFailedSqlTransaction, and telemetry took down the write it was
-    # only supposed to count. Rolling back to the savepoint discards the failed
-    # statement and nothing else.
+    # Suppressed per row, so one failed upsert does not drop the batch. The
+    # savepoint makes that safe: this runs in the request's transaction
+    # (extensions/fastapi.py), and a failed statement aborts all of it.
     for (day, user, surface), n in batch.items():
         with contextlib.suppress(Exception), db.savepoint():
             db.execute(
-                # tool_usage.actions, not a bare `actions`: inside DO UPDATE
-                # the bare name is ambiguous between the target row and
-                # `excluded`, and PostgreSQL refuses it.
+                # A bare `actions` is ambiguous with `excluded`, and PostgreSQL
+                # refuses it.
                 'INSERT INTO tool_usage (day, "user", surface, actions) VALUES (?, ?, ?, ?)'
                 ' ON CONFLICT (day, "user", surface)'
                 " DO UPDATE SET actions = tool_usage.actions + excluded.actions",
@@ -111,12 +96,8 @@ def adoption(weeks: int = 4) -> dict:
     humans = db.query(
         "SELECT name FROM users WHERE kind = 'human' AND active = 1 AND name != 'anonymous'"
     )
-    # NO per-person list here. A per-person action tally over a past window is
-    # the leaderboard input the anti-surveillance rule refuses (docs/INSIGHTS.md:
-    # person-level data plans the future, only team aggregates judge the past),
-    # and this payload is served raw at GET /api/adoption. weekly_active_users
-    # below is the team COUNT, computed on its own - the reach number without
-    # the names.
+    # NO per-person list: this payload is GET /api/adoption, and a tally of a
+    # person's past actions is what docs/INSIGHTS.md refuses.
     by_surface = db.query(
         'SELECT surface, COUNT(DISTINCT "user") AS users, SUM(actions) AS actions'
         " FROM tool_usage WHERE day >= ? GROUP BY surface ORDER BY actions DESC",
@@ -130,8 +111,7 @@ def adoption(weeks: int = 4) -> dict:
     capture_total = db.query_row(
         "SELECT COUNT(*) AS n FROM activity WHERE action = 'capture' AND created_at >= ?", (cutoff,)
     )
-    # non-web = everything that isn't the web UI - keyed API automation
-    # (git hooks, scripts, webhooks) counts toward the automation bar
+    # Keyed automation (git hooks, scripts, webhooks) counts as non-web.
     non_web = db.query_row(
         "SELECT SUM(actions) AS n FROM tool_usage WHERE day >= ? AND surface != 'web'", (cutoff,)
     )
@@ -157,9 +137,8 @@ def snapshot_health() -> dict:
 
     day = db.today().isoformat()
     n = 0
-    # name_assignees=False: nothing here stores a receipt, but the flag keeps
-    # this caller honest if that ever changes - a snapshot is history, and
-    # history is the direction the anti-surveillance rule refuses
+    # No receipt is stored here, and a snapshot must not name people if one
+    # ever is.
     for h in engagement_health(name_assignees=False):
         db.execute(
             "INSERT INTO health_snapshots"

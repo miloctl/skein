@@ -5043,7 +5043,13 @@ def test_removed_tool_review_can_be_settled_without_retired_capability(fresh_db)
     ) == {"status": "rejected"}
 
 
-def test_removed_identity_owning_module_does_not_strand_its_oidc_review(fresh_db):
+@pytest.mark.parametrize("another_module_stays", [False, True])
+def test_removed_identity_owning_module_does_not_strand_its_oidc_review(
+    fresh_db, another_module_stays
+):
+    """A module that stays reads groups too, so the refresh of a requester
+    with no directory fails as an outage, and an outage keeps the stored
+    approver group."""
     from app.services import review, users
 
     def old_policy(request: PolicyInput):
@@ -5102,10 +5108,18 @@ def test_removed_identity_owning_module_does_not_strand_its_oidc_review(fresh_db
         )
     )
 
+    remaining = SkeinModule(
+        module_id="acme.other",
+        version="1.0.0",
+        extension_api="1.0",
+        minimum_core="0.2.0",
+        maximum_core_exclusive="0.7.0",
+        policies=(PolicyContribution("acme.other.policy", lambda _request: None),),
+    )
     rejected = review.reject_change(
         queued.review_id,
         actor="current-manager",
-        policy_registry=ExtensionRegistry.build(()),
+        policy_registry=ExtensionRegistry.build((remaining,) if another_module_stays else ()),
     )
 
     assert rejected["status"] == "rejected"
@@ -6467,6 +6481,59 @@ def test_interventions_filter_an_id_specific_denied_resource(fresh_db):
     assert blocker not in {row["entity_id"] for row in response.json()}
 
 
+def test_interventions_judge_a_finding_by_the_record_it_quotes(fresh_db):
+    """The queue asked the rule about the finding alone, and the finding holds
+    the text of the promise, the question or the task that the rule denies."""
+    from datetime import timedelta
+
+    from app.services import collab, delegation, insights, promises, users, work
+
+    users.ensure_user("mira")
+    users.ensure_user("research-agent", kind="agent")
+    soon = (fresh_db.today() + timedelta(days=3)).isoformat()
+    denied = set()
+    for word in ("DENIED", "PERMITTED"):
+        promise = promises.add_promise(f"{word} promise", due_date=soon, actor="mira")["id"]
+        question = collab.ask_question(f"{word} question", asked_by="mira", actor="mira")["id"]
+        task = work.create_task(f"{word} task", actor="mira")["id"]
+        delegation.delegate_task(
+            task, agent="research-agent", sponsor="mira", actor="mira", mint_authorized=True
+        )
+        for author in ("mira", "research-agent", "mira"):
+            delegation.report_progress(task, "a note", actor=author)
+        if word == "DENIED":
+            denied = {("promise", promise), ("question", question), ("task", task)}
+    fresh_db.execute("UPDATE questions SET created_at = '2026-01-01T00:00:00+00:00'")
+    fresh_db.execute("UPDATE task_worklog SET created_at = '2026-01-01T00:00:00+00:00'")
+    fresh_db.execute("UPDATE tasks SET updated_at = '2026-01-01T00:00:00+00:00'")
+    insights.run_findings()
+
+    def deny(request: PolicyInput):
+        if (request.resource.type, request.resource.id) in {(e, str(i)) for e, i in denied}:
+            return PolicyDecision(PolicyEffect.DENY, ("This record is closed.",))
+        return None
+
+    module = SkeinModule(
+        module_id="acme.workplace",
+        version="1.0.0",
+        extension_api="1.0",
+        minimum_core="0.2.0",
+        maximum_core_exclusive="0.7.0",
+        policies=(PolicyContribution("acme.workplace.quoted-record", deny),),
+    )
+    with TestClient(create_app(modules=(module,)), headers={"X-User": "mira"}) as client:
+        response = client.get("/api/interventions?limit=50")
+
+    assert response.status_code == 200
+    assert "DENIED" not in response.text
+    for kind in ("promise", "question"):
+        assert f"PERMITTED {kind}" in response.text
+    # task_abandoned names its task by id alone. `task` is the permitted one.
+    (denied_task,) = [i for kind, i in denied if kind == "task"]
+    assert f"task #{task}" in response.text.lower()
+    assert f"task #{denied_task}" not in response.text.lower()
+
+
 def test_unkeyed_derivatives_fail_closed_for_an_exact_denied_task(fresh_db):
     from app import mcp_server
     from app.agents.identity import (
@@ -7076,6 +7143,46 @@ def test_delegation_and_lesson_resolve_their_project_context(fresh_db):
 
     assert delegation_context["project_type"] == "regulated"
     assert lesson_context["project_type"] == "regulated"
+
+
+def test_a_comment_on_an_unreadable_task_is_a_conflict(fresh_db):
+    """A bare context names no project, so a rule that denies the task's
+    project misses the comment."""
+    from app.services import policy_context, work
+
+    task = work.create_task("quiet", actor="ava", visibility="private")["id"]
+    context = policy_context.for_change("comment", 0, {"task_id": task}, actor="mira")
+    assert context["relationship_conflict"] == "true"
+
+
+def test_an_update_payload_cannot_reclassify_the_stored_row(fresh_db):
+    """No update service takes `visibility`, so the field changes nothing but
+    the rule that judges the write."""
+    from app.services import policy_context, work
+
+    milestone = work.create_milestone("Gate", actor="ava", visibility="private")["id"]
+    context = policy_context.for_change(
+        "milestone", milestone, {"visibility": "workspace"}, actor="ava"
+    )
+    assert context["classification"] == "private"
+
+
+def test_an_opaque_report_answers_for_a_class_no_engagement_has(fresh_db):
+    """An intake row carries a project class before its engagement exists. Not
+    counted, an aggregate that includes the row passes a rule that denies it."""
+    from app.services import intake, policy_context, scope
+
+    intake.submit_request("ask", "detail", "ava", "regulated", actor="ava")
+    contexts = policy_context.opaque_project_contexts(scope.NOBODY)
+    assert [(i < 0, c["project_type"]) for i, c in contexts] == [(True, "regulated")]
+
+
+def test_an_unknown_playbook_stays_the_entry_points_error(fresh_db):
+    """Raised from the policy step, the caller gets a refusal in place of the
+    validation error that names the fix."""
+    from app.services import policy_context
+
+    assert policy_context.for_change("playbook", 0, {"slug": "no-such"}) == {}
 
 
 def test_stock_composites_filter_or_refuse_denied_projects(fresh_db):

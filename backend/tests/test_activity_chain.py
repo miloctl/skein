@@ -1314,6 +1314,46 @@ def test_a_fallback_row_is_adopted_into_the_chain(fresh_db):
     assert "1 row" in receipt["detail"]
 
 
+def _orphan(detail: str, created_at: str) -> int:
+    return db.execute(
+        "INSERT INTO activity (actor, action, detail, created_at) VALUES (?, ?, ?, ?) RETURNING id",
+        ("tester", "test_action", detail, created_at),
+    )
+
+
+def test_adoption_chains_rows_in_the_order_they_happened(fresh_db):
+    """The feed pages on seq, so rows adopted by id read out of order."""
+    later = _orphan("later", "2026-01-02T00:00:00+00:00")
+    earlier = _orphan("earlier", "2026-01-01T00:00:00+00:00")
+    activity.adopt_unchained()
+    rows = db.query("SELECT id FROM activity WHERE actor = 'tester' ORDER BY seq")
+    assert [row["id"] for row in rows] == [earlier, later]
+
+
+def test_adoption_accounts_for_rows_from_before_the_chain(fresh_db):
+    """The fallback counter never counted those rows. Compared with it alone,
+    the first adoption of an upgraded database reads as tampering."""
+    for n in range(3):
+        _orphan(f"old {n}", db.now())
+    activity._put({activity.LEGACY_UNCHAINED: "3"})
+    assert activity.adopt_unchained()["accounted"] == 3
+
+
+def test_a_failed_reset_rolls_the_whole_adoption_back(fresh_db, monkeypatch):
+    """The receipt and the reset say the same thing. Apart, a crash between
+    them leaves an adoption whose counts still excuse new unchained rows."""
+    orphan = _orphan("orphan", db.now())
+
+    def fail(_values):
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(activity, "_put", fail)
+    with pytest.raises(RuntimeError, match="no database"):
+        activity.adopt_unchained()
+    assert db.query_row("SELECT seq FROM activity WHERE id = ?", (orphan,))["seq"] is None
+    assert db.query_one("SELECT 1 FROM activity WHERE action = 'adopt_unchained'") is None
+
+
 def test_an_adopted_row_is_tamper_evident_afterwards(fresh_db):
     """The point of adopting rather than counting: an unchained row can be
     edited or deleted silently forever - it is structurally exempt from every

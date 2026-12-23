@@ -25,8 +25,7 @@ def _stalled_tasks(days: int = DIGEST_STALLED_DAYS) -> list[dict]:
     )
 
 
-# Deterministic voice: date-seeded so the whole team sees the same opener -
-# shared jokes become team rituals. Suppressed when something is on fire.
+# Seeded by the date, so the whole team reads the same opener.
 OPENERS_CLEAR = (
     "All quiet. Suspiciously quiet. Enjoy it.",
     "Nothing is on fire. This is not a drill - there is genuinely no drill.",
@@ -110,8 +109,7 @@ def build_digest() -> str:
         ]
         lines.append("")
 
-    # the digest reaches every reader: a private or crew review is not
-    # the team's to count
+    # Every reader gets the digest, so a private or crew review is not counted.
     pending = db.query_one(
         "SELECT COUNT(*) AS n FROM pending_changes WHERE status = 'pending'"
         " AND review_visibility = 'workspace'"
@@ -139,9 +137,8 @@ def build_digest() -> str:
     return "\n".join(lines)
 
 
-# LLM enhancement point: the agent layer registers a narrator at startup
-# (agents/narrator.py) - services never import agents, so publishing works
-# identically when the digest runs without an app process (tests, CLI).
+# The agent layer registers a narrator at startup (agents/narrator.py):
+# services never import agents.
 _narrator: Callable[[str], str] | None = None
 
 
@@ -161,8 +158,8 @@ def _narrate(markdown: str) -> str:
 
 def publish_digest(*, actor: str = "scheduler", force: bool = False) -> dict:
     today = _today().isoformat()
-    # Build before the transaction. A narration failure must not take the
-    # logical artifact lock or the day's claim.
+    # Built before the transaction: the narrator calls a model, and the
+    # artifact lock must not wait for it.
     markdown = _narrate(build_digest())
     title = f"Daily digest {today}"
     logical = Path(config.DATA_DIR) / "artifacts" / "digests" / f"{today}-digest.md"

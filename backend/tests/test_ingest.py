@@ -221,3 +221,46 @@ def test_the_same_notes_pasted_twice_name_the_pending_proposals(client, fresh_db
         "SELECT 1 FROM notifications WHERE message LIKE '%ingested meeting notes%'"
     )
     assert len(notices) == 1
+
+
+def test_a_slash_prefix_does_not_carry_feedback_into_the_queue(client, fresh_db):
+    """Chat and capture treat "/remember fb: ..." as private feedback. Read
+    as an ordinary line here, it went to the team queue as a note."""
+    text = "/remember fb: sam - decided: talks over people\n- /capture fb: sam - todo: talk to him"
+    body = client.post("/api/ingest", json={"text": text}).json()
+    assert body["skipped_private"] == 2
+    assert body["proposals"] == [] and body["unclassified"] == []
+    assert fresh_db.query("SELECT 1 FROM pending_changes") == []
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "note: ",
+        "todo:",
+        "decided: ",
+        "waiting for: ",
+        "blocked ",
+        "/as bosun ",
+        "/remember note: ",
+        "\ufeff",
+    ],
+)
+def test_a_label_does_not_carry_feedback_into_the_queue(client, fresh_db, label):
+    """The first words name a command or a record type, so the rest of the
+    line was proposed to the whole team."""
+    body = client.post("/api/ingest", json={"text": f"{label}fb: sam - blocked by them?"}).json()
+    assert body["skipped_private"] == 1
+    assert body["proposals"] == [] and body["unclassified"] == []
+    assert fresh_db.query("SELECT 1 FROM pending_changes") == []
+
+
+def test_a_promise_in_pasted_notes_keeps_its_date(client, fresh_db):
+    """The due date drives every reminder, and capture reads it from the same
+    words. Left in the text, the promise is never chased."""
+    import json
+
+    client.post("/api/ingest", json={"text": "promised: the beta plan by 2027-01-15"})
+    row = fresh_db.query_one("SELECT payload FROM pending_changes")
+    payload = json.loads(row["payload"])
+    assert (payload["promise"], payload["due_date"]) == ("the beta plan", "2027-01-15")

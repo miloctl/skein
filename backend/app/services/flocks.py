@@ -25,14 +25,11 @@ from . import personas
 
 FLOCKS_DIR = config.STOCK_DIR / "flocks"
 
-# same charset as a persona slug: both name an agent head in chat, and
-# services/personas.py holds the matching pattern
+# a persona slug has this charset too (services/personas.py)
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 
-# A flock turn is one model call per member plus an optional synthesis. The
-# ceiling is a cost ceiling, not a layout one: 5 members is 5x the spend of a
-# normal turn on one message, and nothing else in the product multiplies spend
-# by a number the operator writes in a file.
+# A cost ceiling: one message pays for one model call per member, plus the
+# synthesis.
 MIN_MEMBERS = 2
 MAX_MEMBERS = 4
 SCHEMA_VERSION = 1
@@ -77,10 +74,8 @@ def _parse(path: Path, bench: set[str]) -> dict | None:
     slug = path.stem
     if not _SLUG.match(slug) or content_subject_refusal(slug):
         return None
-    # a flock slug that is also a persona slug would merge two heads in every
-    # by-name rollup: synthesis logs usage under the FLOCK slug (routes/
-    # chat.py::_log_usage), so the flock's spend would land on the persona's
-    # row in /api/usage, and the persona's trust score would answer for it
+    # The synthesis logs its usage under the flock slug (routes/chat.py), so a
+    # shared slug puts the flock's spend on the persona's row in /api/usage.
     if slug in bench:
         return None
     try:
@@ -161,8 +156,7 @@ def get_flock(slug: str) -> dict:
         if f:
             return f
         raise ValueError(f"no flock '{slug}' - available: {_roster()}")
-    # the rejected value is NOT echoed: an off-charset slug is arbitrary
-    # caller text, and CLAUDE.md holds that an error never reflects it back
+    # arbitrary caller text, so it is not echoed
     raise ValueError(f"that is not a flock slug - available: {_roster()}")
 
 
@@ -187,7 +181,7 @@ def validate_all() -> list[str]:
             if path.stem in bench:
                 errors.append(
                     f"{label}: {path.stem!r} is also a persona slug - rename the flock,"
-                    " or the two share one agent identity in usage and trust"
+                    " or the two share one agent identity in usage"
                 )
                 continue
             try:
@@ -252,19 +246,27 @@ def record_trace(
     """One flock turn, as the diamond view reads it. Called from the chat
     route's close path, which also runs on a cancelled stream - a turn the
     user stopped still produced spend, so it still owes a trace."""
-    return db.execute(
-        'INSERT INTO flock_traces (thread_id, "user", flock, members, synthesis, created_at)'
-        " VALUES (?, ?, ?, ?, ?, ?)"
-        " RETURNING id",
-        (
-            thread_id,
-            user,
-            flock,
-            json.dumps(members),
-            json.dumps(synthesis) if synthesis else None,
-            db.now(),
-        ),
-    )
+    with db.transaction():
+        # A flock holds no turn lease, so its chat can be deleted while the
+        # members answer. FOR SHARE makes a delete wait, and it then takes this
+        # row (chat_threads.delete_thread).
+        if not db.query_one(
+            "SELECT 1 FROM chat_threads WHERE id = ? AND owner = ? FOR SHARE", (thread_id, user)
+        ):
+            return 0
+        return db.execute(
+            'INSERT INTO flock_traces (thread_id, "user", flock, members, synthesis, created_at)'
+            " VALUES (?, ?, ?, ?, ?, ?)"
+            " RETURNING id",
+            (
+                thread_id,
+                user,
+                flock,
+                json.dumps(members),
+                json.dumps(synthesis) if synthesis else None,
+                db.now(),
+            ),
+        )
 
 
 def list_traces(owner: str, thread_id: str = "", flock: str = "", limit: int = 20) -> list[dict]:

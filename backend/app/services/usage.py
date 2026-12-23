@@ -28,8 +28,8 @@ def model_price(model_id: str) -> tuple[tuple[float, float] | None, str]:
 
     entry = config.MODELS.get(model_id)
     if entry and entry["price"] is not None:
-        # Field PRESENCE owns precedence. An explicit (0,0) normalizes to
-        # unknown and must not fall through to a nonzero global table price.
+        # An explicit (0, 0) means unknown and must not fall through to the
+        # global table.
         return _known(entry["price"]), "model_menu"
     if pair := _known(config.MODEL_PRICES.get(model_id)):
         return pair, config.MODEL_PRICES_SOURCE
@@ -71,9 +71,8 @@ def row_from_agent(agent, thread_id: str, agent_name: str = "chief-of-staff") ->
         output_t = int(usage.get("outputTokens", 0))
         if not (input_t or output_t):
             return None
-        # the AGENT's model, not the deployment default: a persona override
-        # runs a different model, and pricing its turns at the deployment
-        # model's rate misattributes and miscosts every overridden turn
+        # The agent's own model: a persona can run another model than the
+        # deployment's.
         model_id = config.MODEL_ID
         with contextlib.suppress(Exception):
             model_id = agent.model.get_config().get("model_id") or model_id
@@ -169,8 +168,6 @@ def assert_within_budget(agent: str) -> None:
     spend = spent_today(agent)
     if spend["tokens"] >= ceiling:
         raise BudgetSpent(
-            # simple past, never present perfect (STE 3.4): "has spent" is an
-            # auxiliary construction, and this string carries numbers
             f"{agent} spent {spend['tokens']:,} tokens today, at or over the"
             f" {ceiling:,} daily ceiling. The next run is tomorrow, in the team's time zone."
             " To raise the ceiling, set a larger SKEIN_AGENT_DAILY_TOKENS."
@@ -190,9 +187,9 @@ def record_chat_usage(
     trigger_message_id: int = 0,
     chat_agent_run_id: str = "",
 ) -> None:
-    # engagement_id is for turns with NO linkable thread (the agent runner).
-    # A chat turn leaves it 0 and attributes through the thread link, which
-    # stays retroactive on purpose - linking a thread bills its past turns.
+    # engagement_id is for turns with no chat thread (the agent runner). A chat
+    # turn leaves it 0 and attributes through its thread, so a later link bills
+    # its past turns.
     db.execute(
         "INSERT INTO usage_log (thread_id, agent_name, model_id, input_tokens,"
         " output_tokens, cycles, latency_ms, cost_usd, created_at, engagement_id,"
@@ -268,22 +265,16 @@ def engagement_costs(
 
     if not since:
         since = (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
-    # `t.engagement_id IS NULL` first, and not scope.visible_name: the join is
-    # LEFT, so an unlinked turn has no engagement row at all, and every tier
-    # test against a NULL side is false - the mask would file every unlinked
-    # turn under "other work" and lose the honest bucket the docstring names.
+    # NULL first, not scope.visible_name: every tier test on a NULL engagement
+    # is false, so that mask files an unlinked turn under "other work".
     frag, fp = scope.visible_filter(viewer or scope.NOBODY, "engagements", alias="e")
-    # COALESCE(u.engagement_id, t.engagement_id): a row's own attribution (the
-    # agent runner writes it - sole_delegation_engagement) wins over the
-    # thread link, and a chat turn with no row-level value keeps attributing
-    # through its thread, retroactive link included.
+    # A row's own attribution wins over its thread's link.
     return db.query(
         "SELECT CASE WHEN COALESCE(u.engagement_id, t.engagement_id) IS NULL THEN '(unlinked)'"  # noqa: S608 - scope.visible_filter emits only bound marks
         f" WHEN {frag} THEN e.name ELSE ? END AS engagement,"
-        # the id is masked with the name: beside "other work" it named the
-        # hidden engagement and its spend anyway. GROUP BY 1, 2 below folds
-        # every hidden engagement into ONE "other work" row, so their number
-        # and each one's spend do not show either.
+        # The id is masked with the name, and GROUP BY 1, 2 folds every hidden
+        # engagement into one row, so neither their number nor each one's spend
+        # shows.
         f" CASE WHEN {frag} THEN COALESCE(u.engagement_id, t.engagement_id) END AS engagement_id,"
         " COUNT(*) AS calls,"
         " SUM(u.input_tokens) AS input_tokens, SUM(u.output_tokens) AS output_tokens,"
@@ -293,7 +284,6 @@ def engagement_costs(
         " LEFT JOIN chat_threads t ON t.id = u.thread_id"
         " LEFT JOIN engagements e ON e.id = COALESCE(u.engagement_id, t.engagement_id)"
         " WHERE u.created_at >= ?"
-        # by the two output columns: the masked label and the masked id
         " GROUP BY 1, 2"
         " ORDER BY cost_usd DESC NULLS LAST",
         (*fp, scope.OTHER_WORK, *fp, since),

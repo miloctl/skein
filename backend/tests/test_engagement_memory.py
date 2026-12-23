@@ -44,6 +44,20 @@ def test_an_engagements_memory_reaches_its_own_chat_and_no_other(client, fresh_d
     assert "standups are asynchronous here" in browsing
 
 
+def test_another_engagements_memories_do_not_crowd_out_a_match(client, fresh_db):
+    """Search ranks memories before the engagement filter drops any. With the
+    page size as the search limit, one busy engagement fills every slot, and
+    an unlinked chat recalls nothing."""
+    atlas = client.post("/api/engagements", json={"name": "Atlas"}).json()
+    for i in range(3):
+        memory.remember(
+            f"vendor contract step {i}: vendor contract", actor="ava", engagement_id=atlas["id"]
+        )
+    team = memory.remember("the vendor contract renews in March", actor="ava")
+    found = memory.recall("vendor contract", limit=1, engagement_id=0)
+    assert [m["id"] for m in found] == [team["id"]]
+
+
 def test_a_memory_cannot_be_filed_against_an_engagement_you_cannot_read(client, fresh_db):
     from app.services import crews, engagements, users
 

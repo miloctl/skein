@@ -229,7 +229,9 @@ def test_concurrent_command_bridges_preserve_every_exchange(fresh_db, monkeypatc
 
     def append(index):
         barrier.wait(3)
-        session_log.log_exchange("command-session", f"question {index}", f"answer {index}")
+        session_log.log_exchange(
+            "command-session", "tester", f"question {index}", f"answer {index}"
+        )
 
     with ThreadPoolExecutor(max_workers=8) as workers:
         list(workers.map(append, range(8)))
@@ -238,14 +240,15 @@ def test_concurrent_command_bridges_preserve_every_exchange(fresh_db, monkeypatc
 
 
 def test_solo_model_session_has_one_acquisition_across_callers(fresh_db):
-    from app.services.chat_threads import finish_model_turn, start_model_turn
+    from app.services.chat_threads import claim_thread, finish_model_turn, start_model_turn
 
-    first = start_model_turn("same-session")
+    claim_thread("same-session", "tester")
+    first = start_model_turn("same-session", "tester")
     with pytest.raises(fresh_db.ResourceBusy):
-        start_model_turn("same-session")
+        start_model_turn("same-session", "tester")
     fresh_db.execute("UPDATE job_runs SET lease_until = '2000-01-01T00:00:00+00:00'")
-    second = start_model_turn("same-session")
+    second = start_model_turn("same-session", "tester")
     finish_model_turn("same-session", first)
     with pytest.raises(fresh_db.ResourceBusy):
-        start_model_turn("same-session")
+        start_model_turn("same-session", "tester")
     finish_model_turn("same-session", second)

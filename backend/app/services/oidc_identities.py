@@ -75,15 +75,13 @@ def resolve(issuer: str, subject: str, display_name: str) -> dict:
             "oidc_identity_bound",
             f"{human['name']}: OIDC identity bound",
         )
-        # the only sign a person joined was this ledger row. SKEIN_ADMINS
-        # names people; an IdP admin group cannot be enumerated here.
+        # Named administrators only: an IdP admin group cannot be listed here.
         from .. import config
         from .notifications import notify
         from .users import fold, list_users
 
-        # the roster's spelling, not SKEIN_ADMINS' (routes/deps.py matches
-        # the two case-insensitively): a notice addressed to "Casey" never
-        # reached the roster's casey
+        # The roster's spelling: a notice matches the exact name, and
+        # SKEIN_ADMINS can differ in case.
         roster = {fold(u["name"]): u["name"] for u in list_users()}
         for admin in sorted(config.ADMINS):
             if fold(admin) != fold(human["name"]):

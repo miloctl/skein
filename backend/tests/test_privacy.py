@@ -107,7 +107,46 @@ def test_fb_capture_routes_private_and_requires_strong_identity(client, fresh_db
     r = client.post("/api/capture", json={"text": f"fb: dana - {CANARY} two"}, headers=headers)
     assert r.status_code == 200
     assert r.json()["kind"] == "feedback"
+    # The preview calls a pasted line with the invisible mark private too.
+    r = client.post("/api/capture", json={"text": f"\ufefffb: dana - {CANARY}"}, headers=headers)
+    assert r.json()["kind"] == "feedback"
     assert fresh_db.query("SELECT * FROM notes") == []
+
+
+def test_a_labelled_fb_line_is_refused_and_not_filed_for_the_team(client, fresh_db):
+    """capture_body removes the label, so the private line became a team note."""
+    headers = _write_private(client, fresh_db)
+    # \ufeff is the invisible mark that a paste can carry. \u4f1a\u8bae is a word
+    # with no space after it, as Chinese is written. The last four are the
+    # letters that re.I counts as ASCII letters.
+    for prefix in (
+        "note: ",
+        "todo: ",
+        "- ",
+        "1. ",
+        "blocked ",
+        "note: \ufeff",
+        "(",
+        "\u4f1a\u8bae",
+        "\u0130",
+        "\u0131",
+        "\u017f",
+        "\u212a",
+    ):
+        text = f"{prefix}fb: dana - {CANARY}"
+        r = client.post("/api/capture", json={"text": text}, headers=headers)
+        assert r.status_code == 400
+        assert r.json()["detail"] == "feedback format: fb: <person> - <note>"
+    assert fresh_db.query("SELECT id FROM notes") == []
+    assert fresh_db.query("SELECT id FROM tasks") == []
+
+
+def test_a_refused_command_keeps_wrapped_feedback_out_of_the_transcript(client, fresh_db):
+    """The refusal logs what was typed, and an unknown slug is still in it."""
+    for text in (f"/as nosuch note: fb: dana - {CANARY}", f"/flock nosuch fb: dana - {CANARY}"):
+        r = client.post("/api/chat", json={"thread_id": "t-wrap", "message": text})
+        assert "cannot pass through an agent" in r.text
+    assert fresh_db.query("SELECT 1 FROM chat_messages") == []
 
 
 def test_fb_capture_refuses_agents(fresh_db):
@@ -293,6 +332,20 @@ def test_brief_pulls_are_bounded(client, fresh_db, monkeypatch):
     # the note budget is a different bucket
     note = {"person": "dana", "body": "prep"}
     assert client.post("/api/private/notes", json=note, headers=headers).status_code == 200
+
+
+def test_a_first_note_that_rolls_back_does_not_break_the_next_one(fresh_db):
+    """The first note creates its tables in the caller's transaction. Marked
+    ready before that commits, every later note fails until a restart."""
+    import pytest
+
+    from app.services import private_notes
+
+    with pytest.raises(RuntimeError, match="request failed"), fresh_db.transaction():
+        private_notes.add_note("ava", "dana", "first")
+        raise RuntimeError("request failed")
+    private_notes.add_note("ava", "dana", "second")
+    assert [n["body"] for n in private_notes.list_notes("ava")] == ["second"]
 
 
 def test_brief_window_is_bounded(client, fresh_db):

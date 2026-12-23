@@ -70,8 +70,9 @@ def test_team_notifications_visible_in_inbox(client):
     from app.services import notifications
 
     notifications.notify("team", "ship recap here", tier="immediate")
-    inbox = client.get("/api/notifications").json()
-    assert any("ship recap" in n["message"] for n in inbox)
+    for unread_only in ("true", "false"):
+        inbox = client.get("/api/notifications", params={"unread_only": unread_only}).json()
+        assert any("ship recap" in n["message"] for n in inbox), unread_only
 
 
 def test_notification_records_its_policy_source(fresh_db):
@@ -466,6 +467,31 @@ def test_blocker_resolution_notification_has_one_task_source(fresh_db):
         )
         == []
     )
+
+
+def test_a_notice_about_a_deleted_row_is_not_listed_under_a_policy(fresh_db):
+    """The saved message can quote the row, and no rule can classify a row
+    that is gone."""
+    from app.services import collab, notifications, scope, users
+
+    users.ensure_user("mira")
+    note = collab.save_note("Vendor", "body", author="ava", actor="ava")["id"]
+    notifications.notify(
+        "mira", lambda _row: "The Vendor note moved.", source_entity="note", source_id=note
+    )
+
+    def listed():
+        return notifications.list_notifications_filtered(
+            "mira",
+            True,
+            lambda *_args: True,
+            allow_unclassified=True,
+            viewer=scope.Viewer("mira", True),
+        )
+
+    assert [row["message"] for row in listed()] == ["The Vendor note moved."]
+    collab.delete_note(note, actor="ava")
+    assert listed() == []
 
 
 def test_denied_rows_cannot_starve_a_permitted_notification(fresh_db):

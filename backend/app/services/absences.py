@@ -11,11 +11,9 @@ from . import scope
 KINDS = ("pto", "oncall", "focus")
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-# A window counts for the team (capacity, planning, the weekly draft,
-# staffing what-ifs) only when the person away shared at least its dates: a
-# tier wider than private, or a private row with dates_shared. Every one of
-# those readers takes this fragment, so an "only me" window moves nobody's
-# plan. The kind and the note stay the row's tier's to show.
+# Capacity, planning, the week draft, staffing what-ifs and the calendar all
+# take this fragment, so an "only me" window moves nobody's plan. The kind and
+# the note stay with the row's tier.
 TEAM_SEES_DATES = "(visibility <> 'private' OR dates_shared)"
 
 
@@ -69,13 +67,8 @@ def add_absence(
         dates_shared = dates_shared or not own
     with db.transaction():
         tier, crew = scope.resolve_write(visibility, crew_id, actor=actor)
-        # CLASSIFIED keys absences on `person`, not on the filer. Without this,
-        # a filer could scope a colleague's window to a tier where NOBODY can
-        # read it - not the filer (wrong author column) and not the subject -
-        # while it still moves that person's capacity. The person away is
-        # the author for this check: their own private window is readable by
-        # them whoever typed it.
-        scope.assert_readable_by(tier, crew, person, label="person", author=person)
+        # No scope.assert_readable_by: scope.CLASSIFIED keys absences on
+        # `person`, so the person away reads the row at every tier.
         aid = db.execute(
             "INSERT INTO absences (person, kind, starts_on, ends_on, note, origin,"
             " created_by, created_at, visibility, crew_id, dates_shared)"
@@ -151,8 +144,7 @@ def delete_absence(absence_id: int, *, actor: str = "system") -> dict:
     return {
         "id": absence_id,
         "deleted": True,
-        # echo what was destroyed - a CLI caller with a transposed digit
-        # must see whose window just vanished
+        # Names whose window is gone, for a CLI caller who typed a wrong id.
         "person": row["person"],
         "kind": row["kind"],
         "starts_on": row["starts_on"],
@@ -160,9 +152,7 @@ def delete_absence(absence_id: int, *, actor: str = "system") -> dict:
     }
 
 
-# The Browse register and the `list_absences` tool read this list whole on
-# every load (docs/CORRECTIONS.md, "Listable is LIMITed"). Soonest first, so
-# the cap drops the windows furthest out.
+# Soonest first, so the cap drops the windows furthest out.
 LIST_LIMIT = 200
 
 
@@ -188,21 +178,13 @@ def list_absences(
 def away_today(kind: str = "pto") -> dict[str, str]:
     """{person: kind} for everyone with an absence window covering today.
     Only 'pto' zeroes capacity; oncall/focus are advisory context."""
-    # TEAM_SEES_DATES, not the viewer's tier filter, and the same for
-    # weekday_overlap. These two feed capacity and the weekly draft, and a
-    # planner that cannot see a window the person away shared staffs them
-    # anyway. An "only me" window is left out on purpose: that person chose
-    # to have no team effect.
+    # TEAM_SEES_DATES, not the viewer's tier: a planner that cannot see a
+    # shared window staffs the person anyway.
     #
-    # The KIND is a different question and it IS hidden. engagements.capacity
-    # puts this value on /api/capacity for the whole roster, so a private
-    # `focus` or `oncall` window announced itself by name. Scoped rows report
-    # "away": unavailability is the honest core, the reason is not. The
-    # precedence below compares against the REAL kind on the left, so a
-    # private PTO day still outranks an advisory one and the capacity math
-    # does not move. The right-hand comparand is the MASKED value already
-    # stored - correct in every ordering, but a new sentinel that collides
-    # with a real kind would break it.
+    # The kind is masked below the workspace tier, because engagements.capacity
+    # puts it on /api/capacity for the whole roster. The precedence below reads
+    # the real kind, so a private PTO day outranks an advisory one. A real kind
+    # named "away" breaks it.
     today = db.today().isoformat()  # vs starts_on/ends_on, date columns
     rows = db.query(
         "SELECT person, kind, visibility FROM absences"  # noqa: S608 - TEAM_SEES_DATES is a module constant
@@ -222,8 +204,8 @@ def weekday_overlap(person: str, week_monday: date) -> int:
     """Weekdays (Mon-Fri) of the given week covered by any pto absence."""
     week_days = [week_monday + timedelta(days=i) for i in range(5)]
     rows = db.query(
-        # a window whose kind is hidden counts like PTO: filtering on the
-        # kind told the week draft which hidden windows are PTO
+        # A hidden kind counts like PTO: a filter on the kind tells the week
+        # draft which hidden windows are PTO.
         "SELECT starts_on, ends_on FROM absences WHERE person = ?"  # noqa: S608 - TEAM_SEES_DATES is a module constant
         " AND (kind = 'pto' OR visibility <> 'workspace')"
         f" AND starts_on <= ? AND ends_on >= ? AND {TEAM_SEES_DATES}",

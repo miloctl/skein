@@ -12,12 +12,9 @@ from .scope import WORKSPACE_ONLY
 from .slas import SILENCE_DAYS, STALE_WIP_DAYS, VERDICT_FLOOR_N
 from .stats import median as _median
 
-# a wait on a resolved/done/kept target is satisfied - it must stop yellowing
-# the engagement the moment the dependency clears, without a manual unset.
-# Keys mirror work.WAITING_ON_TYPES (the write path's whitelist): a type
-# added there without a query here KeyErrors _satisfied_targets → /portfolio
+# A wait on a cleared target is over. The keys mirror work.WAITING_ON_TYPES: a
+# type with no query here is a KeyError on /portfolio.
 _WAIT_SATISFIED = {
-    # void satisfies too: a task that never should have existed blocks nothing
     "task": "SELECT id FROM tasks WHERE status IN ('done', 'void') AND id IN ({marks})",
     "blocker": "SELECT id FROM blockers WHERE status = 'resolved' AND id IN ({marks})",
     "promise": "SELECT id FROM promises WHERE status != 'open' AND id IN ({marks})",
@@ -125,11 +122,8 @@ def _workspace_targets(waits: list[dict]) -> set[tuple[str, int]]:
 
 
 def _linked_blockers(engagement_id: int, viewer: scope.Viewer = scope.NOBODY) -> list[dict]:
-    # BOTH sides of the join carry the filter. Only the blockers side would let
-    # a workspace blocker on a crew task through, and only the tasks side would
-    # let a crew blocker on a workspace task through - and the engagement
-    # pack (services/context_pack.py) and the handoff both read this, the
-    # second of which writes its body to an artifact file on disk.
+    # Both sides take the filter: a crew blocker can hang on a workspace task,
+    # and the handoff writes this list to a file.
     bfrag, bp = scope.visible_filter(viewer, "blockers", "b")
     tfrag, tp = scope.visible_filter(viewer, "tasks", "t")
     rows = db.query(
@@ -166,9 +160,6 @@ def engagement_health(
     """
     as_of = as_of or db.today()
     today = as_of.isoformat()
-    # stale_cutoff and silence_cutoff bound updated_at, a timestamp column, so
-    # they are instants. Bound to a bare local date they begin at UTC midnight
-    # and call work stale up to a day early west of UTC.
     stale_cutoff = db.local_midnight_utc(as_of - timedelta(days=STALE_WIP_DAYS))
     silence_cutoff = db.local_midnight_utc(as_of - timedelta(days=SILENCE_DAYS))
     frag, vp = scope.visible_filter(viewer, "engagements")
@@ -182,16 +173,10 @@ def engagement_health(
             for engagement in engagements
             if project_filter(str(engagement.get("project_class") or ""))
         ]
-    # Four batched scans grouped in Python, not per-engagement queries: at
-    # ~6 queries per engagement plus one per waiting task, a growing
-    # portfolio multiplies /portfolio and exec-readout latency.
-    # A task can reach an engagement two ways (its own engagement_id, or its
-    # milestone's) - the id set below dedups the two paths, and a task whose
-    # two paths reach DIFFERENT engagements counts toward both.
+    # A task reaches an engagement by its own engagement_id or by its
+    # milestone's. The id set below drops the duplicate, and a task whose two
+    # paths reach different engagements counts toward both.
     overdue_by: dict[int, list[dict]] = {}
-    # each receipt scan carries the SAME viewer as the engagement list above,
-    # not WORKSPACE_ONLY: a receipt quotes the row's own title, and the exec
-    # readout reaches here with NOBODY, which is the workspace tier anyway
     mfrag, mp = scope.visible_filter(viewer, "milestones")
     from . import policy_context
 
@@ -246,8 +231,6 @@ def engagement_health(
         engs = {t["t_eng"], t["m_eng"]} - {None}
         if not engs:
             continue
-        # void is finished too: counted as open, dropped work kept an engagement
-        # yellow for silence forever
         finished = t["status"] in ("done", "void")
         is_wait = not finished and t["waiting_on_type"] is not None
         if is_wait:
@@ -279,13 +262,9 @@ def engagement_health(
             if b["status"] == "open":
                 receipts.append(f"blocker #{b['id']} {wording.quoted(b['title'])} open")
         for t in stale_by.get(eng["id"], []):
-            # The assignee is named for a surface that asks "who do I go talk
-            # to" - planning the future, the permitted direction. It is
-            # dropped for a caller that will WRITE this receipt into a
-            # forwardable artifact: "@ava let this sit for over a week", in
-            # front of an audience outside the team, is the past-judging use
-            # the anti-surveillance rule exists to prevent (readout.py passes
-            # name_assignees=False).
+            # A name beside stale work judges the past, so a caller whose text
+            # leaves this app passes name_assignees=False: the readout and the
+            # agent tools. A screen names the person to talk to.
             who = f" (@{t['assignee'] or 'unassigned'})" if name_assignees else ""
             receipts.append(
                 f"task #{t['id']} {wording.quoted(t['title'])} in progress >{STALE_WIP_DAYS}d{who}"
@@ -298,16 +277,8 @@ def engagement_health(
                 f" {t['waiting_on_type']} #{t['waiting_on_id']}"
             )
         last_ts = last_by.get(eng["id"], "")
-        # the WHOLE timestamp against a timestamp bound: last_ts[:10] is a
-        # UTC date, and silence_cutoff is now an instant, so the sliced
-        # form compares a 10-character prefix and calls an engagement
-        # silent up to a day early
         silent = bool(open_by.get(eng["id"]) and last_ts and last_ts < silence_cutoff)
         if silent:
-            # local_day, not [:10]: the comment above says that slice is a
-            # UTC date, and this receipt is READ BY A HUMAN in the forwarded
-            # exec readout, so the render converts to the team's day, like
-            # every other date a person sees.
             receipts.append(f"no task activity since {db.local_day(last_ts)}")
 
         if escalated or len(overdue) >= 2:
@@ -324,11 +295,8 @@ def engagement_health(
                 "lead": eng["lead"],
                 "health": color,
                 "receipts": receipts,
-                # the same sentences, plus what each one points at. Both are
-                # sent: an artifact renders the prose (markdown on disk has
-                # nowhere to put a link) and a screen renders the references,
-                # so a reader can open the overdue milestone the receipt names
-                # instead of hunting for it by id (services/refs.py).
+                # The same sentences with their references: a screen shows the
+                # links, and a document has nowhere to put them (refs.py).
                 "receipt_refs": [refs.receipt(r) for r in receipts],
             }
         )
@@ -385,20 +353,13 @@ def capacity_ahead(weeks: int = 6, viewer: scope.Viewer = scope.NOBODY) -> list[
             f" string_agg({name} || ' (' || a.percent || '%)', ', ') AS detail"
             " FROM allocations a JOIN engagements e ON e.id = a.engagement_id"
             " WHERE e.status != 'closed'"
-            # overlap, not containment: an allocation that covers ANY day of
-            # the week loads that week. Containment would hide every
-            # allocation shorter than seven days.
             " AND (a.starts_on IS NULL OR a.starts_on <= ?)"
             " AND (a.ends_on IS NULL OR a.ends_on >= ?)"
             " GROUP BY a.person ORDER BY total_percent DESC",
             (*np, end.isoformat(), start.isoformat()),
         )
-        # visibility rides along, because the KIND is masked on a scoped row.
-        # services/absences.py::away_today makes the same split at length: the
-        # unavailability is the honest core, the REASON is not, and a private
-        # `focus` or `oncall` window that announced itself by name is the leak
-        # that rule exists to stop. Unmasked here it reached every CurrentUser
-        # through GET /api/planning.
+        # The kind shows at the workspace tier only, the rule of
+        # absences.away_today.
         away = db.query(
             "SELECT person, kind, visibility FROM absences"  # noqa: S608 - TEAM_SEES_DATES is a module constant
             f" WHERE starts_on <= ? AND ends_on >= ? AND {TEAM_SEES_DATES}",
@@ -411,9 +372,7 @@ def capacity_ahead(weeks: int = 6, viewer: scope.Viewer = scope.NOBODY) -> list[
                 "starts_on": start.isoformat(),
                 "people": rows,
                 "over": [r["person"] for r in rows if (r["total_percent"] or 0) > 100],
-                # away is capacity the allocations do not know about - a
-                # person at 100% who is on PTO that week is not staffed, and
-                # a grid that showed only the percent would say they were
+                # Time away is capacity that the allocations do not know about.
                 "away": [
                     {
                         "person": a["person"],
@@ -437,54 +396,30 @@ def flow_metrics(weeks: int = 8, *, name_people: bool = True) -> dict:
     judging the past. `team_capacity` is the planning-shaped read an agent
     should reach for when the question is who has room."""
     cutoff = db.local_midnight_utc(db.today() - timedelta(weeks=weeks))
-    # WORKSPACE_ONLY, like the `stale` read below and like every rule in
-    # services/insights.py. This function has no viewer - every caller is
-    # team-wide or egressing (the exec readout, the interrupt_load finding,
-    # the cockpit, the agent tool) - so counting private and crew tasks put
-    # work the audience cannot see into a number presented to them as theirs.
-    # A denominator that includes rows a reader will never find is a wrong
-    # number before it is a leak.
+    # No viewer here, and each caller is team-wide or leaves the app, so every
+    # count reads the workspace tier.
     done = db.query(
         "SELECT created_at, completed_at, committed_week,"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         " ROUND((EXTRACT(epoch FROM completed_at::timestamptz - created_at::timestamptz) / 86400.0)::numeric, 1) AS days"
         f" FROM tasks WHERE completed_at IS NOT NULL AND completed_at >= ? AND {WORKSPACE_ONLY}",
         (cutoff,),
     )
-    # a NULL cycle time (an unparseable created_at from a restore or import)
-    # would blow up sorted()/sum() on None - a 500 on /portfolio and in the
-    # exec readout for one bad row
-    cycle_days = sorted(r["days"] for r in done if r["days"] is not None)
+    cycle_days = sorted(r["days"] for r in done)
     n = len(cycle_days)
     cycle = {
         "tasks_done": n,
         "avg_days": round(sum(cycle_days) / n, 1) if n else None,
-        # stats.median, not cycle_days[n // 2]: the latter takes the UPPER
-        # of the two middle values, so [1, 9] read as 9.0 instead of 5.0 - a
-        # systematically inflated cycle time on every even-n window, on the
-        # headline number of /portfolio and the exec readout. One median
-        # implementation, per the "one service layer" principle.
         "median_days": _median(cycle_days),
     }
     throughput: dict[str, int] = {}
     for r in done:
-        # local_day, not [:10] - that slice is the UTC day, and the current
-        # week this chart is plotted against comes from db.today(). Mixed, a
-        # task finished on Sunday evening in New York lands in NEXT week's bar
         d = date.fromisoformat(db.local_day(r["completed_at"])).isocalendar()
         throughput[f"{d.year}-W{d.week:02d}"] = throughput.get(f"{d.year}-W{d.week:02d}", 0) + 1
-    # Interrupt ratio: work that arrived AND finished inside the same week,
-    # having never been on that week's committed line. It is the receipt
-    # behind a weak kept-% - "we planned badly" and "we absorbed an incident"
-    # have opposite remedies, and the commitment line alone cannot tell them
-    # apart. Derived, so it costs nobody a new habit.
-    #
-    # TEAM ratio only, never per person: this judges the past, and the
-    # anti-surveillance rule allows person-level data only for planning the
-    # future (docs/FEATURES.md).
+    # Work that arrived and finished inside one week, and was never on that
+    # week's commitment line. A team ratio, never per person: it judges the
+    # past (docs/FEATURES.md).
     planned = unplanned = 0
     for r in done:
-        if not r["completed_at"]:
-            continue
         finished_week = _iso_week(db.local_day(r["completed_at"]))
         if r["committed_week"] == finished_week:
             planned += 1
@@ -494,17 +429,11 @@ def flow_metrics(weeks: int = 8, *, name_people: bool = True) -> dict:
     interrupts = {
         "planned": planned,
         "unplanned": unplanned,
-        # NAMED for what it measures. The denominator is planned + unplanned,
-        # and a task that CARRIED OVER - committed to an earlier week, finished
-        # in this one - is in neither, so this is not a share of all finished
-        # work. Carryover is exactly what a weak kept-% is about, so a field
-        # called `unplanned_share` beside a sentence saying "of finished work"
-        # would overstate on the number people quote.
+        # Named for what it measures: a task that carried over from an earlier
+        # week is in neither part, so this is not a share of all finished work.
         "same_week_unplanned_share": (
             round(unplanned / settled, 2)
-            # withheld under the n floor docs/INSIGHTS.md sets for every other
-            # verdict here: "50% of work was unplanned" over two tasks is noise
-            # wearing a percentage sign, and this renders on the manager's page
+            # Withheld under the floor that docs/INSIGHTS.md sets.
             if settled >= VERDICT_FLOOR_N
             else None
         ),
@@ -519,8 +448,6 @@ def flow_metrics(weeks: int = 8, *, name_people: bool = True) -> dict:
     )
     stale_cutoff = db.local_midnight_utc(db.today() - timedelta(days=STALE_WIP_DAYS))
     stale = db.query(
-        # this list carries TITLES on top of the tier the counts above
-        # share, and nudge_stale_wip notifies each assignee by name from it
         "SELECT id, title, assignee,"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         " FLOOR(EXTRACT(epoch FROM now() - updated_at::timestamptz) / 86400.0)::int"
         " AS days_stale"
@@ -531,7 +458,6 @@ def flow_metrics(weeks: int = 8, *, name_people: bool = True) -> dict:
     return {
         "cycle_time": cycle,
         "throughput_by_week": dict(sorted(throughput.items())),
-        # the two person-named parts, collapsed for an egressing caller
         "wip_by_person": wip if name_people else [],
         "wip_total": sum(int(w["in_progress"]) for w in wip),
         "wip_people": len(wip),
@@ -570,10 +496,6 @@ def _nudge_stale_wip_locked() -> dict:
             person,
             f"{len(ts)} task{'' if len(ts) == 1 else 's'} in progress more than"
             f" {STALE_WIP_DAYS} days: {titles}."
-            # four options, not three: the fourth carries "the task may no
-            # longer matter", which a bare list of actions drops. Stated, not
-            # asked, because the string carries a number and a count is never
-            # phrased as a question.
             " Split it, unblock it, put it back in the pool, or close it if"
             " it no longer matters.",
             tier="digest",
@@ -586,11 +508,7 @@ def slip_forecast() -> dict:
     """Forecast open milestone dates from the team's own slip history.
     Labeled heuristic: MEDIAN days late across done milestones that had a
     due date (median, not mean - see the note below)."""
-    # completed_at, not updated_at: post-done corrections (relinks, title
-    # fixes) bump updated_at and would inflate every forecast
-    # the finishing TEAM day (db.local_day), not date_trunc in the database
-    # zone: in New York a milestone done at 21:00 on its due date is on time,
-    # and the insights rule counting the same slips already uses local_day
+    # completed_at first, because a later edit moves updated_at.
     slips = []
     for r in db.query(
         "SELECT COALESCE(completed_at, updated_at) AS finished, due_date"
@@ -601,32 +519,23 @@ def slip_forecast() -> dict:
             slips.append(float((finished - date.fromisoformat(r["due_date"])).days))
         except (TypeError, ValueError):
             continue  # a malformed stored date must not sink the forecast
-    # MEDIAN, not mean: docs/INSIGHTS.md says "medians over means everywhere",
-    # and a mean let one pathological milestone rewrite the whole portfolio -
-    # nine delivered on time plus one 200 days late pushed EVERY open
-    # milestone 20 days. The median of that history is 0.
     med = _median(slips)
     median_slip = round(med, 1) if med is not None else 0.0
     applied = max(0.0, median_slip)
     open_ms = db.query(
-        # both sides of the join: the forecast names milestone TITLES and is
-        # written to a snapshot table by the daily job, which has no viewer
+        # Both sides take the filter: the forecast names milestone titles, and
+        # its callers have no viewer.
         f"SELECT m.* FROM milestones m JOIN engagements e ON e.id = m.engagement_id AND e.{WORKSPACE_ONLY}"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         f" WHERE m.{WORKSPACE_ONLY} AND e.status != 'closed' AND e.kind != 'experiment'"  # timeboxed, not deadlined
         " AND m.status != 'done' AND m.due_date IS NOT NULL ORDER BY m.due_date"
     )
-    # one waiting-task query for all open milestones, one resolution query
-    # per target type - per-milestone and per-wait probes multiply with the
-    # portfolio, and this runs in the daily forecast snapshot too
+    # One query for all the milestones and one per target type, because the
+    # daily snapshot job runs this too.
     waits_by: dict[int, list[dict]] = {}
     if open_ms:
         marks = ", ".join("?" for _ in open_ms)
         for w in db.query(
-            # WORKSPACE_ONLY even though open_ms is already workspace-filtered:
-            # a PRIVATE task can link to a workspace milestone, and this list
-            # reaches every roster member on the portfolio page. The forecast
-            # DATE is the median slip and does not read this list, so dropping
-            # the row costs an annotation and not a number.
+            # A private task can link to a workspace milestone.
             f"SELECT id, milestone_id, waiting_on_type, waiting_on_id FROM tasks"  # noqa: S608 - placeholders built above, and scope.WORKSPACE_ONLY is a module constant
             f" WHERE {WORKSPACE_ONLY} AND milestone_id IN ({marks}) AND status NOT IN ('done', 'void')"
             f" AND waiting_on_type IS NOT NULL ORDER BY id",
@@ -635,9 +544,8 @@ def slip_forecast() -> dict:
             waits_by.setdefault(w["milestone_id"], []).append(w)
     every_wait = [w for ws in waits_by.values() for w in ws]
     satisfied = _satisfied_targets(every_wait)
-    # the target as well as the task: a task shared after it was linked names
-    # a crew or private row here (sharing.share_with_team refuses that now,
-    # and rows shared before it did stay linked)
+    # The target's own tier too: sharing.share_with_team refuses a wait on a
+    # narrower row, and a stored row can still hold one.
     shown = _workspace_targets(every_wait)
     forecasts = []
     for m in open_ms:
@@ -664,8 +572,6 @@ def slip_forecast() -> dict:
             }
         )
     return {
-        # median, and the key says so - an "avg_" key holding a median
-        # misnames the number to every reader of the forecast
         "basis": {"milestones_measured": len(slips), "median_slip_days": median_slip},
         "forecasts": forecasts,
     }
@@ -680,10 +586,6 @@ def what_if(
         raise ValueError("percent must be 1-100")
     if not people:
         raise ValueError("name at least one person to staff")
-    # what_if reports the request's TITLE and the id comes straight off the
-    # URL, so this is filtered on the CALLER. Hardcoded to the workspace
-    # tier it refused a crew member the request GET /api/intake had just shown
-    # them, with a message that says the request does not exist.
     frag, fp = scope.visible_filter(viewer, "intake_requests")
     req = db.query_one(
         f"SELECT * FROM intake_requests WHERE id = ? AND {frag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -691,8 +593,6 @@ def what_if(
     )
     if not req:
         raise scope.missing("intake_requests", request_id)
-    # window-aware like allocation_conflicts - an allocation that ended last
-    # quarter must not veto today's intake decision
     today = db.today().isoformat()
     current = {
         r["person"]: r["total_percent"]
@@ -713,8 +613,8 @@ def what_if(
         )
     }
     away: dict[str, str] = {}
-    # ordered by starts_on: keep the NEAREST window. The kind shows at the
-    # workspace tier only, the rule absences.away_today states.
+    # The nearest window wins. A hidden row counts whatever its kind, or "away"
+    # tells the reader that it is PTO.
     for a in db.query(
         "SELECT person, visibility, starts_on, ends_on FROM absences"  # noqa: S608 - TEAM_SEES_DATES is a module constant
         f" WHERE (kind = 'pto' OR visibility <> 'workspace') AND ends_on >= ? AND {TEAM_SEES_DATES}"

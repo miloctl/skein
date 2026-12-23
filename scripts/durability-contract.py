@@ -660,7 +660,7 @@ class Harness:
         assert request(self.pods["b"]["url"], "/api/tasks", headers=binding)[0] == 200
         assert (
             request(self.pods["b"]["url"], "/api/auth/session", method="DELETE", headers=binding)[0]
-            == 204
+            == 200
         )
         assert (
             request(

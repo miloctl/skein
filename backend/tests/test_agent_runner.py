@@ -399,9 +399,11 @@ def test_a_second_concurrent_turn_for_one_agent_refuses(fresh_db, monkeypatch):
 
 def test_timeout_keeps_the_turn_lock_until_the_abandoned_thread_ends(fresh_db, monkeypatch):
     """Releasing at the wall clock let a re-pended wake run a second turn
-    concurrently with the abandoned one - the lock's whole purpose."""
+    concurrently with the abandoned one - the lock's whole purpose. The
+    abandoned thread also records its own spend: nobody else can."""
     import threading
     import time
+    from types import SimpleNamespace
 
     _delegated("research-agent")
     monkeypatch.setattr(config, "AGENT_RUNNER", [])
@@ -414,6 +416,12 @@ def test_timeout_keeps_the_turn_lock_until_the_abandoned_thread_ends(fresh_db, m
             gate.wait(5)
             return "late"
 
+        turn.model = None
+        turn.event_loop_metrics = SimpleNamespace(
+            accumulated_usage={"inputTokens": 40, "outputTokens": 2},
+            accumulated_metrics={},
+            cycle_count=1,
+        )
         return turn
 
     monkeypatch.setattr("app.agents.team_agent.build_agent", _fake_build)
@@ -437,6 +445,7 @@ def test_timeout_keeps_the_turn_lock_until_the_abandoned_thread_ends(fresh_db, m
     while held() and time.monotonic() < deadline:
         time.sleep(0.01)
     assert not held()
+    assert usage.spent_today("research-agent")["tokens"] == 42
 
 
 def test_a_pause_from_another_process_cancels_a_running_turn(fresh_db, monkeypatch):
@@ -684,6 +693,37 @@ def test_the_identity_is_restored_after_a_failure(fresh_db, monkeypatch):
     assert agent_identity() == before
 
 
+def test_a_finished_run_leaves_no_receipt_box_on_its_thread(fresh_db, monkeypatch):
+    """The scheduler reuses the thread, so an open box collects the gate
+    writes of the next job."""
+    from app.agents import receipts
+
+    _delegated("research-agent")
+    monkeypatch.setattr(config, "AGENT_RUNNER", ["research-agent"])
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(
+        "app.agents.team_agent.build_agent", lambda *_a, **_k: lambda _msg, **_kw: "ok"
+    )
+    assert agent_runner.run_one("research-agent")["ran"] is True
+    receipts.record("wrote", "note")
+    assert receipts.drain() == []
+
+
+def test_a_daily_run_session_cannot_be_typed_in_chat(fresh_db, monkeypatch):
+    """A caller who claims the id restores the agent's unattended conversation."""
+    from app.services import chat_threads
+
+    _delegated("research-agent")
+    monkeypatch.setattr(config, "AGENT_RUNNER", ["research-agent"])
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(
+        "app.agents.team_agent.build_agent", lambda *_a, **_k: lambda _msg, **_kw: "ok"
+    )
+    thread = agent_runner.run_one("research-agent")["thread"]
+    with pytest.raises(ValueError, match="invalid thread id"):
+        chat_threads.claim_thread(thread, "mallory")
+
+
 def test_the_wake_prompt_does_not_ask_for_new_work(fresh_db):
     """An open-ended prompt is how an unwatched agent invents a project
     nobody asked for. The turn resumes work it already holds."""
@@ -787,6 +827,27 @@ def test_a_missed_check_in_nags_the_sponsor_once_per_date(fresh_db, monkeypatch)
     )
     assert len(sent) == 1
     assert "2020-01-01" in sent[0]["message"]
+
+    delegation.delegate_task(
+        task["id"],
+        agent="research-agent",
+        sponsor="tester",
+        check_in_at="2020-02-02",
+        actor="tester",
+    )
+    assert agent_runner.sweep()["swept"] == 1
+
+
+def test_a_cut_note_in_a_nag_shows_that_it_is_cut(fresh_db, monkeypatch, aged_delegation):
+    """The sponsor reads a cut note with no mark as the whole note."""
+    task_id = _delegated("research-agent")
+    monkeypatch.setattr(config, "AGENT_RUNNER", ["research-agent"])
+    delegation.claim_task(task_id, actor="research-agent")
+    delegation.report_progress(task_id, "v" * 130, actor="research-agent")
+    db.execute("UPDATE task_worklog SET created_at = '2000-01-01T00:00:00+00:00'")
+    assert agent_runner.sweep()["swept"] == 1
+    note = db.query_one("SELECT message FROM notifications WHERE message LIKE '%Last note%'")
+    assert note and note["message"].endswith("v" * 120 + "\u2026")
 
 
 def test_a_fresh_delegation_is_not_quiet(fresh_db, monkeypatch):
@@ -966,6 +1027,9 @@ def test_a_hanging_turn_is_abandoned_not_awaited_forever(fresh_db, monkeypatch):
         assert time.monotonic() - started < 10
         assert out["ran"] is False
         assert "abandoned" in out["reason"]
+
+        # the day's claim stays taken: the abandoned turn already spent tokens
+        assert "already ran" in agent_runner.run_one("research-agent")["reason"]
 
         # the thread is still alive, which is what "abandoned" MEANS - a
         # future join() with no timeout would make this vanish and the test

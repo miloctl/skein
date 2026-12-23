@@ -1,9 +1,8 @@
 """Shared review gate for ALL mutating agent tools, now authority-aware.
 
 Per (agent, entity) the authority matrix grants: autonomous (direct write),
-notify (direct write + team notification), review (proposal when
-SKEIN_AGENT_REVIEW=1, direct otherwise - the pre-matrix behavior), or
-forbidden (always refused). An expired elevated grant always returns to review.
+notify (direct write + team notification), review (proposal, or a direct write
+when SKEIN_AGENT_REVIEW=0), or forbidden (always refused). An expired elevated grant always returns to review.
 Default is review - agents earn autonomy through approved proposals, they don't
 start with it.
 
@@ -40,8 +39,10 @@ from ..services.delegation import authority_status
 
 # irreversible verbs ALWAYS go through the review inbox, even with
 # SKEIN_AGENT_REVIEW off - a prompt-injected agent must never hard-delete
-# the knowledge base or its own steering evidence without a human verdict
-# (edits stay reversible + old->new logged, so they follow the normal flag).
+# the knowledge base or its own steering evidence without a human verdict.
+# Edits follow the normal flag, and a note edit is NOT reversible: it
+# overwrites the text, and the ledger keeps the field names only
+# (services/collab.py::update_note). Only a document keeps its revisions.
 # `absence` is a create, not an irreversible verb: it is here because
 # docs/FEATURES.md promises an agent-filed time-away window (add_absence) is
 # ALWAYS a proposal, and trimming the set to irreversible verbs breaks that.

@@ -336,7 +336,7 @@ def test_the_session_bridge_seeds_the_configured_manager(fresh_db, monkeypatch):
     monkeypatch.setattr(config, "CONTEXT_STRATEGY", "summarize")
 
     chat_threads.claim_thread("t-bridge", "tester")
-    session_log.log_exchange("t-bridge", "/help", "here is help")
+    session_log.log_exchange("t-bridge", "tester", "/help", "here is help")
     assert _stored_state("t-bridge")["__name__"] == "SummarizingConversationManager"
 
 
@@ -360,7 +360,7 @@ def test_concurrent_bridge_writes_keep_every_exchange(fresh_db, monkeypatch):
     def hammer(w: int) -> None:
         try:
             for i in range(per_worker):
-                session_log.log_exchange("t-race", f"/cmd {w}-{i}", f"reply {w}-{i}")
+                session_log.log_exchange("t-race", "tester", f"/cmd {w}-{i}", f"reply {w}-{i}")
         except BaseException as exc:
             failures.append(exc)  # reported by the assert below, never swallowed
 

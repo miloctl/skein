@@ -1,6 +1,7 @@
 """Central configuration, loaded from environment / .env."""
 
 import json
+import logging
 import math
 import os
 import sysconfig
@@ -185,6 +186,22 @@ def _structured(name: str) -> tuple[str, str, str]:
         return "", f"{name}_FILE holds a value that is not JSON, such as a date.", "file"
 
 
+def _flag(name: str, default: bool) -> bool:
+    """An on/off setting. An unknown word keeps the default and says so: read
+    as off, a typo turns separated duties off in silence. SKEIN_AGENT_REVIEW
+    does not use this, because only `0` may open that gate."""
+    value = os.getenv(name, "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    if value:
+        logging.getLogger("skein.config").warning(
+            "%s has an unknown value. Set it to 1 or 0. Skein uses %d.", name, default
+        )
+    return default
+
+
 # The PostgreSQL server. No default and no fallback: a default that resolved
 # would serve an empty database beside the real one, and the roster coming up
 # blank reads as data loss rather than as a missing setting. Fails CLOSED like
@@ -360,7 +377,9 @@ MODEL_BASE_URL = os.getenv("SKEIN_MODEL_BASE_URL", "")
 MODEL_API_KEY = os.getenv("SKEIN_MODEL_API_KEY", "")
 
 # Free-form per-provider knobs (temperature, top_p, max_completion_tokens...),
-# merged last so an operator can always reach something we did not model.
+# so an operator can reach something we did not model. The LOWEST layer: a
+# registry entry, a persona and a reasoning level each replace the same key
+# (agents/team_agent.py::_model).
 MODEL_PARAMS: dict = {}
 MODEL_PARAMS_SOURCE = "unset"
 # These choose the request destination, replace app-owned request fields, or
@@ -895,9 +914,10 @@ if _raw_models:
 # The capability above is per KIND, and a provider's document support is per
 # FORMAT: anthropic's API takes application/pdf and text/plain, the openai file
 # part takes pdf, and bedrock's Converse takes the whole DocumentFormat enum.
-# A csv sent as a document block to anthropic is the same turn-killing 400
-# attachment_support exists to prevent, one level down - so routes/chat.py asks
-# both questions. Text formats never need this: they inline as prose.
+# A docx sent as a document block to anthropic kills the turn (strands raises
+# on the format), which attachment_support exists to prevent one level up - so
+# routes/chat.py asks both questions. Text formats never need this: they
+# inline as prose.
 _PROVIDER_DOCUMENT_FORMATS: dict[str, frozenset[str]] = {
     "anthropic": frozenset({"pdf", "txt"}),
     "openai": frozenset({"pdf"}),
@@ -1005,7 +1025,7 @@ EMBED_PROVIDERS: dict[str, dict] = {
     "ollama": {"default_model": None, "base_url": "forbidden", "key_env": "OLLAMA_API_KEY"},
 }
 
-EMBEDDINGS_ENABLED = os.getenv("SKEIN_EMBEDDINGS", "0") == "1"
+EMBEDDINGS_ENABLED = _flag("SKEIN_EMBEDDINGS", False)
 EMBED_PROVIDER = os.getenv("SKEIN_EMBED_PROVIDER", "openai").lower()
 EMBED_MODEL = os.getenv("SKEIN_EMBED_MODEL", "")
 EMBED_API_KEY = os.getenv("SKEIN_EMBED_API_KEY", "")
@@ -1094,23 +1114,24 @@ def provider_key() -> str:
 # boundary (an unset auth mode refuses every request, a secretless webhook is
 # closed). Autonomy is granted per (agent, entity) through the authority
 # matrix, after a record exists, never assumed. SKEIN_AGENT_REVIEW=0 is the
-# deliberate opt-out.
-# `or`, not a getenv default: the conftest idiom pins a setting with "" to
-# keep backend/.env out of the suite, and "" must mean the default, not off.
-AGENT_REVIEW = (os.getenv("SKEIN_AGENT_REVIEW") or "1") == "1"
+# deliberate opt-out, and the ONLY value that opts out: compared with "1"
+# instead, a deployment that sets `true` writes with no review and no message.
+AGENT_REVIEW = os.getenv("SKEIN_AGENT_REVIEW", "").strip() != "0"
 
 # With SKEIN_REVIEW_SEPARATION=1, the person a proposal came from cannot
-# approve it, so an approval always costs a second pair of eyes. Off by
-# default: at team scale the person who asked an agent to act is usually the
-# only one who can judge the result. A workplace policy rule that names
-# approver groups still applies, and both checks must pass.
-REVIEW_SEPARATION = os.getenv("SKEIN_REVIEW_SEPARATION", "0") == "1"
+# approve it. The exception is a proposal that only that person can read,
+# where no other approver exists (services/review.py::_check_separation), so
+# this is not two people on every approval. Off by default: at team scale the
+# person who asked an agent to act is usually the only one who can judge the
+# result. On a shared row, a workplace policy rule that names approver groups
+# still applies, and both checks must pass.
+REVIEW_SEPARATION = _flag("SKEIN_REVIEW_SEPARATION", False)
 
 # With SKEIN_TURN_GUARD=1, a chat turn that wrote nothing in answer to a
 # capture-prefixed message costs ONE extra model round trip to give the agent a
 # chance to file it. Off by default: the guard's honest note is free and needs
 # no provider, the re-prompt is neither.
-TURN_GUARD = os.getenv("SKEIN_TURN_GUARD", "0") == "1"
+TURN_GUARD = _flag("SKEIN_TURN_GUARD", False)
 
 # How a long conversation is kept inside the model's context window.
 #   sliding - drop the oldest messages. Free, loses them.
@@ -1188,8 +1209,8 @@ if os.getenv("SKEIN_CONTEXT_WINDOW") is not None:
 # bounds mirror the SDK's own clamp, so the configured number is the real one
 CONTEXT_SUMMARY_RATIO = _ctx_num("SKEIN_CONTEXT_SUMMARY_RATIO", 0.3, float, low=0.1, high=0.8)
 # recent messages never summarized away (summarize). Set too high, the SDK
-# raises "insufficient messages for summarization" on every overflow, so the
-# ceiling is a typo guard rather than a preference
+# finds nothing to summarize on an overflow and cuts the largest text blocks
+# instead, so the ceiling is a typo guard rather than a preference
 CONTEXT_PRESERVE_RECENT = _ctx_num("SKEIN_CONTEXT_PRESERVE_RECENT", 10, int, low=0, high=1000)
 # opening messages the SDK holds during a turn. INERT on Skein's persisted
 # sessions (agents/session_store.py): session restore replays from an offset
@@ -1202,7 +1223,7 @@ CONTEXT_PIN_FIRST = _ctx_num("SKEIN_CONTEXT_PIN_FIRST", 0, int, low=0, high=1000
 # (strands/models/_defaults.py) and assumes 200k for the rest; a MODELS
 # entry's context_tokens overrides both (agents/team_agent.py::_model), which
 # is what makes this fire correctly on a small local model.
-CONTEXT_PROACTIVE = os.getenv("SKEIN_CONTEXT_PROACTIVE", "0") == "1"
+CONTEXT_PROACTIVE = _flag("SKEIN_CONTEXT_PROACTIVE", False)
 
 # joined with a space, not a semicolon: every fault terminates itself, and
 # user-visible functional text carries no semicolons (CLAUDE.md wording rules)
@@ -1338,7 +1359,7 @@ AGENT_RUNNER = [a.strip() for a in os.getenv("SKEIN_AGENT_RUNNER", "").split(","
 # Background jobs (blocker sweep, daily digest, daily backup). Disabled in tests.
 # More than one process can run the scheduler: services/jobs.py::run_job
 # leases each firing, so a second process skips a firing the first one holds.
-SCHEDULER_ENABLED = os.getenv("SKEIN_SCHEDULER", "1") == "1"
+SCHEDULER_ENABLED = _flag("SKEIN_SCHEDULER", True)
 
 # Optional integrations: each one activates only when its config is set.
 

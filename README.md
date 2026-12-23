@@ -311,7 +311,7 @@ Model provider in `backend/.env`:
 | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | credential for the chosen provider | - |
 | `SKEIN_OLLAMA_HOST` | local daemon or `https://ollama.com` | `http://localhost:11434` |
 | `OLLAMA_API_KEY` | only for direct Ollama Cloud (no local daemon) | - |
-| `SKEIN_AGENT_REVIEW` | `1` routes agent writes through /review | `1` |
+| `SKEIN_AGENT_REVIEW` | routes agent writes through /review. Only `0` turns it off | `1` |
 | `SKEIN_MODELS` | optional operator-curated model menu; an administrator picks between its entries on Settings → Model (team) - see [docs/FEATURES.md](docs/FEATURES.md) | - |
 | `SKEIN_MODELS_FILE` | reads that menu from a mounted YAML file instead. `SKEIN_MODEL_PRICES_FILE`, `SKEIN_MODEL_PARAMS_FILE` and `SKEIN_MCP_SERVERS_FILE` do the same for their settings. Setting both forms of one setting is a fault, never a silent winner | - |
 

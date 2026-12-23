@@ -54,8 +54,8 @@ def set_context_strategy(strategy: str, *, actor: str) -> dict:
 def context_strategy_override() -> str:
     row = db.query_one("SELECT value FROM app_settings WHERE key = ?", (CONTEXT_STRATEGY,))
     stored = (row["value"] if row else "") or ""
-    # a value that stopped being valid (a strategy retired between releases)
-    # must not silently pick something else - ignore it and use the env default
+    # A strategy retired between releases falls back to the env default, never
+    # to a guess.
     return stored if stored in config.CONTEXT_STRATEGIES else ""
 
 
@@ -93,7 +93,7 @@ def set_agent_automation(enabled: bool, *, actor: str) -> dict:
 
     if enabled:
         agent_runner.automation_resumed()
-        # queued wakes waited out the pause as pending rows - drain them now
+        # Queued wakes waited out the pause as pending rows, so drain them now.
         agent_wakeups.kick()
     else:
         agent_runner.automation_paused()
@@ -114,7 +114,7 @@ def check_menu_model(model_id: str) -> None:
     if not config.MODELS:
         raise ValueError("no model menu is configured - set SKEIN_MODELS")
     if model_id not in config.MODELS:
-        # never echo the submitted id back - list the menu instead
+        # List the menu. Never echo the submitted id.
         raise ValueError(f"unknown model - expected one of: {', '.join(sorted(config.MODELS))}")
 
 
@@ -127,10 +127,8 @@ def set_model_pick(model_id: str, *, actor: str) -> dict:
     model_id = (model_id or "").strip()
     if model_id:
         check_menu_model(model_id)
-        # provider recorded WITH the pick: a later provider switch must
-        # invalidate it (the id means nothing on another endpoint), and the
-        # read side can only tell if the write side says which provider the
-        # admin was looking at
+        # The provider is stored WITH the pick: the id means nothing on another
+        # endpoint, so a provider switch must invalidate the pick.
         value = json.dumps(
             {"provider": config.EFFECTIVE_PROVIDER, "model_id": model_id, "set_by": actor}
         )
@@ -180,7 +178,7 @@ def model_pick_state() -> dict:
     stored = _stored_pick()
     ignored = ""
     if stored:
-        # full sentences: the Settings section renders these verbatim
+        # Full sentences: the Settings section renders these verbatim.
         if stored["provider"] != config.EFFECTIVE_PROVIDER:
             ignored = "The model provider changed after this pick was made."
         elif stored["model_id"] not in config.MODELS:
@@ -192,10 +190,9 @@ def model_pick_state() -> dict:
         "override": stored,
         "ignored": ignored,
         "default": config.MODEL_ID,
-        # where the reported value came from, computed HERE beside the value
-        # itself so /api/health and this GET can never disagree about it. An
-        # ignored override is "env": the deployment is running the env
-        # default, whatever the table still holds.
+        # Computed beside the value, so /api/health and this GET cannot
+        # disagree. An ignored override is "env": the deployment runs the env
+        # default, whatever the table holds.
         "origin": "admin" if from_pick else "env",
     }
 
@@ -221,9 +218,9 @@ def model_configuration_summary(pick: dict | None = None) -> dict:
     effective_global = {
         key: value for key, value in global_params.items() if key not in shadowed_global
     }
-    # the team level is the top layer of every team-model turn: a level that
-    # sets max_tokens changes the cap, so reporting the entry cap alone names
-    # a number no turn sends
+    # The team level is the top layer of every team-model turn: a level that
+    # sets max_tokens changes the cap, so the entry cap alone names a number no
+    # turn sends.
     team_level = reasoning_level_state(model_id)["level"]
     level_params = (entry.get("reasoning") or {}).get(team_level, {})
     merged_params = config.merge_level({**effective_global, **entry_params}, level_params)

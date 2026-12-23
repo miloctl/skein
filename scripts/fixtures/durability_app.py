@@ -64,7 +64,14 @@ class BlockingWorker:
         assert "error" not in claimed, claimed
         before = json.loads(report_progress(task, "durability before provider"))
         assert "error" not in before, before
-        session_log._append_exchange(self.thread, "before provider", "started")
+        # The bridge writes only for a chat of this owner, and a wake has none.
+        now = db.now()
+        db.execute(
+            "INSERT INTO chat_threads (id, owner, kind, created_by, created_at, updated_at)"
+            " VALUES (?, ?, 'solo', ?, ?, ?)",
+            (self.thread, self.agent, self.agent, now, now),
+        )
+        session_log._append_exchange(self.thread, self.agent, "before provider", "started")
         remote(
             f"/gate/{task}",
             {
@@ -78,7 +85,9 @@ class BlockingWorker:
             ("tool", lambda: report_progress(task, "durability after provider")),
             (
                 "session",
-                lambda: session_log._append_exchange(self.thread, "after provider", "finished"),
+                lambda: session_log._append_exchange(
+                    self.thread, self.agent, "after provider", "finished"
+                ),
             ),
         ):
             try:

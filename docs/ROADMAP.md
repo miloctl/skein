@@ -918,3 +918,26 @@ were repaired in the same pass. What follows was found and not repaired.
 - **`renovate.json` has never run** - it waits on the Gitea instance
   (TODO.md). An owner decision: enable Renovate there, or delete the file
   with the two comments that cite it.
+
+## Found by the pre-merge council (2026-12-23)
+
+- **A finding about a meeting names it to a reader whom a workplace rule
+  denies** - `insights._r_meeting_no_outcome` stores the title and no event
+  id, so `intervention._quoted_record` has nothing to judge, and the manager
+  queue shows the title. Store the ids of the events, and require permission
+  for each. Trigger: a deployment with a rule that denies single events.
+- **A late flock writes into a new chat with the same id** - the owner
+  deletes a chat while a flock answers, then starts one with the same id (the
+  default chat keeps its id). `flocks.record_trace`, `chat_threads.log_message`
+  and `session_log._append_exchange` see the owner's chat and add the old
+  exchange to it. Bind these writes to the id of the turn's own message.
+- **The receipt of a slower recovery time prints raw data** - a finding of the
+  `mttr_regression` rule reads `current: {'n': 9, 'median_hours': 30.0, 'p85_hours':
+  30.0}` in the manager queue. `intervention._finding_receipt` has words for a list and a
+  stored row, and none for a group of numbers.
+- **Five invisible marks hide `fb:`** - when five U+FEFF marks, each with a
+  blank after it, come before `fb:`, Python counts five words and
+  `private_notes.FB_GUARD` does not match. Quick capture says "private
+  feedback", and the line becomes a note for the selected audience. Do not add
+  `\ufeff` to the first blank run of the pattern: `\S` matches it too, and 8,000
+  marks then hold the server for one second.

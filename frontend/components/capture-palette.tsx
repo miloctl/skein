@@ -50,18 +50,26 @@ const KNOWN_PREFIX =
 
 function readyToCapture(text: string): boolean {
   if (!text.trim() || /^\s*blocked on\s*$/i.test(text)) return false;
+  // Python and JavaScript do not agree on each blank character. A line that
+  // only the preview refuses is private text that the server can file for the team.
+  if (previewKind(text).startsWith("⚠")) return false;
   const prefix = KNOWN_PREFIX.exec(text);
   return prefix === null || Boolean(text.slice(prefix[0].length).trim());
 }
+
+// services/private_notes.py FB_GUARD (backend/tests/test_frontend_mirrors.py).
+const FB_GUARD = /^\s*(?:\S+\s+){0,4}(?:\S*[^\sA-Za-z0-9_])?[Ff][Bb]:/;
 
 function previewKind(text: string): string {
   const lines = text.split("\n");
   // backend hard-rejects fb: buried in multi-line text - the preview must
   // say so, not claim "task" and then 400
-  if (lines.some((l) => /^\s*fb:/i.test(l))) {
-    return lines.filter((l) => l.trim()).length > 1
-      ? "⚠ will not file - fb: must be captured alone"
-      : "private feedback";
+  if (lines.some((l) => FB_GUARD.test(l))) {
+    if (lines.filter((l) => l.trim()).length > 1)
+      return "⚠ will not file - fb: must be captured alone";
+    return /^\s*fb:/i.test(text)
+      ? "private feedback"
+      : "⚠ will not file - start the line with fb:";
   }
   for (const [kind, re] of RULES) if (re.test(text)) return kind;
   return "note";

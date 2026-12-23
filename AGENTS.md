@@ -334,6 +334,8 @@ one, ask: what does an editor with no memory of this change break here? If
 there is no answer, write nothing. An agent is that editor - it reads the
 code in slices, with no access to the session that made it.
 
+- If a test can catch the mistake, write the test and not the comment. Write a
+  comment only for what no test can catch, in three lines or fewer.
 - Put the comment at the point of temptation, and state the consequence.
   Name the concrete failure, not the rule ("str() on the list matches no
   tool, and every persona gets ZERO tools").

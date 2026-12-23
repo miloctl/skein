@@ -102,12 +102,12 @@ def test_ask_falls_back_to_word_overlap_when_the_phrase_misses(fresh_db):
 def test_ask_does_not_widen_a_question_on_its_function_words(fresh_db):
     from app.services import search, work
 
-    # every one of these carries "the" and nothing else in common with the
-    # question. Before the stopword filter they all came back, because `the`
-    # was OR'd in and matches most rows anyone ever writes.
-    for title in ("Interview the requester", "Build the happy path", "Rebuild the wiki"):
+    # `every` is all these share with the question. PostgreSQL's own stop list
+    # keeps it (and `also` and `must`), so only _STOPWORDS drops it. With `the`
+    # this test passes without the list.
+    for title in ("Interview every requester", "Build every path", "Rebuild every wiki"):
         work.create_task(title)
-    answer = search.ask("why is the pager quiet")
+    answer = search.ask("why is every pager quiet")
     assert answer["citations"] == []
     assert answer["note"] == "nothing indexed matches - try different words"
 
@@ -132,6 +132,16 @@ def test_ask_tries_the_one_meaningful_word_left_in_a_question(fresh_db):
     assert [c["ref"] for c in answer["citations"]] == ["note #1"]
 
 
+def test_ask_reads_tsquery_operators_as_text(fresh_db):
+    """Each word of a question is bound as text. In a tsquery built by hand,
+    one of these is a syntax error, and the reader gets a 500."""
+    from app.services import search, work
+
+    work.create_task("Quiet the pager")
+    answer = search.ask("is !pager:* (still | loud & on")
+    assert [c["ref"] for c in answer["citations"]] == ["task #1"]
+
+
 def test_an_edited_promise_is_found_by_its_new_words(fresh_db):
     from app.services import promises, search
 
@@ -140,6 +150,18 @@ def test_an_edited_promise_is_found_by_its_new_words(fresh_db):
     assert [(h["entity"], h["entity_id"]) for h in search.search("signed vendor contract")] == [
         ("promise", p["id"])
     ]
+
+
+def test_an_edited_request_keeps_every_indexed_field(fresh_db):
+    """The project class is in the index from the start, so an edit of the
+    wording must not remove it."""
+    from app.services import intake
+    from app.services.search import search
+
+    rid = intake.submit_request("New portal", project_class="diligence", actor="tester")["id"]
+    assert [h["entity_id"] for h in search("diligence") if h["entity"] == "intake"] == [rid]
+    intake.edit_request(rid, title="New supplier portal", actor="tester")
+    assert [h["entity_id"] for h in search("diligence") if h["entity"] == "intake"] == [rid]
 
 
 def test_an_edited_engagement_keeps_every_indexed_field(fresh_db):

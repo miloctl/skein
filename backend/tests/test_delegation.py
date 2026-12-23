@@ -681,6 +681,168 @@ def test_closed_work_cannot_be_delegated(fresh_db):
         assert task["delegated_agent"] == ""
 
 
+def test_a_private_task_cannot_be_delegated(fresh_db):
+    """claim_task, report_progress and submit_completion check the delegate
+    alone, so nothing after this refusal keeps a private task from an agent."""
+    from app.services import delegation, users, work
+
+    users.ensure_user("mira")
+    users.ensure_user("scout", kind="agent")
+    tid = work.create_task(title="my own errand", actor="mira", visibility="private")["id"]
+    with pytest.raises(ValueError, match="private task has one reader"):
+        delegation.delegate_task(tid, "scout", "mira", actor="mira")
+    assert delegation.agent_inbox("scout")["delegated_tasks"] == []
+
+
+def test_a_sponsor_must_be_able_to_read_the_task(fresh_db):
+    """The sponsor's notice quotes the title, so a sponsor outside the crew
+    would read a crew task."""
+    from app.services import crews, delegation, users, work
+
+    for name in ("ava", "mira"):
+        users.ensure_user(name)
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("crew work", actor="ava", visibility="crew", crew_id=crew)["id"]
+    with pytest.raises(ValueError, match="sponsor"):
+        delegation.delegate_task(tid, "scout", "mira", actor="ava")
+    assert fresh_db.query("SELECT 1 FROM notifications WHERE \"user\" = 'mira'") == []
+
+
+def test_a_task_an_agent_cannot_read_answers_like_an_absent_one(fresh_db):
+    """Task ids are sequential, so "not delegated to you" on a hidden task
+    tells the caller that the row exists."""
+    from app import db
+    from app.services import crews, delegation, users, work
+
+    users.ensure_user("ava")
+    for name in ("scout", "probe"):
+        users.ensure_user(name, kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("crew work", actor="ava", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    for call in (
+        lambda i: delegation.claim_task(i, actor="probe"),
+        lambda i: delegation.report_progress(i, "hello", actor="probe"),
+        lambda i: delegation.submit_completion(i, "done", actor="probe"),
+        lambda i: delegation.list_worklog(i, actor="probe"),
+    ):
+        said = []
+        for task_id in (tid, 999_999):
+            with pytest.raises(db.NotFound) as refused:
+                call(task_id)
+            said.append(str(refused.value).replace(str(task_id), "N"))
+        assert said[0] == said[1]
+
+
+def test_a_note_from_a_crew_task_stays_with_the_crew_after_a_share(fresh_db):
+    """A note keeps the tier it was written at, so the filter on the task
+    does not cover it once the task is shared wider."""
+    from app.services import crews, delegation, scope, sharing, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("Plan", actor="ava", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    delegation.report_progress(tid, "crew-only finding", actor="scout")
+    sharing.share_with_team("tasks", tid, actor="ava")
+    assert delegation.list_worklog(tid, viewer=scope.Viewer("bo", True)) == []
+    assert len(delegation.list_worklog(tid, viewer=scope.Viewer("ava", True))) == 1
+
+
+def test_a_sponsor_reads_the_crew_notes_their_own_crew_membership_opens(fresh_db):
+    """The delegation adds to what a sponsor reads. In place of their own
+    read, a share hid the crew's earlier notes from the sponsor on the
+    Approvals card, and every other crew member still read them."""
+    from app.services import crews, delegation, scope, sharing, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("Plan", actor="ava", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    delegation.report_progress(tid, "crew-only finding", actor="scout")
+    sharing.share_with_team("tasks", tid, actor="ava")
+    ava = scope.Viewer("ava", True)
+    assert len(delegation.list_worklog(tid, viewer=ava, actor="ava")) == 1
+    # the delegate alone holds no crew, so the door stays at the task's tier
+    assert delegation.list_worklog(tid, actor="scout") == []
+
+
+def test_a_worklog_limit_from_a_model_is_clamped(fresh_db):
+    """PostgreSQL refuses a negative LIMIT."""
+    from app.services import delegation
+
+    tid = _delegated_task(fresh_db)
+    for n in range(51):
+        delegation.report_progress(tid, f"note {n}", actor="scout")
+    assert len(delegation.list_worklog(tid, limit=-1, actor="scout")) == 1
+    assert len(delegation.list_worklog(tid, limit=10_000, actor="scout")) == 50
+
+
+def test_an_acceptance_settles_the_sponsors_notice_and_quotes_no_crew_title(fresh_db):
+    """The notice starts with the agent's name and links the task, so the
+    review ping's own clear never matches it."""
+    from app.services import crews, delegation, review, scope, users, work
+
+    users.ensure_user("ava")
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("Quiet launch", actor="ava", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    pid = delegation.submit_completion(tid, "drafted", actor="scout")["proposal_id"]
+    row = fresh_db.query_one("SELECT summary FROM pending_changes WHERE id = ?", (pid,))
+    assert "Quiet launch" not in row["summary"]
+    unread = (
+        "SELECT 1 FROM notifications WHERE \"user\" = 'ava' AND read_at IS NULL"
+        " AND message LIKE 'scout submitted%'"
+    )
+    assert fresh_db.query(unread)
+    review.approve_change(pid, actor="ava", strong=True, viewer=scope.Viewer("ava", True))
+    assert fresh_db.query(unread) == []
+
+
+def test_an_acceptance_of_a_closed_task_leaves_the_queue(fresh_db):
+    """A done task can never be accepted, so a proposal that returned to
+    pending would come back on every verdict."""
+    from app.services import review, scope
+
+    tid, pid = _submitted(fresh_db)
+    fresh_db.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+    with pytest.raises(ValueError, match="auto-rejected"):
+        review.approve_change(pid, actor="mira", strong=True, viewer=scope.Viewer("mira", True))
+    row = fresh_db.query_one("SELECT status FROM pending_changes WHERE id = ?", (pid,))
+    assert row["status"] == "rejected"
+
+
+def test_the_rest_inbox_shows_an_outsider_no_crew_text(client, fresh_db):
+    """Any signed-in person can name any agent in the URL. A rejected
+    proposal's note and a notification both quote rows of a crew."""
+    import json
+
+    from app.services import crews, delegation, notifications, review, scope, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    users.ensure_user("scout", kind="agent")
+    crew = crews.create_crew("Alpha", actor="ava")["id"]
+    tid = work.create_task("Quiet launch", actor="ava", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(tid, "scout", "ava", actor="ava")
+    pid = delegation.submit_completion(tid, "drafted", actor="scout")["proposal_id"]
+    ava = scope.Viewer("ava", True)
+    review.reject_change(pid, "move the crew date", actor="ava", strong=True, viewer=ava)
+    notifications.notify("scout", "Quiet launch slipped", tier="digest", link="/agents")
+
+    assert len(delegation.agent_inbox("scout", ava)["rejected_proposals"]) == 1
+    body = client.get("/api/agents/scout/inbox", headers=_strong(client, "bo")).json()
+    assert body["rejected_proposals"] == []
+    assert len(body["notifications"]) == 1
+    assert "Quiet launch" not in json.dumps(body)
+
+
 def test_a_new_agent_name_must_be_a_slug(fresh_db):
     """Every door that calls an agent takes a slug (routes/chat.py), so a row
     minted from free text could never be invoked - it only ever showed on the

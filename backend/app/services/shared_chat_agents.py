@@ -124,10 +124,9 @@ class _AudiencePolicy(PolicyEngine):
     def decide(self, request):
         from ..extensions.policy import PolicyDecision, PolicyEffect
 
-        # "none" here is a read check that omitted tool= - permits_resource is
-        # the only producer of it. Intersect it too, or a future
-        # SHARED_CHAT_TOOLS entry that forgets tool= reads as the requester
-        # alone and skips every other participant's workplace rules.
+        # "none" too: permits_resource without tool= sends it, and read as a
+        # write it would check the requester alone and skip the rules of every
+        # other participant.
         if request.tool_effect not in ("read", "none"):
             return self._base.decide(request)
         for subject in self._subjects:
@@ -205,8 +204,8 @@ def claim_next() -> dict | None:
         if _session_lock(thread_id, agent).locked():
             continue
         with db.transaction():
-            # Thread first: member removal, archive, and this claim all make an
-            # access decision under the same row lock, so one cannot pass on stale membership.
+            # The room row first: member removal, archive and message delete
+            # hold it too, so no claim passes on a stale membership.
             chat_threads._lock_shared(thread_id)
             row = db.query_one(
                 "SELECT * FROM chat_agent_runs WHERE turn_id = ? FOR UPDATE",
@@ -328,8 +327,8 @@ def _settle(
                 "UPDATE chat_threads SET updated_at = ? WHERE id = ?",
                 (message_time, run["thread_id"]),
             )
-        # A kept execution keeps its lease: the thread still owns the model
-        # session, and renewal is what stops the sweep from freeing it.
+        # A kept execution keeps its lease: its thread still owns the model
+        # session, and a renewed lease stops reclaim_expired from freeing it.
         db.execute(
             "UPDATE chat_agent_runs SET status = ?, response_message_id = ?,"
             " finished_at = ?, execution_active = ?, error_code = ?, partial_text = '',"
@@ -353,9 +352,9 @@ def _settle(
 
 def _release_execution(turn_id: str, lease_token: str) -> None:
     with db.transaction():
-        # The turn thread releases the model session BEFORE the worker
-        # settles the row, so the lease stays until settle. A kept execution
-        # settles first and releases last, and that release ends the lease.
+        # The turn thread releases the model session before the worker settles
+        # the row, so a running row keeps its lease until _settle. A kept
+        # execution settles first, and this release ends its lease.
         db.execute(
             "UPDATE chat_agent_runs SET execution_active = FALSE,"
             " lease_owner = CASE WHEN status = 'running' THEN lease_owner ELSE '' END,"
@@ -366,9 +365,8 @@ def _release_execution(turn_id: str, lease_token: str) -> None:
         )
 
 
-# Seconds between partial-reply writes. The room polls every 2s
-# (components/shared-chat.tsx POLL_MS), so a finer cadence only adds UPDATEs
-# nobody reads.
+# The room polls every 2 seconds (components/shared-chat.tsx POLL_MS), so a
+# shorter interval adds only writes.
 PROGRESS_SECONDS = 1.0
 
 
@@ -439,17 +437,16 @@ def _prompt(run: dict) -> str:
         " AND trigger_message_id < ? ORDER BY trigger_message_id DESC LIMIT 1",
         (run["thread_id"], run["agent"], run["trigger_message_id"]),
     )
-    # never before the agent's join point (chat_threads.add_shared_chat_agent):
-    # a steward who did not share the earlier messages kept them from it
+    # Never before the agent's join point: a steward who did not share the
+    # earlier messages kept them from it (chat_threads.add_shared_chat_agent).
     joined = db.query_one(
         "SELECT history_from FROM chat_members WHERE thread_id = ? AND person = ?",
         (run["thread_id"], run["agent"]),
     )
-    # The previous trigger bounds the window only while the agent's model
-    # session holds what came before it. A cleared session (a message delete
-    # in chat_threads.delete_shared_message, a re-add, the idle limit in
-    # retention.prune) remembers nothing, so the agent re-reads from its join
-    # point.
+    # The previous trigger bounds the window only while the agent's session
+    # holds what came before it. A message delete, a re-add and the idle limit
+    # in retention.prune each clear the session, and then the agent reads again
+    # from its join point.
     remembers = db.query_one(
         "SELECT 1 FROM sessions WHERE session_id = ?",
         (chat_threads.persona_session_id(str(run["thread_id"]), str(run["agent"])),),
@@ -465,8 +462,8 @@ def _prompt(run: dict) -> str:
     omitted = False
     before = int(run["trigger_message_id"]) + 1
     while True:
-        # the agent's own answers live in its session; with no session they
-        # must come from the room, or it forgets what it already said
+        # The agent's own answers live in its session. Without one they come
+        # from the room.
         rows = db.query(
             "SELECT id, author_kind, author, content, deleted_at FROM chat_messages"
             " WHERE thread_id = ? AND id > ? AND id < ?"
@@ -493,17 +490,16 @@ def _prompt(run: dict) -> str:
             if kept and len(marker) + size + addition > _MAX_TRANSCRIPT_CHARS:
                 has_older = index < len(rows) - 1
                 if not has_older and size + addition <= _MAX_TRANSCRIPT_CHARS:
-                    # Every row fits only when the omission marker is absent.
+                    # Every row fits, but only without the omission marker.
                     kept.append(item)
                     size += addition
                 else:
                     omitted = True
                 stopped = True
                 break
-            # The newest shared message is capped at 20k and the production
-            # transcript at 48k, so it always fits with the marker. Keep it
-            # even under a smaller test limit: losing the triggering message
-            # makes the bounded prompt answer the wrong turn.
+            # The newest message always fits with the marker: MESSAGE_TEXT_LEN
+            # is 20k. `kept and` holds it under a smaller limit too, or the
+            # prompt answers the wrong turn.
             kept.append(item)
             size += addition
         if stopped or len(rows) <= _PROMPT_BATCH:
@@ -584,9 +580,8 @@ def _run_claim(
 
     try:
         saved = json.loads(str(run["requester_subject"] or "{}"))
-        # requested_by follows roster renames. The saved subject keeps the
-        # assurance and directory claims from the original request, but its name
-        # must follow that authoritative column or a queued turn refuses the new name.
+        # requested_by is the authoritative name. The saved subject supplies
+        # the assurance and directory claims of the original request.
         saved["name"] = run["requested_by"]
         subject = _extensions.refresh_subject(policy_subject_from_data(saved))
     except Exception:
@@ -651,13 +646,13 @@ def _run_claim(
                 policy_subject=subject,
                 allowed_tools=set(SHARED_CHAT_TOOLS),
                 review_forced=True,
-                # no reasoning=: a level applies to solo chat turns only, and
-                # the docs and Settings copy say so (README "Reasoning levels")
+                # no reasoning=: a level applies to solo chat turns only
+                # (README "Reasoning levels")
             )
             box["invoked"] = True
-            # build_agent passes callback_handler=None (the null handler); the
-            # attribute is what strands calls with every stream event during
-            # __call__, so this is the only hook that needs no second call path
+            # build_agent sets no handler. Strands calls this attribute with
+            # every stream event, so the partial reply needs no second call
+            # path.
             built.callback_handler = _progress_writer(run)
             box["reply"] = str(built(prompt))
         except Exception as exc:
@@ -692,9 +687,8 @@ def _run_claim(
                         elif box["receipts"]:
                             _persist_late_failure(run, box["receipts"])
                 except Exception:
-                    # Persistence failure must not retain the model-session lock
-                    # or one of the four execution slots. The durable row stays
-                    # completion-unknown and startup recovery remains honest.
+                    # A failed write must still free the session lock and the
+                    # execution slot below. The row stays completion_unknown.
                     log.exception("private shared-chat late result could not persist")
             finally:
                 try:
@@ -728,10 +722,9 @@ def _run_claim(
     except Exception:
         session_lock.release()
         return "failed", "worker_start_failed", []
-    # From here the turn thread owns session_lock and execution_lease - its
-    # finally releases both, even on timeout. _process_run must not release
-    # either after this point, or a queued run for the same (thread, agent)
-    # writes the same model session while the timed-out turn is still in it.
+    # From here the turn thread owns session_lock and execution_lease, and its
+    # finally releases both, also after a timeout. A release in _process_held
+    # would let a queued run write the session that the late turn still uses.
     handoff.set()
     if not turn_complete.wait(timeout=config.AGENT_RUN_SECONDS):
         box["timed_out"] = True
@@ -860,9 +853,8 @@ def _process_run(run: dict, lock: threading.Lock) -> None:
 def _process_held(run: dict, lock: threading.Lock) -> None:
     _execution_slots.acquire()
     execution_lease = _ExecutionLease()
-    # Set by _run_claim once the turn thread owns lock + lease. lock.locked()
-    # cannot stand in for it: it is true for ANY holder, so releasing on it
-    # here would unlock a timed-out turn thread's live session.
+    # Set once the turn thread owns the lock and the lease. lock.locked() is
+    # true for any holder, so a release on it would unlock a live turn.
     handoff = threading.Event()
     try:
         status, value, receipt_rows = _run_claim(run, lock, execution_lease, handoff)
@@ -897,9 +889,8 @@ def _process_held(run: dict, lock: threading.Lock) -> None:
         if not handoff.is_set():
             execution_lease.release()
         else:
-            # A timed-out turn still owns a real model slot. Keep its wrapper
-            # active until the inner turn releases the lease, so later pending
-            # rows are not marked running before they can execute.
+            # A timed-out turn still uses a model slot. Without this wait, a
+            # pending row is marked running before it can execute.
             execution_lease.wait()
 
 
@@ -952,19 +943,15 @@ def _drain() -> None:
                 active[turn_id] = worker
             if not active:
                 break
-            # Join only the worker that finished. Waiting for the complete
-            # first batch left a released execution slot idle until the other
-            # three model calls ended, so queued work could not use the global
-            # four-call budget that the semaphore had already made available.
+            # Join only the worker that finished. A join on the first one
+            # leaves its free slot unused while the others run.
             turn_id = completed.get()
             worker = active.pop(turn_id)
             worker.join()
     except Exception:
         failed = True
-        # The application can close its pool while a daemon drain finishes its
-        # final queue check. Durable running rows recover as completion-unknown
-        # at the next boot; an uncaught thread exception adds no recovery and
-        # turns normal shutdown into a pytest/runtime warning.
+        # The pool can close while this drain checks the queue at shutdown. The
+        # lease sweep recovers running rows.
         log.exception("private shared-chat drain failed")
     finally:
         for worker in active.values():
@@ -1074,8 +1061,8 @@ def kick() -> bool:
     except Exception:
         with _worker_lock:
             _worker_running = False
-        # Native thread creation failed. A Timer needs the same resource, so a
-        # retry cannot start reliably; make every unstarted call visibly failed.
+        # A Timer needs a native thread too, so no retry is scheduled. Every
+        # pending call fails visibly instead.
         try:
             _fail_pending_queue("worker_start_failed")
         except Exception:

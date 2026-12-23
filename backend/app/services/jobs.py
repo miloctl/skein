@@ -58,8 +58,8 @@ def _embed_reconcile():
 
     if not config.EMBED_READY:
         return "embeddings off"
-    # bounded batch: a huge backlog (first enable, model change) must not hold
-    # a job slot for hours - the next hourly run continues where this stopped
+    # Bounded: a huge backlog must not hold a job slot for hours. The next
+    # hourly run continues where this one stopped.
     done, failed = embed_missing(limit=200)
     status = "error" if failed and not done else "partial" if failed else "ok"
     return {"embedded": done, "failed": failed, "status": status}
@@ -156,9 +156,9 @@ def _erase_departed():
 
 
 JOBS: tuple[JobSpec, ...] = (
-    # Retry opt-ins belong beside the body. Transactional sweeps, unique
-    # snapshots, and backup_if_stale can repeat without another effect.
-    # Model calls, outbound sends, and unclassified bodies stay conservative.
+    # retry_safe is only for a body that can repeat without another effect: a
+    # transactional sweep, a unique snapshot, backup_if_stale. A model call or
+    # an outbound send stays without it.
     JobSpec(
         "blocker-sweep",
         _blocker_sweep,
@@ -167,9 +167,8 @@ JOBS: tuple[JobSpec, ...] = (
         True,
         retry_safe=True,
     ),
-    # hourly like the blocker sweep, and for the same reason: the job runs
-    # often so a due date is noticed the day it passes, while the nudge itself
-    # is once per cycle (services/promises.py::NUDGE_CYCLE_HOURS)
+    # Hourly, so a due date is noticed the day it passes. The nudge itself is
+    # once per cycle (services/promises.py::NUDGE_CYCLE_HOURS).
     JobSpec(
         "promise-chase",
         _chase_received,
@@ -186,9 +185,8 @@ JOBS: tuple[JobSpec, ...] = (
         True,
         retry_safe=True,
     ),
-    # Hourly heal for _maybe_embed's best-effort gaps. No startup catch-up:
-    # 200 external calls at the five-second timeout can delay readiness by
-    # roughly 1000 seconds, and semantic repair is not a pre-serve dependency.
+    # Heals the best-effort gaps of _maybe_embed. No startup catch-up: up to
+    # 200 external calls would delay readiness.
     JobSpec("embed-reconcile", _embed_reconcile, {"trigger": "interval", "hours": 1}, 1),
     JobSpec(
         "activity-verify",
@@ -260,11 +258,10 @@ JOBS: tuple[JobSpec, ...] = (
     JobSpec(
         "agent-run",
         _agent_run,
-        # after the context pack (05:00) so a woken agent reads a fresh one,
-        # and well before the 07:00 digest so its proposals are in the inbox
-        # the digest reports on. catch_up=False on purpose: this SPENDS, and a
-        # restart must not buy a turn nobody scheduled - the per-agent claim
-        # key would stop a second run, but only after the decision to run.
+        # After the context pack (05:00), so a woken agent reads a fresh one,
+        # and before the 07:00 digest, which reports its proposals. No
+        # catch-up: this SPENDS, and a restart must not buy a turn nobody
+        # scheduled.
         {"trigger": "cron", "hour": 5, "minute": 30},
         24,
     ),
@@ -284,11 +281,9 @@ JOBS: tuple[JobSpec, ...] = (
         24,
         True,
     ),
-    # cron, not an interval, so a 07:00 routine runs at 07:00 on the wall
-    # clock. Retry-safe: each firing commits its task, its wake and next_at
-    # together. catch_up=True on purpose, unlike agent-run: a routine's owner
-    # scheduled its turn, so a restart at 07:20 fires the 07:00 routine
-    # (docs/intent/routines.md D4).
+    # Cron, not an interval: a 07:00 routine runs at 07:00 on the wall clock.
+    # Catch-up, unlike agent-run: the owner scheduled this turn, so a restart
+    # at 07:20 fires the 07:00 routine (docs/intent/routines.md D4).
     JobSpec(
         "routines",
         _routines,
@@ -297,8 +292,8 @@ JOBS: tuple[JobSpec, ...] = (
         True,
         retry_safe=True,
     ),
-    # each erasure is its own transaction and skips an erased account, so a
-    # retry repeats nothing
+    # This must NOT skip an account it erased before: data can still reach one,
+    # and only the daily run removes it (erasure.erase_due).
     JobSpec(
         "erase-departed",
         _erase_departed,
@@ -373,14 +368,14 @@ def fire_key(spec: JobSpec, now: datetime | None = None) -> str:
         fields = {k: v for k, v in spec.trigger.items() if k != "trigger"}
         fields.setdefault("timezone", spec.timezone or config.TZ_NAME)
         trigger = CronTrigger(**fields)
-        # Two periods back: at 06:00 a 07:00-and-15:00 job last fired 15 hours
-        # ago, one period back finds nothing and the key falls to the window.
+        # Two periods back: at 06:00, a 07:00-and-15:00 job last fired 15 hours
+        # ago. One period finds nothing, and the key falls to the window.
         cursor = now - timedelta(hours=2 * spec.period_hours)
         latest = None
         while (fire := trigger.get_next_fire_time(None, cursor)) and fire <= now:
             latest = fire
-            # Local arithmetic resets fold=1 and repeats the same DST firing
-            # forever. UTC progress is strict across both copies of that hour.
+            # In UTC: local arithmetic resets fold=1 and repeats the same DST
+            # firing forever.
             cursor = fire.astimezone(UTC) + timedelta(seconds=1)
         if latest is not None:
             return latest.isoformat(timespec="minutes")
@@ -440,9 +435,9 @@ def _run_once(spec: JobSpec, key: str) -> None:
         if not db.claim_job(f"fire:{spec.name}", key):
             log.info("job %s: skipped, firing %s is claimed", spec.name, key)
             return
-        # The receipt and evidence commit together before a socket or file
-        # effect. A killed process then leaves a visible reconciliation need,
-        # not a lapsed receipt that silently repeats an uncertain operation.
+        # The receipt and this evidence commit together before any effect. A
+        # killed process then leaves a visible error, not a lapsed receipt that
+        # silently repeats an uncertain operation.
         outcome_id = db.execute(
             "INSERT INTO job_outcomes (job, status, detail, duration_ms, created_at)"
             " VALUES (?, 'error', ?, 0, ?) RETURNING id",
@@ -476,13 +471,13 @@ def _run_claimed(spec: JobSpec, *, outcome_id: int | None = None) -> bool:
 
     elapsed = int((time.monotonic() - start) * 1000)
     declared = result.get("status") if isinstance(result, dict) else None
-    # Only these explicit outcomes affect health. A domain row's ordinary
-    # status value cannot turn a successful job into a failure.
+    # Only these values affect health: a domain row's own `status` must not
+    # turn a successful job into a failure.
     status = "error" if declared in ("partial", "error") else "ok"
     try:
         if declared == "noop":
-            # A no-op must not replace the winner's last outcome. Unsafe jobs
-            # already wrote provisional evidence, so remove only that row.
+            # A no-op must not replace the last real outcome. An unsafe job
+            # already wrote its provisional evidence, so only that row goes.
             if outcome_id is not None:
                 db.execute("DELETE FROM job_outcomes WHERE id = ?", (outcome_id,))
             log.info("job %s: done (noop)", spec.name)
@@ -491,8 +486,8 @@ def _run_claimed(spec: JobSpec, *, outcome_id: int | None = None) -> bool:
         record_outcome(spec.name, status, detail, elapsed, outcome_id=outcome_id)
         log.info("job %s: done (%s) %s", spec.name, declared or status, detail)
     except Exception:
-        # The body has finished. Losing its outcome write cannot turn its
-        # successful effects into a retry of the same firing.
+        # The body finished. A lost outcome row must not make the same firing
+        # run again.
         log.exception("job %s: could not record its outcome", spec.name)
     return status == "ok"
 

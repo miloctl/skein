@@ -329,6 +329,20 @@ def test_validator_names_which_pack_carries_the_error(bench, tmp_path, monkeypat
     assert any("(overlay)" in p and "colour" in p for p in problems)
 
 
+def test_the_validator_checks_the_merged_pack_defaults(bench, tmp_path, monkeypatch):
+    """Personas run on the stock and overlay packs merged. A check of the
+    stock pack alone passes an overlay default that gives every persona no
+    tool at all."""
+    from app import config
+
+    _write(bench, "probe")
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    (overlay / "pack.json").write_text('{"defaults": {"tools": "no_such_tool"}}')
+    monkeypatch.setattr(config, "PERSONAS_OVERLAY", overlay)
+    assert any("no_such_tool" in problem for problem in personas.validate_all())
+
+
 def test_validator_covers_overlay_files(bench, tmp_path, monkeypatch):
     from app import config
 

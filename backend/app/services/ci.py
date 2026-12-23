@@ -27,13 +27,12 @@ def ci_event(
         return {"ignored": f"branch {branch} is not a default branch"}
     source = f"ci:{repo}:{branch}"
     with db.transaction():
-        # FIRST: the open-blocker read decides the insert, and two red runs
-        # that arrive together both read "none" and file two. The forge path
-        # reaches this after its receipt and fingerprint locks, never before.
+        # FIRST: two red runs that arrive together both read "none" and file
+        # two. The forge path already holds its receipt and fingerprint locks.
         db.name_lock(db.LOCK_CI_SOURCE, source)
-        # FOR UPDATE: a person resolves a blocker without the name lock. With
-        # no row lock, a green run that reads one as open finds it resolved at
-        # its own resolve and answers 400, which rolls back the forge receipt
+        # A person resolves a blocker without the name lock. Without this hold,
+        # a green run then fails at its own resolve with a 400 and rolls back
+        # the forge receipt.
         existing = db.query(
             "SELECT * FROM blockers WHERE source = ? AND status != 'resolved' FOR UPDATE",
             (source,),

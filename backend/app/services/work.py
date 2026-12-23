@@ -27,21 +27,17 @@ def week_monday(week: str) -> date:
         raise ValueError(f"{year} has no ISO week {number}") from exc
 
 
-# Bounds for the two free-text fields, enforced HERE because this is the only
-# write path. routes/api.py imports these for its own Field(max_length=...) so
-# the two doors cannot drift: a cap on the REST models alone lets an agent or
-# MCP caller write a title the PATCH route then refuses - a row the system
-# wrote that its own UI cannot edit.
+# Enforced here because agents and MCP callers skip the REST models, which
+# import the same caps from this module.
 TITLE_LEN = 200
 DESCRIPTION_LEN = 4000
 TASK_LIST_LIMIT = 500
-# The board's Done column. Browse's shipped strip uses the same window
-# (SHIPPED_WINDOW_DAYS, frontend/app/dashboard/page.tsx), and the board page
-# reads this number from the response rather than copying it.
+# The board's Done column. frontend/app/dashboard/page.tsx holds the same
+# window as SHIPPED_WINDOW_DAYS.
 BOARD_DONE_DAYS = 7
-# Rows one policy-filtered page may read. Offset and limit count PERMITTED
-# rows, so without this budget a large offset or a filter that denies nearly
-# everything scans the whole table, with a policy decision per row, per call.
+# Rows that one policy-filtered page can read. Offset and limit count PERMITTED
+# rows, so without it a large offset scans the whole table, with a policy
+# decision per row.
 TASK_SCAN_LIMIT = 10_000
 
 
@@ -108,9 +104,8 @@ def create_milestone(
     _bounded("milestone", title, description)
     db.validate_date("due_date", due_date, allow_clear=False)
     ts = db.now()
-    # the membership check belongs INSIDE the insert's transaction - bare, it
-    # opens its own connection, so a person removed from the crew between the
-    # check and the write still scopes the row (services/scope.py::resolve_write)
+    # Inside the transaction: the crew row lock that resolve_write takes must
+    # last until the insert.
     with db.transaction():
         tier, crew = scope.resolve_write(visibility, crew_id, actor=actor)
         visible, params = scope.visible_filter(
@@ -149,9 +144,8 @@ def create_milestone(
                 crew,
             ),
         )
-        # "team" is every person on the roster and the message quotes the
-        # title, so a scoped milestone tells nobody - its own list still shows
-        # the unlinked project to the people who can read it
+        # "team" is every person on the roster, so a scoped milestone tells
+        # nobody.
         if eng is None and project != "default" and tier == scope.WORKSPACE:
             from .notifications import notify
 
@@ -186,8 +180,6 @@ def update_milestone(
 ) -> dict:
     if status and status not in MILESTONE_STATUSES:
         raise ValueError(f"status must be one of {MILESTONE_STATUSES}")
-    # `if v` below keeps a whitespace title, and the row then has no name
-    # anywhere it is listed
     if title and not title.strip():
         raise ValueError("milestone title is required")
     _bounded("milestone", title, description)
@@ -210,13 +202,7 @@ def update_milestone(
         }
         target_id = max(engagement_id, 0) if engagement_id else int(current["engagement_id"] or 0)
         if target_id:
-            try:
-                target = _visible_link("engagements", target_id, actor)
-            except ValueError as exc:
-                # This is a relationship id from the body or current row, not
-                # the path milestone. Keep the established 400 contract while
-                # giving hidden and absent targets the same refusal.
-                raise ValueError(scope.missing_text("engagements", target_id)) from exc
+            target = _visible_link("engagements", target_id, actor)
             scope.assert_relationship_contains(
                 target["visibility"],
                 target["crew_id"],
@@ -440,9 +426,9 @@ def _create_task_locked(
     )
     ts = db.now()
     tier, cid = scope.resolve_write(visibility, crew_id, actor=actor)
-    # the event before the parents (hold_task_parents): an approval holds the
-    # event and then the engagement (review._approve_change_locked), and the
-    # other order deadlocks with it
+    # The event before the parents: an approval holds the event and then the
+    # engagement (review._approve_change_locked), and the reverse order
+    # deadlocks with it.
     if event_id:
         from .schedule import check_event_link
 
@@ -455,9 +441,6 @@ def _create_task_locked(
         task_crew_id=cid,
     )
     with db.transaction():
-        # the roster match blockers and questions already make: a typo'd or
-        # differently cased name landed as a phantom assignee that no My Day
-        # listed and no notification reached (users.resolve_teammate)
         assignee = users.resolve_teammate(assignee, actor=actor, label="assignee", allow_team=False)
         scope.assert_readable_by(tier, cid, assignee, label="assignee", author=actor)
         tid = db.execute(
@@ -507,8 +490,7 @@ def _create_task_locked(
         )
     from .mentions import scan
 
-    # title too: a short `todo: ask @mira ...` capture lands entirely in the
-    # title, and a mention there must ping like one in the description
+    # The title too: `todo: ask @mira ...` lands in the title alone.
     scan("task", tid, f"{title} {description}", actor=actor, link="/dashboard")
     return {"id": tid, "title": title, "status": "todo"}
 
@@ -526,9 +508,8 @@ def _visible_link(table: str, row_id: int, actor: str) -> dict:
         f"SELECT * FROM {table} WHERE id = ?",  # noqa: S608 -- table is a private constant
         (row_id,),
     )
-    # Reachable: the caller's transaction takes no lock on this row, so a
-    # concurrent delete can land between the visibility read above and this
-    # one. The refusal below is the correct answer either way.
+    # Nothing locks this row, so a person who deletes their own private row
+    # (services/my_data.py) can land between the two reads.
     if row is None:
         raise ValueError(scope.missing_text(table, row_id))
     return row
@@ -789,8 +770,8 @@ def consistent_task_rows(tasks: list[dict], viewer: scope.Viewer) -> list[dict]:
     ]
 
 
-# portfolio._WAIT_SATISFIED keys mirror this tuple - a new type needs its
-# satisfied-query there or /portfolio KeyErrors on the first wait using it
+# portfolio._WAIT_SATISFIED needs a query for each type
+# (tests/test_portfolio.py).
 WAITING_ON_TYPES = ("task", "blocker", "promise", "question")
 _WAITING_TABLES = {
     "task": "tasks",
@@ -812,20 +793,17 @@ def update_task(
     waiting_on: str = "",
     milestone_id: int = 0,
     engagement_id: int = 0,
-    # keyword-only and absent from the REST patch model on purpose: the forge
-    # webhook writes this link, a person never retypes it
+    # Not on the REST patch model: the forge webhook and the public API write
+    # this link.
     forge_url: str = "",
     *,
     actor: str = "system",
     origin: str = "human",
-    # suffix for the activity detail. A machine write must be able to say
-    # which channel it came through, or its row reads as a person's own edit
-    # in a ledger that can never be corrected.
+    # Suffix for the activity detail. It names the channel of a machine write,
+    # which otherwise reads as the person's own edit.
     note: str = "",
-    # whether the caller proved who they are (a personal key, a validated
-    # sign-in). Only _settle_acceptance reads it, and only to record the
-    # strength of the verdict a direct close stands in for. Defaults False so
-    # every machine path records the weaker, truthful thing.
+    # Whether the caller proved who they are. Only _settle_acceptance reads it.
+    # False by default, so a machine path records the weaker verdict.
     strong: bool = False,
     correlation_id: str = "",
     event_actor_kind: str = "",
@@ -879,8 +857,8 @@ def _update_task_locked(
     expected_status: str = "",
 ) -> dict:
     if expected_status and expected_status not in TASK_STATUSES:
-        # a 400, not a 409: a typo compares unequal forever, and a conflict
-        # tells the caller to reload and send the same value again
+        # A 400, not a 409: a conflict tells the caller to send the same value
+        # again.
         raise ValueError(f"expected_status must be one of {', '.join(TASK_STATUSES)}")
     waiting_type, waiting_id = validate_task_fields(
         {
@@ -899,11 +877,10 @@ def _update_task_locked(
     if not current:
         raise scope.missing("tasks", task_id)
     scope.assert_editable("tasks", current, actor, verb="update")
-    # Compare-and-set for the board's move. `current` above is a plain read:
-    # the compare holds only because routes/api.py::patch_task takes the row
-    # first (policy_context.hold_resource). Another caller that passes
-    # expected_status without holding the row compares a read that a
-    # concurrent move can change before this write lands.
+    # `current` is a plain read. The compare holds only because
+    # routes/api.py::patch_task holds the row first
+    # (policy_context.hold_resource). A caller that passes expected_status
+    # without the hold can overwrite a concurrent move.
     if expected_status and current["status"] != expected_status:
         raise db.Conflict(
             f"Task #{task_id} changed after you loaded the board."
@@ -918,21 +895,13 @@ def _update_task_locked(
             current["visibility"],
             current["crew_id"],
         )
-    # delegated work is closed by the sponsor's verdict, never by an agent
-    # marking it done - otherwise submit_for_acceptance is a paper wall.
+    # Only the sponsor's verdict closes delegated work. agent_verified is not
+    # exempt: approve_change applies every proposal with that origin, so any
+    # teammate could approve a plain `task` update in place of the sponsor.
     #
-    # No agent_verified exemption: approve_change applies EVERY proposal with
-    # exactly that origin, so exempting it made the guard void on the review
-    # path. An agent could file a generic `task` update proposal instead of
-    # submit_for_acceptance, and any human - not the sponsor - could approve
-    # it, with no reason on record and no override marking. accept_completion
-    # writes its own UPDATE and never routes through here, so the sponsor's
-    # real verdict is unaffected.
-    # void is refused OUTRIGHT on a delegated task, for anyone: voiding ends
-    # the delegation with no verdict and no trust signal, and it would strand
-    # the acceptance proposal pending forever (its apply raises on a task
-    # that is no longer open). The sponsor ends the delegation first - their
-    # verdict, or a reassignment - and voids the plain task after.
+    # Void is refused for everyone. It ends the delegation with no verdict, and
+    # an acceptance that still waits would set the voided task to done
+    # (delegation.accept_completion).
     if status == "void" and current["delegated_agent"]:
         raise ValueError(
             f"task #{task_id} is delegated - end the delegation first"
@@ -942,31 +911,18 @@ def _update_task_locked(
         from .users import is_agent
 
         if is_agent(actor):
-            # TerminalReject, not ValueError: an agent's own delegated-done
-            # proposal can never be approved into success, so approve_change
-            # must settle it rejected rather than reset it to pending, where
-            # it would clutter /review until a human rejects it by hand
+            # TerminalReject, not ValueError: no approval can ever apply this,
+            # and approve_change returns a ValueError to pending.
             raise db.TerminalReject(
                 f"task #{task_id} is delegated - submit_for_acceptance gets the"
                 " sponsor's verdict; only that closes it"
             )
-        # ...and no OTHER human either. Without this half, any teammate who
-        # can reach PATCH /api/tasks/{id} closes delegated work with one field -
-        # no sponsor verdict, no reason on record, no override marking, and no
-        # trust signal for the agent that did the work. review._sponsor_override
-        # is the path for acting when the sponsor cannot: it takes a reason and
-        # marks the verdict so it never feeds a streak.
-        #
-        # The sponsor themselves is allowed through: the verdict is theirs on
-        # either path, and refusing them here would make the acceptance
-        # proposal the only way to close work they already own.
+        # Another person is refused too: a direct close leaves no reason on
+        # record and no trust signal for the agent. review._sponsor_override is
+        # the door for a teammate who acts for the sponsor.
         _assert_sponsor(task_id, current, actor)
-    # Reassigning a delegated task away from its agent CLEARS the delegation
-    # (below), so it is the same transition wearing a different field. Guarded
-    # here or the refusal above is two PATCH calls deep: reassign to clear
-    # `delegated_agent` and `sponsor`, then close the now-undelegated task.
-    # That path also strands the acceptance proposal pending forever - its
-    # apply raises "already done", which resets it to pending on every verdict.
+    # A reassignment ends the delegation too (below). Without this check, two
+    # PATCH calls close the task past the refusal above.
     if assignee and current["delegated_agent"] and assignee != current["delegated_agent"]:
         _assert_sponsor(task_id, current, actor, verb="end this delegation")
     fields: dict[str, str | int | None] = {
@@ -1011,8 +967,6 @@ def _update_task_locked(
         raise ValueError("title cannot be blank")
     if committed_week == "-":
         fields["committed_week"] = None
-    # "-" clears any clearable field - the single write path must be able to
-    # unset a wrong due date without hand-editing the database
     for clearable, empty in (("due_date", None), ("assignee", ""), ("description", "")):
         if fields.get(clearable) == "-":
             fields[clearable] = empty
@@ -1020,19 +974,12 @@ def _update_task_locked(
         fields["completed_at"] = db.now()  # flow metrics read this, not updated_at
     elif status and status != "done" and current["status"] == "done":
         fields["completed_at"] = None
-    # the sentinel is resolved BEFORE the two tests below, not only into
-    # `fields`. Passed raw, the literal "-" reaches assert_readable_by, which
-    # asks whether a person named "-" is in the crew - so un-assigning a crew
-    # or private task is refused outright, and the only write path cannot
-    # undo an assignment it made.
+    # Emptied before the checks below, which would look for a person named "-".
     if assignee == "-":
         assignee = ""
     if assignee:
         assignee = users.resolve_teammate(assignee, actor=actor, label="assignee", allow_team=False)
         fields["assignee"] = assignee
-        # the same check create_task makes: a reassignment reaches a name the
-        # original write never saw, and an assignee who cannot read the task
-        # is given work that does not exist for them
         scope.assert_readable_by(
             current["visibility"],
             current["crew_id"],
@@ -1040,11 +987,9 @@ def _update_task_locked(
             label="assignee",
             author=current["created_by"],
         )
-    # reassigning a delegated task away from its agent ends the delegation -
-    # otherwise both parties see it as theirs. The contract fields go with it:
-    # they describe THAT delegation, and the next delegate would inherit a
-    # done-definition and a check-in date somebody wrote for a different party.
-    # A task marked done keeps both, as the record of what done meant.
+    # The contract fields describe the delegation that ends here, so the next
+    # delegate must not inherit them. A task marked done keeps them as its
+    # record.
     if assignee and current["delegated_agent"] and assignee != current["delegated_agent"]:
         fields["delegated_agent"] = ""
         fields["sponsor"] = ""
@@ -1057,16 +1002,15 @@ def _update_task_locked(
             (*fields.values(), db.now(), task_id),
         )
         db.log_activity(actor, "update_task", f"#{task_id} {status or 'edited'}{note}")
-        # The sponsor just answered the acceptance ask by hand, so the proposal
-        # waiting for that answer has to be settled here or it never can be.
+        # The sponsor's own close is the verdict that the waiting proposal asks
+        # for.
         if fields.get("status") == "done" and current["delegated_agent"]:
             _settle_acceptance(task_id, actor, strong, current["delegated_agent"])
         row = db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
         if row:
             if row["status"] == "void":
-                # search must never cite a voided task - leaving every other
-                # list is the whole meaning of the status. Un-voiding (setting
-                # any live status) falls through to index_record below.
+                # Search must never cite a voided task. Any live status indexes
+                # it again.
                 from .search import deindex_record
 
                 deindex_record("task", task_id)
@@ -1105,19 +1049,16 @@ def _assert_sponsor(task_id: int, task: dict, actor: str, verb: str = "close it"
     only the first leaves the second as a two-call bypass of the whole
     acceptance loop - no verdict, no reason on record, no override marking, no
     trust signal for the agent that did the work, and an acceptance proposal
-    stranded pending because its apply now raises "already done".
+    that no approval can apply (delegation.accept_completion).
 
     An unsponsored delegation is not refused: nobody holds it, so nobody's
     verdict is being taken. `review._sponsor_override` covers acting for a
     sponsor who cannot, and takes a reason for the record.
     """
     if task["sponsor"] and actor != task["sponsor"]:
-        # TerminalReject for an AGENT proposer, the same reason the
-        # delegated-done guard above uses one: approve_change applies with
-        # `actor = change["proposed_by"]`, so an agent-filed reassignment can
-        # never be approved into success - and a plain PermissionError lands in
-        # the generic handler, which resets the proposal to pending and
-        # boomerangs it on every future verdict.
+        # TerminalReject for an agent: a proposal applies as its proposer, so
+        # this one can never succeed, and approve_change returns a
+        # PermissionError to pending.
         from .users import is_agent
 
         if is_agent(actor):
@@ -1225,8 +1166,6 @@ def get_task(task_id: int, viewer: scope.Viewer = scope.NOBODY) -> dict:
     )
     if not row:
         raise scope.missing("tasks", task_id)
-    # what finishing it releases, resolved here so the peek and any other
-    # reader of one task get the same answer
     task = _redact_hidden_task_links(row)
     awaiting_acceptance = (
         db.query_one(
@@ -1242,10 +1181,6 @@ def get_task(task_id: int, viewer: scope.Viewer = scope.NOBODY) -> dict:
         "awaiting_acceptance": awaiting_acceptance,
         **downstream(task_id, viewer),
         "blockers": blocking(task_id, viewer),
-        # the finding that ASKED for this work, if one did. `source_finding_id`
-        # is stamped at conversion (services/insights.py), and reading it back
-        # lets a task that exists because a rule fired say so - the half of
-        # the loop that tells a reader whether the rule was worth keeping.
         "source_finding": _source_finding(task),
     }
 
@@ -1260,8 +1195,7 @@ def _redact_hidden_task_links(row: dict) -> dict:
     visible_routine = task.pop("visible_routine_id", None)
     if task.get("event_id") and visible_event is None:
         task["event_id"] = None
-    # a task shared wider than its routine (sharing.share_with_team) must
-    # not name a routine its new readers cannot open
+    # A task can be shared wider than its routine (sharing.share_with_team).
     if task.get("routine_id") and visible_routine is None:
         task["routine_id"] = None
     if task.get("milestone_id") and visible_milestone is None:
@@ -1379,8 +1313,8 @@ def redact_task_relationships(
         event_id = int(task.get("event_id") or 0)
         if event_id and (event_id not in meetings or not policy_permits("event", event_id)):
             task["event_id"] = None
-        # visibility alone: a routine has no project, so no policy entity
-        # (policy_context._TABLES has none)
+        # Visibility alone: a routine has no project, so policy_context._TABLES
+        # has no entry for it.
         if int(task.get("routine_id") or 0) and int(task["routine_id"]) not in routines:
             task["routine_id"] = None
         finding_id = int(task.get("source_finding_id") or 0)
@@ -1529,8 +1463,8 @@ def board_cards(
     from . import policy_context
     from .slas import STALE_WIP_DAYS
 
-    # the cutoff Health and the intervention queue use (intervention.py), so
-    # the three agree on what is stale
+    # The cutoff that Health and the intervention queue use, so the three
+    # agree.
     cutoff = datetime.fromisoformat(
         db.local_midnight_utc(db.today() - timedelta(days=STALE_WIP_DAYS))
     )
@@ -1575,12 +1509,8 @@ def _stored_moment(value: str | None):
     return moment.replace(tzinfo=UTC) if moment and moment.tzinfo is None else moment
 
 
-# How deep `downstream` follows the chain. Cycles are closed by the visited
-# set in `downstream`, NOT here - this bounds chain LENGTH, so one long chain
-# cannot turn a task-peek open into a hundred queries. Ten is far past any
-# real chain; the deepest the team has recorded is two. TRUNCATION is
-# reported, never arrival: a chain of exactly this many hops is counted in
-# full and must not claim it was cut short.
+# Bounds the chain LENGTH, so one task peek cannot cost a hundred queries. The
+# visited set in `downstream` closes cycles.
 _WAIT_DEPTH = 10
 
 
@@ -1607,9 +1537,6 @@ def _blocked_by(task_ids: set[int], viewer: scope.Viewer) -> list[dict]:
     frag, vp = scope.visible_filter(viewer, "tasks", alias="t")
     marks = ",".join("?" * len(task_ids))
     return db.query(
-        # neither terminal status: a finished task is not waiting on anything
-        # (listing it as released work would double-count what already
-        # landed), and a voided one never should have existed
         f"SELECT t.id, t.title, t.status, t.assignee, t.priority"  # noqa: S608 - marks are bound, visible_filter emits only bound marks
         f" FROM tasks t WHERE t.status NOT IN ('done', 'void') AND {frag}"
         f" AND t.waiting_on_type = 'task' AND t.waiting_on_id IN ({marks})"
@@ -1661,10 +1588,8 @@ def downstream(
     transitive, depth, truncated = len(frontier), 1, False
     while frontier:
         nxt = {t["id"] for t in permitted(_blocked_by(frontier, viewer))} - seen
-        # the next hop is read BEFORE the depth test, so `truncated` means work
-        # was really left uncounted rather than "the walk reached ten". A chain
-        # of exactly _WAIT_DEPTH hops is counted in full, and the peek must not
-        # tell that reader the chain runs deeper than it does.
+        # Read before the depth test, so `truncated` means that work was left
+        # uncounted.
         if not nxt:
             break
         if depth >= _WAIT_DEPTH:
@@ -1737,11 +1662,9 @@ def _task_rows(
     limit: int = TASK_LIST_LIMIT,
     offset: int = 0,
 ) -> list[dict]:
-    # Two filters, two placements. `t` is the LEFT JOIN's driving side, so it
-    # belongs in WHERE. `m` is the nullable side and belongs in the ON clause -
-    # in WHERE it would drop every task with no milestone and turn the join
-    # INNER. Without the `m` filter this column served a private milestone's
-    # title beside a workspace task (weekly.week_view has the same pair).
+    # `t` drives the join, so its filter is in WHERE. The joined tables keep
+    # theirs in ON: in WHERE it drops every task with no milestone, and without
+    # it a private milestone's title shows beside a workspace task.
     frag, vp = scope.visible_filter(viewer, "tasks", alias="t")
     mfrag, mp = scope.visible_filter(viewer, "milestones", alias="m")
     efrag, ep = scope.visible_filter(viewer, "engagements", alias="e")

@@ -199,6 +199,20 @@ def test_a_first_green_score_is_not_news(client, fresh_db):
     assert not any(i["kind"] == "health_moved" for i in delta.brief("ava", _viewer())["items"])
 
 
+def test_a_first_red_score_is_new_and_not_worse(fresh_db):
+    """An engagement with no earlier color did not get worse. Calling it worse
+    states a previous color that no snapshot holds."""
+    from app.services import engagements, work
+
+    users.ensure_user("ava")
+    engagements.create_engagement("Late", actor="ava")
+    for title in ("m1", "m2"):
+        work.create_milestone(title, project="Late", due_date="2020-01-01", actor="ava")
+    [moved] = [i for i in delta.brief("ava", _viewer())["items"] if i["kind"] == "health_moved"]
+    assert moved["headline"] == "Late is scored red for the first time"
+    assert moved["direction"] == "new"
+
+
 def test_a_finding_that_already_fired_is_not_new(client, fresh_db):
     """A rule re-firing weekly on the same subject is the same news. The
     (rule, subject, week) key makes a repeat a different ROW, so the comparison
@@ -722,7 +736,9 @@ def test_acceptance_is_sponsored_scoped_and_keeps_receipt(client):
 
     users.ensure_user("ava")
     users.ensure_user("mira")
+    users.ensure_user("bob")
     crew = crews.create_crew("Read summary", actor="ava")
+    crews.add_member(crew["id"], "bob", actor="ava")
     task = work.create_task(
         "Crew-only acceptance", visibility="crew", crew_id=crew["id"], actor="ava"
     )
@@ -740,6 +756,8 @@ def test_acceptance_is_sponsored_scoped_and_keeps_receipt(client):
     assert item["link"] == f"/review?id={proposal['proposal_id']}"
     assert {r["entity"] for r in item["receipts"][0]["refs"]} == {"proposal", "task"}
     assert delta.brief("mira", _viewer("mira"))["items"] == []
+    # bob can read the task, and the verdict is the sponsor's to give
+    assert delta.brief("bob", _viewer("bob"))["items"] == []
     assert not db.query("SELECT * FROM app_settings WHERE key LIKE 'delta_%'")
 
 

@@ -54,6 +54,17 @@ def test_a_document_for_an_absent_engagement_is_refused_by_name(client, fresh_db
     assert "no engagement #999999" in answer.json()["detail"]
 
 
+def test_a_document_cannot_name_an_engagement_its_writer_cannot_read(fresh_db):
+    """The refusal is the one an absent id gets, so it does not confirm that
+    somebody's private engagement exists."""
+    from app.services import engagements, users
+
+    users.ensure_user("ava")
+    hidden = engagements.create_engagement("Quiet deal", actor="ava", visibility="private")["id"]
+    with pytest.raises(ValueError, match=f"no engagement #{hidden}"):
+        documents.create_document("Plan", "# Plan", engagement_id=hidden, actor="bo")
+
+
 def test_a_document_is_a_report_and_an_upload_is_not(client):
     """The reader on Work → Reports sees what agents wrote and never somebody
     else's attached file."""

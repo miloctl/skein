@@ -24,12 +24,10 @@ def week_view(week: str = "") -> dict:
     tasks = redact_task_relationships(
         db.query(
             "SELECT t.*, m.title AS milestone_title FROM tasks t"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
-            # the milestone filter rides the ON clause, not the WHERE: in the WHERE it
-            # would drop every task with no milestone and turn the join INNER
-            # (services/scope.py::visible_filter names this placement)
+            # In ON, not WHERE, which would drop every task with no milestone.
             f" LEFT JOIN milestones m ON m.id = t.milestone_id AND m.{WORKSPACE_ONLY}"
-            # a voided task leaves the commitment line: it never should have
-            # existed, so counting it against kept-% punishes the correction
+            # A void task leaves the line. Otherwise the correction counts
+            # against kept-%.
             f" WHERE t.{WORKSPACE_ONLY} AND t.committed_week = ? AND t.status != 'void'"
             " ORDER BY t.assignee NULLS FIRST, t.id",
             (week,),
@@ -43,12 +41,10 @@ def week_view(week: str = "") -> dict:
         "done": done,
         "kept_percent": round(100 * done / len(tasks)) if tasks else None,
         "tasks": tasks,
-        # The Monday job may have ALREADY proposed this week's plan
-        # (propose_weekly_plan below). Without this the Health card said
-        # "Nothing committed yet - draft a plan" while that proposal sat
-        # pending in Approvals, and the drafter it invited filed a duplicate.
-        # id and summary only: the summary is built from workspace-tier task
-        # titles, the same tier every row of this view already carries.
+        # The Monday job can have proposed this week's plan already
+        # (_pending_plan_proposal). Without it, Health invites a second draft
+        # of the same week. The summary carries task ids from the workspace
+        # tier and no titles.
         "pending_proposal": _pending_plan_proposal(week),
     }
 
@@ -82,14 +78,13 @@ def draft_plan(week: str = "") -> dict:
     for h in humans:
         away_days = weekday_overlap(h["name"], monday)
         if away_days >= 3:
-            # committing tasks to someone away most of the week sets the
-            # kept-% up to lie - skip them, say so
+            # A plan for a person who is away most of the week makes the kept-%
+            # a lie, so they are skipped and reported.
             skipped.append({"person": h["name"], "away_days": away_days})
             continue
         rows = db.query(
-            # the workspace tier: the draft is one plan for the whole team,
-            # proposed to a reviewer who is in nobody's crew in particular,
-            # and every item carries its task title
+            # The workspace tier: one plan for the whole team, and every item
+            # carries its task title.
             "SELECT id, title, priority, due_date FROM tasks"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
             f" WHERE assignee = ? AND {WORKSPACE_ONLY} AND status IN ('todo', 'in_progress')"
             " AND (committed_week IS NULL OR committed_week != ?)"
@@ -110,14 +105,14 @@ def apply_plan(
     week_monday(week)
     if not task_ids:
         raise ValueError("no tasks in the plan")
-    # a task deleted or narrowed between draft and commit must not wedge the
-    # plan: update_task raises a ValueError for it, so apply what exists and
-    # report the ids that were skipped
+    # A task narrowed since the draft must not block the plan. update_task
+    # raises a ValueError for it, so the rest is applied and the skipped ids
+    # are reported.
     committed, skipped = [], []
     task_ids = list(dict.fromkeys(task_ids))  # a repeated id commits and counts once
-    # in id order, as the direct plan (routes/api.py::post_week_plan) holds
-    # them. An approved proposal arrives here holding nothing, and in draft
-    # order it holds one task the direct plan waits on, then waits on another.
+    # In id order, as the direct plan holds them
+    # (routes/api.py::post_week_plan). An approved proposal arrives here with
+    # no holds, and in draft order it deadlocks with that plan.
     for tid in sorted(t for t in task_ids if isinstance(t, int)):
         policy_context.hold_resource("task", tid)
     for tid in task_ids:
@@ -127,9 +122,8 @@ def apply_plan(
         except ValueError:
             skipped.append(int(tid))
     if not committed:
-        # "could not be committed", not "is gone": scope.missing gives the
-        # absent row and the unreadable row one sentence on purpose, so this
-        # cannot tell them apart - and it must not claim the deletion.
+        # scope.missing gives an absent row and a hidden row one answer, so
+        # this text must not claim a deletion.
         raise ValueError(
             "no task in the plan can be committed. Draft the week again from current tasks."
         )
@@ -158,8 +152,7 @@ def _propose_weekly_plan_locked(*, actor: str) -> dict:
     from .review import propose_change
 
     names = ", ".join(f"#{i['task_id']}" for i in draft["items"][:10])
-    # the reviewer must see who was left out and why - a silent skip reads
-    # as "covered everyone"
+    # A silent skip reads as "covered everyone".
     skipped = ""
     if draft["skipped_absent"]:
         who = ", ".join(f"{s['person']} ({s['away_days']}d)" for s in draft["skipped_absent"])

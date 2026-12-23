@@ -19,7 +19,7 @@ from ..services.private_notes import FB_GUARD
 SESSION_AGENT_ID = "default"
 
 
-def log_exchange(thread_id: str, user_text: str, assistant_text: str) -> None:
+def log_exchange(thread_id: str, owner: str, user_text: str, assistant_text: str) -> None:
     if config.EFFECTIVE_PROVIDER == "mock" or config.MODEL_PROVIDER_ERROR:
         return  # no session to keep in sync
     if not assistant_text.strip():
@@ -29,14 +29,14 @@ def log_exchange(thread_id: str, user_text: str, assistant_text: str) -> None:
     if any(FB_GUARD.match(ln) for ln in user_text.splitlines()):
         return
     try:
-        _append_exchange(thread_id, user_text, assistant_text)
+        _append_exchange(thread_id, owner, user_text, assistant_text)
     except Exception:
         logging.getLogger("skein.chat").exception(
             "session bridge write failed (thread=%s)", thread_id
         )
 
 
-def _append_exchange(thread_id: str, user_text: str, assistant_text: str) -> None:
+def _append_exchange(thread_id: str, owner: str, user_text: str, assistant_text: str) -> None:
     from strands.types.content import Message
     from strands.types.session import Session, SessionAgent, SessionMessage, SessionType
 
@@ -67,7 +67,11 @@ def _append_exchange(thread_id: str, user_text: str, assistant_text: str) -> Non
         # sessions through chat_threads, and the next claim of the id replayed
         # it. FOR SHARE makes a concurrent delete wait for this commit, and
         # its session delete then removes the rows written here.
-        if not db.query_one("SELECT 1 FROM chat_threads WHERE id = ? FOR SHARE", (thread_id,)):
+        # The owner too: another person can claim the id after the delete.
+        if not db.query_one(
+            "SELECT 1 FROM chat_threads WHERE id = ? AND owner = ? AND kind = 'solo' FOR SHARE",
+            (thread_id, owner),
+        ):
             return
         messages: list = []
         if repo.read_agent(thread_id, SESSION_AGENT_ID) is None:

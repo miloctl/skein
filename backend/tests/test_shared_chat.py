@@ -419,6 +419,25 @@ def test_identity_merge_revokes_an_invitation_to_an_existing_active_member(clien
     assert client.get(f"/api/shared-chats/{room['id']}", headers=target).json()["role"] == "steward"
 
 
+def test_private_feedback_is_refused_in_a_shared_chat(client):
+    """Each member can read the message, so the note about one of them is out."""
+    room, mira = create_room(client)
+    for text in (
+        "fb: dana - late again",
+        "@growth-mentor note: fb: dana - late again",
+        "\ufefffb: dana - late again",
+    ):
+        response = client.post(
+            f"/api/shared-chats/{room['id']}/messages",
+            json={"message": text, "client_key": "private-note"},
+            headers=mira,
+        )
+        assert response.status_code == 400
+        assert "Feedback notes are private" in response.json()["detail"]
+    messages = client.get(f"/api/shared-chats/{room['id']}/messages", headers=mira).json()
+    assert not [m for m in messages if "late again" in m["content"]]
+
+
 def test_shared_room_id_cannot_enter_the_solo_agent_route(client):
     room, mira = create_room(client)
     response = client.post(
@@ -682,6 +701,8 @@ def test_attention_carries_the_chat_badge_number(client):
     dana = auth("dana")
     invitation = invite(client, room["id"], mira, "dana")
     assert client.get("/api/attention", headers=dana).json()["chats"] == 1  # the invitation
+    # a typed name cannot open a shared chat, so its badge counts none
+    assert client.get("/api/attention", headers={"X-User": "dana"}).json()["chats"] == 0
 
     accept(client, dana, invitation["id"])
     post_message(client, room["id"], mira, "hello dana", "badge-key")

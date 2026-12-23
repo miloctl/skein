@@ -113,17 +113,17 @@ def raise_blocker(
     ts = db.now()
     with db.transaction():
         tier, cid = scope.resolve_write(visibility, crew_id, actor=actor)
-        # the meeting before the task: schedule.link_item holds the event and
-        # then the item row, and the reverse order deadlocks against it
+        # The event before the task: schedule.link_item holds the event and
+        # then the item row, and the reverse order deadlocks with it.
         if event_id:
             from .schedule import check_event_link
 
             check_event_link(event_id, actor=actor, tier=tier, crew_id=cid, label="blocker")
         if task_id:
             tfrag, tp = scope.visible_filter(scope.Viewer.for_actor(actor), "tasks", "task")
-            # FOR UPDATE: the status read here decides the flip to blocked
-            # below. Unlocked, a task finished between the two goes back to
-            # Blocked and loses its completed_at.
+            # FOR UPDATE: the status decides the flip below. Without it, a task
+            # that somebody finishes in between goes back to Blocked and loses
+            # its completed_at.
             task = db.query_one(
                 f"SELECT task.* FROM tasks task WHERE task.id = ? AND {tfrag} FOR UPDATE",  # noqa: S608 -- scope emits bound marks
                 (task_id, *tp),
@@ -137,9 +137,8 @@ def raise_blocker(
                 cid,
                 child_label="blocker",
             )
-        # author=actor: capture.py hardcodes owner=actor and post_standup
-        # passes owner=author, so without the self-exemption every private
-        # capture and standup that named a blocker was refused
+        # author=actor: capture and standups file a blocker with its author as
+        # the owner, and a private one would otherwise be refused.
         scope.assert_readable_by(tier, cid, owner, label="owner", author=actor)
         bid = db.execute(
             "INSERT INTO blockers (title, detail, owner, impact, task_id, source,"
@@ -164,8 +163,8 @@ def raise_blocker(
                 event_id or None,
             ),
         )
-        # a finished task stays finished: flipping it clears completed_at (flow
-        # metrics lose the completion) and brings a void task back into search
+        # The flip would clear a finished task's completed_at, and bring a void
+        # task back into search.
         if task_id and task is not None and task["status"] not in ("done", "void"):
             from .work import update_task
 
@@ -231,9 +230,8 @@ def _edit_blocker_locked(
     }
     if not fields:
         raise ValueError("nothing to update")
-    # the escalation clock follows the impact UNLESS the creator set a custom
-    # deadline. Without this, a blocker keeps the clock of the impact it was
-    # filed with, whatever impact it is edited to
+    # The escalation clock follows the impact, unless the creator set a custom
+    # deadline.
     if (
         impact
         and impact != row["impact"]
@@ -243,12 +241,13 @@ def _edit_blocker_locked(
     for clearable in ("detail", "owner"):
         if fields.get(clearable) == "-":
             fields[clearable] = ""
-    # the NEW owner is checked as a reader, not just the one raise_blocker
-    # checked: sweep_escalations quotes this blocker's title to whoever `owner`
-    # names at sweep time, and its comment claims the owner was already
-    # verified. Without this, an edit hands a crew blocker to a non-member and
-    # the sweep tells them its title.
+    # The new owner is checked too: sweep_escalations quotes the title to
+    # whoever `owner` names.
     if fields.get("owner"):
+        if fields["owner"] != row["owner"]:
+            from .users import resolve_teammate
+
+            fields["owner"] = resolve_teammate(str(fields["owner"]), actor, "owner")
         scope.assert_readable_by(
             row["visibility"], row["crew_id"], str(fields["owner"]), label="owner", author=actor
         )
@@ -282,21 +281,16 @@ def resolve_blocker(
             raise scope.missing("blockers", blocker_id)
         scope.assert_editable("blockers", row, actor, verb="resolve")
         if row["task_id"]:
-            # The task is held before the blocker write, the order the
-            # escalation sweep and every task write take. Without it, two
-            # resolves of a task's last two blockers each see the other
-            # blocker still open, neither releases the task, and it stays
-            # Blocked with no open blocker (task_unblocked false for both).
+            # The task before the blocker write, the order that every task
+            # write takes. Without the hold, two resolves of a task's last two
+            # blockers each see the other one open, and the task stays Blocked.
             from . import policy_context
 
             policy_context.hold_resource("task", int(row["task_id"]))
         if row["status"] == "resolved":
             raise ValueError(f"blocker #{blocker_id} is already resolved")
-        # The status check above decides this write, and the read took no
-        # lock - so the WHERE carries it too. Without the CAS both resolvers
-        # pass the check and both append: the detail ends up with two
-        # "Resolved:" lines, and the second caller must get the refusal above
-        # instead.
+        # The read above took no lock, so the WHERE repeats the status check.
+        # Without it, two resolvers both append a "Resolved:" line.
         settled = db.execute_rowcount(
             "UPDATE blockers SET status = 'resolved', resolved_at = ?, updated_at = ?,"
             " detail = detail || CASE WHEN ? != '' THEN chr(10) || 'Resolved: ' || ? ELSE '' END"
@@ -307,8 +301,9 @@ def resolve_blocker(
             raise ValueError(f"blocker #{blocker_id} is already resolved")
         task_unblocked = 0
         if row["task_id"]:
-            # un-block the linked task that raise_blocker flipped, unless
-            # another blocker still holds it
+            # Released unless another open blocker holds it. Nothing records
+            # who set `blocked`, so a task that a person set by hand is
+            # released too.
             task_unblocked = db.execute_rowcount(
                 "UPDATE tasks SET status = 'in_progress', updated_at = ?"
                 " WHERE id = ? AND status = 'blocked' AND NOT EXISTS ("
@@ -340,8 +335,8 @@ def resolve_blocker(
             changes=("status", "resolved_at"),
         )
 
-        # Each notification has one authoritative source. This text names only
-        # the waiting task, so an exact task decision governs the whole body.
+        # The text names only the waiting task, so that task's policy decision
+        # covers the whole body.
         waiting = db.query(
             "SELECT id, title, assignee FROM tasks"
             " WHERE waiting_on_type = 'blocker' AND waiting_on_id = ?",
@@ -372,8 +367,8 @@ def resolve_blocker(
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
         age = datetime.now(UTC) - created
-        # the workspace tier only: the funeral is addressed to "team", which is
-        # every person on the roster, and it quotes the blocker's own title
+        # "team" is every person on the roster, and the message quotes the
+        # title.
         if age >= timedelta(days=3) and row["visibility"] == scope.WORKSPACE:  # the Blocker Funeral
             from .notifications import notify
 
@@ -478,20 +473,17 @@ def _sweep_escalations_locked() -> list[dict]:
     """Flip aged open blockers to escalated; called by the scheduler and tests."""
     escalated = []
     now_dt = datetime.now(UTC)
-    for b in db.query("SELECT * FROM blockers WHERE status = 'open'"):
+    # In task order, as a week plan holds its tasks: the sweep is one
+    # transaction, and the other order deadlocks. users.rename_user takes no
+    # order, so the two can still cross, and the loser rolls back.
+    for b in db.query("SELECT * FROM blockers WHERE status = 'open' ORDER BY task_id, id"):
         created = datetime.fromisoformat(b["created_at"])
         if created.tzinfo is None:
             created = created.replace(tzinfo=UTC)
         if now_dt - created >= timedelta(hours=b["escalate_after_hours"]):
-            # Hold the linked TASK before writing this blocker. The notice this
-            # sweep files carries a policy snapshot derived from the task's
-            # engagement, so a relink landing mid-sweep files a notice whose
-            # body and whose snapshot describe different projects. Per blocker
-            # the task comes ahead of the blocker write, and the ledger rows
-            # queue until commit (services/policy_context.py::hold_resource).
-            # The whole sweep is one transaction, so from the second due
-            # blocker on, a task hold follows the earlier blockers' row locks:
-            # only the first blocker matches the enforcement paths' order.
+            # The task before this blocker's write, as in resolve_blocker. The
+            # notice carries a policy snapshot of the task's engagement, so a
+            # relink in between files a notice that describes two projects.
             from . import policy_context
 
             if b["task_id"]:
@@ -503,8 +495,8 @@ def _sweep_escalations_locked() -> list[dict]:
             )
             if not claimed:  # resolved between our read and write
                 continue
-            # The sweep owns this transition, and a subscriber tracking blocker
-            # state has no other way to learn it happened.
+            # A subscriber has no other way to learn that the sweep changed the
+            # state.
             _emit_blocker_event(
                 "skein.blocker.updated",
                 b["id"],
@@ -515,17 +507,10 @@ def _sweep_escalations_locked() -> list[dict]:
             )
             from .notifications import notify
 
-            # Every tier escalates - a crew blocker that silently never
-            # escalates is a worse outcome than one nobody is told about. But
-            # the message quotes the title, so it goes to the owner alone: the
-            # "team" fallback addresses the whole roster, and an owner is the
-            # only name here checked as a reader - by raise_blocker at
-            # creation and by edit_blocker on every change to it.
-            #
-            # Re-checked HERE too, because both of those are WRITE-time and
-            # this job runs hourly forever: somebody removed from the crew
-            # afterwards was a legitimate owner when the blocker was raised,
-            # and scope.audience makes the opposite promise about removal.
+            # Every tier escalates, but the message quotes the title, so a
+            # scoped blocker is announced to its owner alone and never to
+            # "team". The owner is checked again here, because a person can
+            # leave the crew after the blocker was raised.
             owner_reads = b["owner"] and scope.can_read(
                 b["visibility"],
                 b["crew_id"],

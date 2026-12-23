@@ -20,8 +20,7 @@ import { useEffect, useId, useRef, useState } from "react";
 export function MermaidDiagram({ code }: { code: string }) {
   const [svg, setSvg] = useState("");
   const [failed, setFailed] = useState(false);
-  // useId carries colons, which are not legal in the DOM id mermaid assigns
-  const id = useId().replace(/:/g, "");
+  const id = useId();
   // The wrapper is rendered on every path, so this ref is attached before the
   // effect runs, and the palette is read off the element rather than off
   // document.documentElement - so a diagram picks up the theme pack and

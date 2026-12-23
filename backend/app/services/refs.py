@@ -28,13 +28,9 @@ from . import policy_context, scope
 
 ResourceFilter = Callable[[str, int, dict[str, str]], bool]
 
-# entity word -> the surface that renders one row of it. `task` is the only
-# one with a panel (`?task=` opens it over whatever page the reader is on);
-# the rest land on a page with an anchor, and the anchor is the row's id.
-#
-# Kept in step with frontend/lib/entity-ref.ts, which turns these into hrefs.
-# A word added here and not there renders as plain text, which is the safe
-# direction - the reverse invents a link to a page that cannot show the row.
+# Entity word -> the page that shows one row of it. Kept in step with
+# frontend/lib/entity-ref.ts (tests/test_agenda_refs.py): a word missing there
+# renders as plain text.
 TARGETS = {
     "task": "task",
     "milestone": "milestone",
@@ -50,9 +46,8 @@ TARGETS = {
     "event": "event",
 }
 
-# Constant schema names, used only AFTER scope and policy permit the row. A
-# title resolved before that check would republish a private row through a
-# report chip even though its id was correctly filtered out.
+# Read only AFTER scope and policy permit the row, or a chip republishes a
+# private title.
 _TITLE_SOURCE = {
     "task": ("tasks", "title"),
     "milestone": ("milestones", "title"),
@@ -69,14 +64,9 @@ _TITLE_SOURCE = {
 
 _REF = re.compile(r"\b(" + "|".join(TARGETS) + r")\s+#(\d+)\b", re.IGNORECASE)
 
-# A row's own title, as every producer quotes it: `task #12 'Wire the gate' …`
-# (wording.quoted, which the generators and receipt producers call). The title
-# is free text a person typed and it must NOT be parsed - a task called
-# "Follow up on decision #4" otherwise linked its receipt to whatever decision
-# holds id 4, which is the wrong-row link this whole module exists to avoid.
-# [^'\n], not [^']: artifact bodies are multi-line, and an unbalanced
-# apostrophe on one line must not pair across lines - that swallowed the next
-# line's genuine reference and could expose a quoted title as parseable frame.
+# A row's own title, as producers quote it (wording.quoted): a person's text,
+# so a task called "Follow up on decision #4" must not link. [^'\n], so an
+# unbalanced apostrophe does not pair across lines.
 _QUOTED = re.compile(r"'[^'\n]*'")
 
 
@@ -94,12 +84,7 @@ def refs(text: str, *, quoted: bool = True) -> list[dict]:
     Deduped on (entity, id): "task #12 waiting on task #12" is a cycle a
     producer can emit, and two chips for one row reads as two rows.
     """
-    # blanked, not removed: the offsets must keep matching the original string,
-    # because `splitReceipt` walks the same sentence to place the links. It
-    # matches the FIRST occurrence of each reference, so when the frame and a
-    # quoted title both name one row the link lands on the quoted copy - the
-    # right target, one occurrence early, and the only cost of parsing here
-    # rather than shipping offsets on every receipt.
+    # Blanked with spaces, so the words on each side stay apart.
     frame = _QUOTED.sub(lambda m: " " * len(m.group(0)), text or "") if quoted else text or ""
     out: list[dict] = []
     seen: set[tuple[str, int]] = set()
@@ -171,10 +156,8 @@ def readable_refs(
         if table in scope.CLASSIFIED:
             visible, params = scope.visible_filter(viewer, table)
         else:
-            # findings carry no tier (scope.UNSCOPED): the rules read the
-            # workspace tier only, and policy_context.existing() admitted the
-            # id above. visible_filter raises KeyError here, and every read
-            # of an artifact whose lead names a finding answered 500.
+            # findings carry no tier (scope.UNSCOPED), and visible_filter
+            # raises KeyError for them. policy_context admitted the id above.
             visible, params = "TRUE", []
         marks = ", ".join("?" for _ in ids)
         for title_row in db.query(

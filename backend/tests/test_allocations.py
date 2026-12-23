@@ -56,6 +56,24 @@ def test_capacity_and_conflicts_ignore_out_of_window_allocations(fresh_db):
     assert portfolio.allocation_conflicts()[0]["person"] == "alice"
 
 
+def test_a_private_engagement_takes_no_staffing_change_from_an_outsider(fresh_db):
+    """Ids are sequential integers. A refusal that differs from the one for an
+    absent row tells a caller which private engagements exist, and no refusal
+    lets them delete its staffing."""
+    from app.services import engagements, users
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    hidden = engagements.create_engagement("Quiet", actor="ava", visibility="private")["id"]
+    staffed = engagements.allocate("ava", hidden, 50, actor="ava")["id"]
+
+    with pytest.raises(fresh_db.NotFound, match=rf"^no engagement #{hidden}$"):
+        engagements.allocate("bo", hidden, 50, actor="bo")
+    with pytest.raises(fresh_db.NotFound, match=rf"^no allocation #{staffed}$"):
+        engagements.deallocate(staffed, actor="bo")
+    assert [r["id"] for r in fresh_db.query("SELECT id FROM allocations")] == [staffed]
+
+
 def test_deallocate_removes_row_and_missing_id_404s(client):
     from app.services import engagements, users
 
@@ -224,6 +242,38 @@ def _viewer(name):
     from app.services import scope
 
     return scope.Viewer(name, True)
+
+
+def test_what_if_answers_whoever_can_read_the_request(fresh_db):
+    """The intake list shows a crew request to its crew, so what-if must find
+    it for them. For everybody else it does not exist."""
+    from app.services import crews, intake, portfolio, users
+
+    for name in ("ava", "bob"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    request = intake.submit_request("Quiet ask", actor="ava", visibility="crew", crew_id=crew)["id"]
+    assert portfolio.what_if(request, ["ava"], viewer=_viewer("ava"))["request"]["id"] == request
+    with pytest.raises(fresh_db.NotFound):
+        portfolio.what_if(request, ["ava"], viewer=_viewer("bob"))
+
+
+def test_what_if_shows_the_nearest_window_and_hides_what_kind_it_is(fresh_db):
+    """If only hidden PTO showed as "away", the word would say which hidden
+    windows are PTO. A later window must not cover the one that comes first."""
+    from app.services import absences, intake, portfolio, users
+
+    for name in ("ava", "bob"):
+        users.ensure_user(name)
+    near, far = ((fresh_db.today() + timedelta(days=n)).isoformat() for n in (3, 30))
+    for day in (far, near):
+        absences.add_absence("ava", day, day, "focus", actor="ava", dates_shared=True)
+        absences.add_absence("bob", day, day, "pto", actor="bob", visibility="workspace")
+    request = intake.submit_request("Need hands", actor="bob")["id"]
+    shown = [
+        p["upcoming_absence"] for p in portfolio.what_if(request, ["ava", "bob"])["projection"]
+    ]
+    assert shown == [f"away {near}..{near}", f"pto {near}..{near}"]
 
 
 def test_time_away_reaches_the_team_as_far_as_its_person_chose(client, fresh_db, monkeypatch):
@@ -403,6 +453,33 @@ def test_time_away_filed_for_a_teammate_is_theirs_with_the_dates_shared(fresh_db
     told = fresh_db.query_one("SELECT message FROM notifications WHERE \"user\" = 'mira'")
     assert "lead recorded time away for you" in told["message"]
     assert absences.weekday_overlap("mira", date(2026, 8, 10))
+
+
+def test_a_hidden_kind_counts_as_a_day_away(fresh_db):
+    """The week draft shows who it skipped. If only a hidden PTO day counted,
+    the skip tells the team which hidden windows are PTO."""
+    from app.services import absences, users
+
+    monday = date(2026, 8, 10)
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    day = monday.isoformat()
+    absences.add_absence("ava", day, day, "focus", actor="ava", dates_shared=True)
+    absences.add_absence("bo", day, day, "focus", actor="bo", visibility="workspace")
+    assert absences.weekday_overlap("ava", monday) == 1
+    assert absences.weekday_overlap("bo", monday) == 0
+
+
+def test_a_hidden_day_off_outranks_an_advisory_window(fresh_db):
+    """The precedence reads the real kind. Compared as shown, the hidden PTO
+    day loses to on call, and capacity counts a person who is away."""
+    from app.services import absences, users
+
+    users.ensure_user("ava")
+    day = fresh_db.today().isoformat()
+    absences.add_absence("ava", day, day, "oncall", actor="ava", visibility="workspace")
+    absences.add_absence("ava", day, day, "pto", actor="ava", dates_shared=True)
+    assert absences.away_today() == {"ava": "away"}
 
 
 def test_listing_time_away_keeps_the_soonest_windows(fresh_db, monkeypatch):

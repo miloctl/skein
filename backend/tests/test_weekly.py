@@ -138,6 +138,64 @@ def test_weekly_draft_and_plan_via_review_inbox(client, fresh_db):
     assert "skipped" in weekly.propose_weekly_plan(actor="scheduler")
 
 
+def test_a_void_task_leaves_the_commitment_line(client):
+    """A void task is a correction. On the line, it counts as a promise that
+    the team did not keep."""
+    from app.services import weekly
+
+    ids = [client.post("/api/tasks", json={"title": t}).json()["id"] for t in ("real", "mistake")]
+    weekly.apply_plan(weekly.current_week(), ids, actor="tester")
+    client.patch(f"/api/tasks/{ids[1]}", json={"status": "void"})
+    week = client.get("/api/week").json()
+    assert (week["committed"], [t["id"] for t in week["tasks"]]) == (1, [ids[0]])
+
+
+def test_a_plan_that_waits_for_another_week_is_not_this_weeks(fresh_db):
+    """Health hides "Draft a plan" while a proposal waits. One that is still
+    unread from last week must not hide it."""
+    from app.services import review, weekly, work
+
+    task = work.create_task("real", actor="tester")["id"]
+    last = weekly.current_week(-1)
+    change = review.propose_change(
+        "weekly_plan", "create", {"week": last, "task_ids": [task]}, actor="scheduler"
+    )
+    assert weekly.week_view()["pending_proposal"] is None
+    assert weekly.week_view(last)["pending_proposal"]["id"] == change["id"]
+
+
+def test_the_draft_names_no_private_task(fresh_db):
+    """The draft is one plan for the whole team, and it prints every title."""
+    from app.services import users, weekly, work
+
+    users.ensure_user("ava")
+    shared = work.create_task("open work", assignee="ava", actor="ava")["id"]
+    work.create_task("quiet work", assignee="ava", actor="ava", visibility="private")
+    assert [i["task_id"] for i in weekly.draft_plan()["items"]] == [shared]
+
+
+def test_the_proposed_plan_says_who_was_left_out(fresh_db, pinned_clock):
+    """A plan that skips a person without a word reads as a plan for everyone."""
+    from datetime import timedelta
+
+    from app.services import absences, users, weekly, work
+
+    for name in ("ava", "dana"):
+        users.ensure_user(name)
+        work.create_task(f"work for {name}", assignee=name, actor=name)
+    monday = weekly.week_monday(weekly.current_week())
+    absences.add_absence(
+        "dana",
+        monday.isoformat(),
+        (monday + timedelta(days=4)).isoformat(),
+        dates_shared=True,
+        actor="dana",
+    )
+    weekly.propose_weekly_plan(actor="scheduler")
+    summary = fresh_db.query_row("SELECT summary FROM pending_changes")["summary"]
+    assert "skipped for absence: dana (5d)" in summary, summary
+
+
 def test_committed_week_validation(client):
     t = client.post("/api/tasks", json={"title": "x"}).json()
     r = client.patch(f"/api/tasks/{t['id']}", json={"committed_week": "next week"})
@@ -171,6 +229,52 @@ def test_agent_recorded_promises_surface_in_week_open(fresh_db):
     opened = rituals.week_open(actor="mira", force=True)
     assert "Recorded by agents" in opened["markdown"]
     assert "send the SOW" in opened["markdown"]
+
+
+def test_the_week_brief_lists_no_promise_that_is_owed_to_the_team(fresh_db):
+    """A received promise is the other side's to keep, and
+    promises.chase_received watches it. In the brief it reads as the
+    recorder's own obligation."""
+    from app.services import promises, rituals, users
+
+    users.ensure_user("mira")
+    users.ensure_user("scribe", kind="agent")
+    for actor in ("mira", "scribe"):
+        promises.add_promise(
+            f"ZZOWED to {actor}", to_whom="Acme", direction="received", actor=actor
+        )
+    promises.add_promise("send the SOW", actor="mira")
+    opened = rituals.week_open(actor="mira", force=True)
+    assert "send the SOW" in opened["markdown"] and "ZZOWED" not in opened["markdown"]
+
+
+def test_the_close_out_quotes_no_proposal_that_waits_for_one_person(fresh_db):
+    """The report is a workspace artifact, and a proposal's summary quotes
+    the text it was made from."""
+    from app.services import ingest, rituals, users
+
+    users.ensure_user("mira")
+    ingest.ingest_notes("decision: ZZSECRET hire", actor="mira", private=True)
+    ingest.ingest_notes("decision: ship on Friday", actor="mira")
+    fresh_db.execute("UPDATE pending_changes SET created_at = ?", (_ago(5),))
+    closed = rituals.week_close(actor="mira", force=True)
+    assert "ship on Friday" in closed["markdown"] and "ZZSECRET" not in closed["markdown"]
+
+
+def test_the_close_out_dates_a_stuck_engagement_on_the_team_day(fresh_db, monkeypatch):
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import engagements, rituals
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    eid = engagements.create_engagement("Atlas", actor="mira")["id"]
+    fresh_db.execute(
+        "UPDATE engagements SET status = 'closing', updated_at = '2026-08-06T01:00:00+00:00'"
+        " WHERE id = ?",
+        (eid,),
+    )
+    assert "(since 2026-08-05)" in rituals.week_close(actor="mira", force=True)["markdown"]
 
 
 @pytest.mark.parametrize("job_name", ["weekly-plan", "stale-wip-nudge"])

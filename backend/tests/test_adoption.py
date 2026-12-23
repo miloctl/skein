@@ -60,6 +60,26 @@ def test_a_read_registers_the_person_without_counting_an_action(client, fresh_db
     assert client.get("/api/adoption").json()["weekly_active_users"] == 1
 
 
+def test_a_tally_that_fails_costs_neither_the_request_nor_the_other_tallies(fresh_db, monkeypatch):
+    """The write shares the request's transaction. A failed statement aborts
+    all of it, so without a savepoint the person's own change is lost."""
+    from app.services import adoption, users
+
+    monkeypatch.setattr(adoption, "FLUSH_SECONDS", 3600.0)
+    adoption.record_use("cy", "web")  # arms the clock, so the next two are one batch
+    adoption.record_use("ava", "web")
+    adoption.record_use("bo", "web")
+    fresh_db.execute(
+        'INSERT INTO tool_usage (day, "user", surface, actions) VALUES (?, ?, ?, ?)',
+        (fresh_db.today().isoformat(), "ava", "web", 2**63 - 1),
+    )
+    with fresh_db.transaction():
+        adoption.flush()
+        users.ensure_user("dana")
+    assert fresh_db.query_one("SELECT 1 FROM users WHERE name = 'dana'")
+    assert fresh_db.query_one("SELECT 1 FROM tool_usage WHERE \"user\" = 'bo'")
+
+
 def test_record_use_buffers_between_flushes(fresh_db, monkeypatch):
     from app.services import adoption
 

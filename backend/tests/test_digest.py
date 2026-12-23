@@ -20,6 +20,41 @@ def test_narrator_hook_used_and_fail_safe(fresh_db):
         digest.set_narrator(None)
 
 
+def test_the_narrator_runs_before_the_digest_lock(fresh_db, monkeypatch):
+    """The narrator calls a model. Under the artifact lock, a second publish
+    waits for that call and answers 503."""
+    from app import db
+    from app.services import digest
+
+    steps: list[str] = []
+    real_lock = db.name_lock
+
+    def lock_spy(namespace, name):
+        if namespace == db.LOCK_ARTIFACT:
+            steps.append("lock")
+        real_lock(namespace, name)
+
+    def narrate(markdown):
+        steps.append("narrate")
+        return markdown
+
+    monkeypatch.setattr(db, "name_lock", lock_spy)
+    monkeypatch.setattr(digest, "_narrator", narrate)
+    digest.publish_digest(actor="tester")
+    assert steps == ["narrate", "lock"]
+
+
+def test_the_digest_counts_no_review_that_waits_for_one_person(fresh_db):
+    """Every reader gets the digest. A count that includes a private review
+    tells the roster that one exists."""
+    from app.services import digest, ingest, users
+
+    users.ensure_user("mira")
+    ingest.ingest_notes("decision: ship on Friday", actor="mira")
+    ingest.ingest_notes("decision: hire a lead", actor="mira", private=True)
+    assert "Pending reviews awaiting a human: 1\n" in digest.build_digest() + "\n"
+
+
 def test_the_narrator_spend_is_recorded(fresh_db, monkeypatch):
     """The narrator is a model call on every digest. Unrecorded, it reached no
     usage report and no monthly budget."""

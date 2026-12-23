@@ -1603,3 +1603,127 @@ def test_two_identical_filings_in_flight_land_one_proposal(fresh_db, monkeypatch
     landed = [r for r in results if isinstance(r, int)]
     assert len(landed) == 1 and ("duplicate", landed[0]) in results
     assert len(fresh_db.query("SELECT 1 FROM pending_changes WHERE status = 'pending'")) == 1
+
+
+def test_two_people_who_ask_for_one_change_get_two_reviews(fresh_db):
+    """The gate files as the agent. Each review is judged on its requester,
+    so the second one is not a duplicate of the first."""
+    from app.services import review
+
+    ids = {
+        review.propose_change(
+            "task", "create", {"title": "twin"}, actor="scout", requested_by=requester
+        )["id"]
+        for requester in ("ava", "bo")
+    }
+    assert len(ids) == 2
+
+
+def test_a_reader_that_omits_the_payload_fails_instead_of_publishing(fresh_db):
+    """The tier of a create is in its payload. Read as absent, a private
+    create resolves to workspace and reaches every reader."""
+    from app.services import review, scope
+
+    row = {"entity": "note", "action": "create", "entity_id": None, "result_id": None}
+    with pytest.raises(KeyError, match="payload"):
+        review._readable([row], scope.NOBODY)
+    with pytest.raises(KeyError, match="payload"):
+        review._assert_judgeable({**row, "id": 1}, scope.NOBODY)
+
+
+def test_the_queue_withholds_the_saved_policy_decision(fresh_db):
+    """It carries the requester's groups and directory attributes."""
+    from app.services import review
+
+    review.propose_change(
+        "task",
+        "create",
+        {"title": "t"},
+        actor="scout",
+        policy_context={"input": {"subject": {"groups": ["finance"]}}},
+    )
+    (row,) = review.list_changes()
+    assert "policy_context" not in row
+
+
+def test_a_person_agents_record_shows_to_its_owner_alone(fresh_db):
+    """`bo-mcp` acts for bo, so its approval rate is a judgment of bo."""
+    from app.services import review, scope, users
+
+    users.ensure_user("bo")
+    users.ensure_agent_identity("bo-mcp", owner="mcp")
+    first = review.propose_change("task", "create", {"title": "one"}, actor="bo-mcp")
+    review.approve_change(first["id"], actor="ava", strong=True)
+    review.propose_change("task", "create", {"title": "two"}, actor="bo-mcp")
+
+    def record(name):
+        (row,) = review.list_changes("pending", scope.Viewer(name, True))
+        return row["record"]
+
+    assert record("ava") is None
+    assert record("bo")["approved"] == 1
+
+
+def test_a_storage_fault_is_not_shown_as_an_empty_worklog(fresh_db, monkeypatch):
+    """ "No notes" beside a live Approve control is a statement about the work."""
+    from app.services import delegation, review, scope
+
+    tid = _delegated_task(fresh_db)
+    delegation.submit_completion(tid, "done", actor="scout")
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(delegation, "list_worklog", broken)
+    with pytest.raises(RuntimeError, match="connection lost"):
+        review.list_changes("pending", scope.Viewer("mira", True))
+
+
+def test_a_deleted_target_settles_before_a_policy_judges_it(fresh_db, monkeypatch):
+    """The policy refresh reads a deleted row as unclassified. A workplace
+    rule that denies those leaves the proposal pending, and every queue hides
+    a proposal with a deleted target."""
+    from app import config
+    from app.extensions import PolicyContribution, PolicyDecision, PolicyEffect, SkeinModule
+    from app.extensions.core import core_module
+    from app.extensions.registry import ExtensionRegistry
+    from app.services import collab, review, scope, users
+    from app.tools._gate import gated_write
+
+    def deny_unclassified(request):
+        if request.resource.type == "note_edit" and not request.resource.classification:
+            return PolicyDecision(PolicyEffect.DENY)
+        return None
+
+    registry = ExtensionRegistry.build(
+        (
+            core_module(),
+            SkeinModule(
+                module_id="acme.workplace",
+                version="1.0.0",
+                extension_api="1.0",
+                minimum_core="0.2.0",
+                maximum_core_exclusive="0.7.0",
+                policies=(PolicyContribution("acme.workplace.policy", deny_unclassified),),
+            ),
+        )
+    )
+    monkeypatch.setattr(config, "AGENT_REVIEW", True)
+    for name in ("mira", "ops"):
+        users.ensure_user(name)
+    note = collab.save_note("vendor", "call on Friday", actor="ops")
+    with _turn("mira", strong=False):
+        edit = json.loads(
+            gated_write(
+                "note_edit", "update", {"content": "call on Monday"}, lambda: {}, note["id"]
+            )
+        )
+    collab.delete_note(note["id"], actor="ops")
+    with pytest.raises(ValueError, match="auto-rejected"):
+        review.approve_change(
+            edit["id"],
+            actor="ops",
+            strong=True,
+            viewer=scope.Viewer("ops", True),
+            policy_registry=registry,
+        )

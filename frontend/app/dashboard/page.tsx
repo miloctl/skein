@@ -413,8 +413,8 @@ function AbsenceForm({
   const empty = { person: "", starts_on: "", ends_on: "", kind: "pto" };
   const [draft, setDraft] = useState(empty);
   const [adding, setAdding] = useState(false);
-  // a weak identity reads no private row, so both narrower choices would
-  // file a window its own person cannot open
+  // a weak identity reads no private row, so the server refuses both narrower
+  // choices from it (extensions/fastapi.py)
   const strong = useStrongIdentity();
   const [sees, setSees] = useRememberedAudience<TeamSees>(
     "absence",
@@ -1128,7 +1128,7 @@ export default function Dashboard() {
                       <span className="mt-0.5 block text-ink-3">
                         {planDiff.drafts_lesson
                           ? "Closing drafts a lesson from this, for somebody to approve on Review. Editing the playbook file stays a human job."
-                          : "This engagement is not workspace-wide, so closing drafts no lesson."}
+                          : "Closing drafts no lesson from this."}
                       </span>
                     </span>
                   ) : null}

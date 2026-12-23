@@ -422,6 +422,7 @@ def test_a_failed_connect_is_a_field_not_an_error(client, sealed):
         "http://127.0.0.1:8000/mcp",
         "http://[::ffff:127.0.0.1]:8000/mcp",
         "http://localhost/mcp",
+        "http://0.0.0.0:8000/mcp",  # a connect to it reaches this host
         "http://169.254.169.254/latest/",
         # IPv6 forms that embed the metadata address: 6to4, and Teredo with
         # its obfuscated client field

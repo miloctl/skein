@@ -52,9 +52,8 @@ class Tunable:
 
     name: str
     label: str
-    # a CALLABLE, never a value: config is reloaded by the suite and by
-    # test_model_providers.py, so a default captured at import time would go
-    # stale against the module it is supposed to mirror
+    # A CALLABLE, never a value: the suite and test_model_providers.py reload
+    # config, and a default captured at import then goes stale.
     default: Callable[[], float]
     floor: int
     ceiling: int
@@ -187,7 +186,7 @@ def member_deadline() -> float:
     settings read fails: a turn must not die because a lookup did.
 
     Lives here so agents/team_agent.py reads the number through the service
-    layer instead of importing a route. _member_timeout below still reaches
+    layer instead of importing a route. _member_timeout above still reaches
     routes/chat.py for the DEFAULT, so the import is deferred rather than
     removed - what this buys is one lazy hop at call time in place of a second
     literal in team_agent.py, which the comment on team_agent.py::READ_TIMEOUT_S
@@ -215,12 +214,9 @@ def default_of(name: str) -> int:
 
 
 def _overrides() -> dict[str, int]:
-    # A RANGE, not LIKE: `_` is LIKE's single-character wildcard, so
-    # `key LIKE 'tuning_%'` also matched `tuningXchat_limit` - and the slice
-    # below then read it as the knob `chat_limit`, letting a foreign key in
-    # this shared table drive a live rate limit. The range is also an index
-    # scan on the primary key instead of the full table scan LIKE forced,
-    # which matters because this runs per rate-limit check.
+    # A RANGE, not LIKE: `_` is a LIKE wildcard, so `tuning_%` also matches
+    # `tuningXchat_limit` and lets a foreign key drive a live limit. The range
+    # is also an index scan, and this runs on each rate-limit check.
     rows = db.query(
         "SELECT key, value FROM app_settings WHERE key >= ? AND key < ?",
         (PREFIX, PREFIX[:-1] + chr(ord(PREFIX[-1]) + 1)),
@@ -261,10 +257,8 @@ def effective(name: str) -> int:
     if got is None:
         return default_of(name)
     knob = BY_NAME[name]
-    # A stored value outside the current bounds is IGNORED rather than
-    # clamped: bounds move between releases, and silently running at a
-    # number nobody chose is how an operator ends up debugging a setting the
-    # UI says is in effect. Falling back to the default is visible in list().
+    # IGNORED, not clamped: bounds move between releases, and a clamp runs at a
+    # number nobody chose. list_tunables() reports the ignored value.
     return got if knob.floor <= got <= knob.ceiling else default_of(name)
 
 
@@ -275,8 +269,8 @@ def _check_pairs(name: str, value: int, current: dict[str, int]) -> None:
     dying as a failed member instead of finishing."""
     proposed = {**current, name: value}
     if proposed["read_timeout_s"] <= proposed["member_timeout_s"]:
-        # names the STORED numbers, never the submitted one: a refusal must
-        # not echo the rejected value back (CLAUDE.md)
+        # The STORED numbers, never the submitted one: a refusal must not echo
+        # the rejected value (AGENTS.md).
         raise ValueError(
             "The model socket timeout must be greater than the flock member"
             f" deadline. The socket timeout is {current['read_timeout_s']} seconds"
@@ -303,8 +297,8 @@ def list_tunables() -> list[dict]:
                 "unit": knob.unit,
                 "live": knob.live,
                 "detail": knob.detail,
-                # an override the bounds no longer admit is reported, not
-                # hidden: effective() is already ignoring it
+                # effective() ignores an override that the bounds no longer
+                # admit, so report it here.
                 "ignored": stored is not None and not (knob.floor <= stored <= knob.ceiling),
             }
         )
@@ -315,13 +309,12 @@ def set_tunable(name: str, value: int | None, *, actor: str) -> dict:
     """None clears the override and returns the knob to its env default."""
     knob = BY_NAME.get(name)
     if knob is None:
-        # never echo the rejected name back - it is caller-supplied
+        # The name is caller-supplied, so the refusal must not echo it.
         raise ValueError(f"unknown setting - expected one of: {', '.join(sorted(BY_NAME))}")
     if value is None:
-        # CHECKED like any other write. Clearing moves the value just as a set
-        # does - to the default - so an unchecked clear is a way around the
-        # pair rule: raise the socket timeout, raise the deadline under it,
-        # then clear the socket timeout and the pair lands inverted.
+        # CHECKED like any other write: a clear moves the value to the default.
+        # Unchecked, somebody raises the socket timeout, raises the deadline
+        # under it, clears the timeout, and the pair is inverted.
         _check_pairs(name, default_of(name), {t.name: effective(t.name) for t in TUNABLES})
         db.execute("DELETE FROM app_settings WHERE key = ?", (f"{PREFIX}{name}",))
         db.log_activity(actor, "set_tuning", f"{knob.label} returned to the server default")

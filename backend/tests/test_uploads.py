@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from app import config, db
-from app.services import artifact_files, handoff, uploads
+from app.services import artifact_files, handoff, scope, uploads
 
 
 def _png(width: int = 1, height: int = 1) -> bytes:
@@ -180,6 +180,11 @@ def test_an_upload_is_not_a_report(client):
     aid = _upload(client, "notes.md", b"# plan\n").json()["id"]
     assert all(a["id"] != aid for a in client.get("/api/artifacts").json())
     assert client.get(f"/api/artifacts/{aid}").status_code == 404
+    # the owner can read the row, so only the kind refuses here
+    owner = scope.Viewer("tester", True)
+    assert handoff.list_artifacts(viewer=owner) == []
+    with pytest.raises(db.NotFound):
+        handoff.read_artifact(aid, owner)
 
 
 def test_the_upload_is_recorded_in_the_ledger(client):
@@ -237,6 +242,31 @@ def test_a_row_whose_file_is_already_gone_can_still_be_deleted(client):
     Path(db.query_one("SELECT path FROM artifacts WHERE id = ?", (aid,))["path"]).unlink()
     assert client.delete(f"/api/files/{aid}").status_code == 200
     assert client.get("/api/files").json()["used"] == 0
+
+
+def test_a_delete_that_rolls_back_keeps_the_file(client, monkeypatch):
+    """The rollback brings the row back. A file unlinked before the commit
+    does not come back with it, and the person's file is gone for good."""
+    aid = _upload(client, "notes.md", b"x").json()["id"]
+    stored = Path(db.query_one("SELECT path FROM artifacts WHERE id = ?", (aid,))["path"])
+
+    def refuse(*_args, **_kwargs):
+        raise RuntimeError("the ledger refused the row")
+
+    monkeypatch.setattr(db, "log_activity", refuse)
+    with pytest.raises(RuntimeError):
+        uploads.delete_upload(aid, "tester")
+    assert db.query_one("SELECT 1 FROM artifacts WHERE id = ?", (aid,))
+    assert stored.exists()
+
+
+def test_a_document_you_write_uses_none_of_your_upload_quota(fresh_db):
+    """Settings lists uploads alone, so a quota that counts documents is one
+    the person cannot free."""
+    from app.services import documents
+
+    documents.create_document("Plan", "# plan", actor="tester")
+    assert uploads.used_bytes("tester") == 0
 
 
 def test_a_changed_upload_is_refused_but_remains_deletable(client):

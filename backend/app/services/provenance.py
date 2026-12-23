@@ -44,9 +44,8 @@ def lineage(entity: str, entity_id: int, viewer: scope.Viewer = scope.NOBODY) ->
     """
     table = _TABLES.get(entity)
     if not table:
-        # a 404, never `{}` at 200: an empty object has no `history` key, and
-        # the renderer reads `.length` off it and unmounts the panel - the
-        # same failure `review.list_changes` records for its evidence block
+        # A 404, never `{}` at 200: components/provenance.tsx reads
+        # `history.length` and unmounts the panel.
         raise db.NotFound("no provenance for that kind of record")
     frag, vp = scope.visible_filter(viewer, table)
     row = db.query_one(
@@ -57,22 +56,13 @@ def lineage(entity: str, entity_id: int, viewer: scope.Viewer = scope.NOBODY) ->
     if not row:
         raise scope.missing(table, entity_id)
 
-    # The proposal that produced this row, if one did. `result_id` is stamped
-    # by approve_change at apply time, so this is the authoritative link - a
-    # match on entity + entity_id would also catch REJECTED proposals against
-    # the same row, which never became anything.
-    #
-    # The entity set is DERIVED from review's own target map, never guessed by
-    # appending `_edit`: some update entities are named differently -
-    # `task_completion` and `delegation` both target `tasks`, `question_assign`
-    # targets `questions`. A guess misses a sponsor's own acceptance verdict
-    # on the one entity the UI ships.
+    # `result_id` is stamped at apply. A match on entity and entity_id also
+    # finds a rejected proposal on the same row.
     kinds = _proposal_kinds(table)
     marks = ",".join("?" * len(kinds))
-    # No review_note and no requested_by: a note typed in a private review
-    # ("only because bob keeps stalling") and the name of who asked reached
-    # every reader of the resulting row. A review that was not workspace
-    # visible is its owner's alone here too.
+    # No review_note and no requested_by: every reader of the row reads this,
+    # and a private review's note and asker are not theirs. A review below the
+    # workspace tier is its owner's alone here too.
     proposal = db.query_one(
         "SELECT id, entity, action, proposed_by, origin, created_at,"  # noqa: S608 - marks are bound
         " reviewed_by, reviewed_at, reviewed_strong, reviewed_override,"
@@ -94,18 +84,15 @@ def lineage(entity: str, entity_id: int, viewer: scope.Viewer = scope.NOBODY) ->
         "created_by": row["created_by"],
         "created_at": row["created_at"],
         "proposal": proposal,
-        # Whether the verdict was made with strong identity. In
-        # trusted-header mode a name is whatever the caller typed, so a verdict
-        # there is a record of a click and not of a person - the same
-        # distinction the trust score refuses to count (services/delegation.py).
+        # In trusted-header mode a name is what the caller typed, so a weak
+        # verdict records a click, not a person.
         "verdict_is_weak": bool(proposal and not proposal["reviewed_strong"]),
         "history": _history(entity, entity_id, viewer),
     }
 
 
-# The ledger's word for a row, mapped to the table that holds it. Only entities
-# whose rows a reader opens: this answers "how did THIS come to exist", and a
-# row nobody can open needs no answer.
+# The ledger's word for a row, mapped to its table. Only rows a reader can
+# open.
 _TABLES = {
     "task": "tasks",
     "milestone": "milestones",
@@ -116,16 +103,13 @@ _TABLES = {
     "note": "notes",
     "lesson": "lessons",
     "engagement": "engagements",
-    # standups carry a free-text byline (`author`) beside created_by, so the
-    # disclosure surface must reach them - an agent-filed standup rendered
-    # under a person's name with no "where did this come from" answer is the
-    # laundering this module exists to prevent.
+    # An agent can file a standup under a person's `author`, so this panel must
+    # say where it came from.
     "standup": "standups",
 }
 
-# What has HAPPENED to a row, by the action word the ledger records. Creation
-# is already reported by `origin`/`created_by` above, so listing it again would
-# say the same thing twice.
+# What happened to a row, by ledger action. `origin` and `created_by` already
+# report the creation.
 _CHANGED = {
     "task": ("update_task", "delegate_task", "complete_task", "claim_task"),
     "milestone": ("update_milestone",),
@@ -135,10 +119,7 @@ _CHANGED = {
     "promise": ("update_promise", "edit_promise"),
     "note": ("update_note", "delete_note"),
     "lesson": (),
-    # create-only: post_standup is the sole writer, so there is no later
-    # action word to report
     "standup": (),
-    # no `close_engagement`: no writer emits that action word
     "engagement": ("update_engagement",),
 }
 
@@ -189,10 +170,8 @@ def _history(entity: str, entity_id: int, viewer: scope.Viewer) -> list[dict]:
         " ORDER BY COALESCE(seq, 0) DESC, id DESC LIMIT 20",
         (*actions, f"#{entity_id}", f"#{entity_id} %", f"#{entity_id}->%"),
     )
-    # `visible_actor_filter` returns `actor IN (?, …)` over a static list, and
-    # every actor here already came from `activity` - so the names it would
-    # admit ARE its bound parameters. Querying for them would be a round trip
-    # for an answer already in hand.
+    # The filter's bound parameters are the names it admits, so no query is
+    # necessary.
     _, allowed = visible_actor_filter(viewer.name)
     shown = set(allowed)
     return [{**r, "actor": r["actor"] if r["actor"] in shown else ""} for r in rows]

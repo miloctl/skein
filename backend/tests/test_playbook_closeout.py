@@ -136,6 +136,9 @@ def test_closing_drafts_the_lesson_as_a_proposal(client):
     days = (db.today() + timedelta(days=90) - date.fromisoformat(planned)).days
     assert f"the largest by {days} days" in payload["lesson"]
     assert payload["project_class"] == "incident"
+    # the closer, not "system": the field guide opens the closer's card on it
+    logged = db.query("SELECT actor FROM activity WHERE action = 'playbook_closeout'")
+    assert [r["actor"] for r in logged] == ["ava"]
 
 
 def test_failed_optional_lesson_rolls_back_its_whole_unit(client, monkeypatch):
@@ -299,6 +302,8 @@ def test_the_snapshot_is_not_a_report(client):
     assert not [
         a for a in handoff.list_artifacts(engagement_id=eid) if a["kind"] == "plan-snapshot"
     ]
+    snapshot = db.query_one("SELECT id FROM artifacts WHERE kind = 'plan-snapshot'")["id"]
+    assert client.get(f"/api/artifacts/{snapshot}").status_code == 404
 
 
 def test_a_plan_the_caller_cannot_fully_read_yields_no_diff(client):
@@ -327,6 +332,16 @@ def test_a_hidden_task_or_ritual_refuses_the_whole_diff(client):
 
     db.execute("UPDATE events SET visibility = 'private' WHERE id = ?", (made["events"][0]["id"],))
     assert playbooks.close_out_diff(eid, other) == {}
+
+
+def test_the_diff_of_a_hidden_engagement_answers_like_an_absent_one(client):
+    """{} means that no playbook started this engagement, so it also says that
+    the engagement exists."""
+    eid = engagements.create_engagement("Quiet", actor="ava", visibility="private")["id"]
+    assert playbooks.close_out_diff(eid, scope.Viewer("ava", True)) == {}
+    for unreadable in (eid, eid + 1):
+        with pytest.raises(db.NotFound, match=rf"^no engagement #{unreadable}$"):
+            playbooks.close_out_diff(unreadable, scope.Viewer("bo", True))
 
 
 def test_a_deleted_row_is_still_reported(client):
@@ -373,8 +388,35 @@ def test_reopening_and_closing_again_files_one_lesson(client):
     )
     engagements.update_engagement(eid, status="closed", conclusion="partial", actor="ava")
     engagements.update_engagement(eid, status="active", actor="ava")
+    # Settled, so only the first close stops the second draft.
+    [draft] = [p for p in review.list_changes("pending") if p["entity"] == "lesson"]
+    review.reject_change(draft["id"], "known", actor="ava")
+    assert playbooks.close_out_diff(eid)["drafts_lesson"] is False
     engagements.update_engagement(eid, status="closed", conclusion="partial", actor="ava")
-    assert len([p for p in review.list_changes("pending") if p["entity"] == "lesson"]) == 1
+    assert not [p for p in review.list_changes("pending") if p["entity"] == "lesson"]
+
+
+def test_a_close_drafts_nothing_beside_a_lesson_that_already_waits(client):
+    """Two approvable lessons for one engagement ask the reviewer for two
+    verdicts, and the next kickoff note prints both."""
+    made = _born()
+    eid = made["engagement"]["id"]
+    work.create_task("hotfix the sync", engagement_id=eid, actor="ava")
+    waiting = review.propose_change(
+        "lesson",
+        "create",
+        {
+            "lesson": "Budget for a hotfix",
+            "recommendation": "",
+            "engagement_id": eid,
+            "project_class": "incident",
+        },
+        actor="scout",
+    )["id"]
+    assert playbooks.close_out_diff(eid)["drafts_lesson"] is False
+    engagements.update_engagement(eid, status="closed", conclusion="partial", actor="ava")
+    pending = [p["id"] for p in review.list_changes("pending") if p["entity"] == "lesson"]
+    assert pending == [waiting]
 
 
 def test_a_snapshot_of_the_wrong_shape_is_no_snapshot(client):
@@ -403,7 +445,10 @@ def test_a_snapshot_of_the_wrong_shape_is_no_snapshot(client):
         assert playbooks.close_out_diff(eid) == {}, junk
 
 
-def test_a_changed_or_escaped_snapshot_is_no_snapshot(client):
+def test_a_changed_or_escaped_snapshot_is_no_snapshot(client, tmp_path):
+    """The stored path becomes a file read, so one edited row must not read a
+    file outside the artifacts folder. The copy keeps the recorded digest, or
+    the digest check refuses it first."""
     made = _born()
     eid = made["engagement"]["id"]
     row = db.query_one(
@@ -411,10 +456,12 @@ def test_a_changed_or_escaped_snapshot_is_no_snapshot(client):
         (eid,),
     )
     path = Path(row["path"])
+    outside = tmp_path / "plan.json"
+    outside.write_bytes(path.read_bytes())
     path.write_bytes(path.read_bytes() + b"\n")
     assert playbooks.snapshot_for(eid) == {}
 
-    db.execute("UPDATE artifacts SET path = '/etc/passwd' WHERE id = ?", (row["id"],))
+    db.execute("UPDATE artifacts SET path = ? WHERE id = ?", (str(outside), row["id"]))
     assert playbooks.snapshot_for(eid) == {}
 
 
@@ -427,6 +474,25 @@ def test_a_truncated_list_never_contradicts_the_count_beside_it(client):
         work.create_task(f"extra {i}", milestone_id=made["milestones"][0]["id"], actor="ava")
     fix = playbooks._variance_lesson(playbooks.close_out_diff(eid), "Alpha")[1]
     assert "and 4 more" in fix
+
+
+def test_a_milestone_finished_on_the_evening_of_its_due_date_is_not_late(client, monkeypatch):
+    """completed_at is UTC and the plan holds team days. West of UTC, the UTC
+    date of an evening finish is one day past the plan."""
+    from zoneinfo import ZoneInfo
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    made = _born()
+    mil = made["milestones"][0]
+    planned = date.fromisoformat(
+        playbooks.snapshot_for(made["engagement"]["id"])["milestones"][0]["due_date"]
+    )
+    work.update_milestone(mil["id"], status="done", actor="ava")
+    db.execute(
+        "UPDATE milestones SET completed_at = ? WHERE id = ?",
+        (f"{planned + timedelta(days=1)}T01:30:00+00:00", mil["id"]),
+    )
+    assert playbooks.close_out_diff(made["engagement"]["id"])["slipped"] == []
 
 
 def test_a_milestone_delivered_early_is_not_slip(client):
@@ -452,6 +518,16 @@ def test_a_milestone_delivered_early_is_not_slip(client):
     )
     diff = playbooks.close_out_diff(made["engagement"]["id"])
     assert not [s for s in diff["slipped"] if s["title"] == mil["title"]], diff["slipped"]
+
+
+def test_a_private_task_promises_no_lesson(client):
+    """The close drafts from what the whole team can read. The panel shows the
+    reader their own private task, and read the promise off that."""
+    eid = _born()["engagement"]["id"]
+    work.create_task("mine alone", engagement_id=eid, actor="ava", visibility="private")
+    diff = playbooks.close_out_diff(eid, scope.Viewer("ava", True))
+    assert diff["added_tasks"] == ["mine alone"]
+    assert diff["drafts_lesson"] is False
 
 
 def test_the_panel_does_not_promise_a_lesson_it_will_not_file(client):

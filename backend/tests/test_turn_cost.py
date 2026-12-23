@@ -104,6 +104,15 @@ def test_engagement_costs_join_through_the_link(fresh_db, monkeypatch):
     assert rows["(unlinked)"]["unpriced_calls"] == 1
 
 
+def test_a_run_without_a_chat_thread_bills_its_own_engagement(fresh_db):
+    """The agent runner's thread is no chat thread, so the row carries the
+    engagement. Read from the thread alone, the spend links to nothing."""
+    eid = engagements.create_engagement("wake work", actor="ava")["id"]
+    usage.record_chat_usage("wake:scout:1", "scout", "m", 9, 9, engagement_id=eid)
+    (row,) = usage.engagement_costs()
+    assert (row["engagement"], row["engagement_id"]) == ("wake work", eid)
+
+
 def test_month_to_date_reports_budget_and_blind_spots(fresh_db, monkeypatch, pinned_clock):
     monkeypatch.setattr(config, "MODEL_PRICES", {"m": (1.0, 1.0)})
     monkeypatch.setattr(config, "MONTHLY_BUDGET_USD", 50.0)

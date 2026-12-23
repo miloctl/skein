@@ -925,6 +925,7 @@ def get_notes(
 
 
 class NotePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     topic: str = Field("", max_length=200)
     content: str = Field("", max_length=20_000)
 
@@ -1200,8 +1201,7 @@ def post_absence(body: AbsenceIn, user: CurrentUser, request: Request):
         raise HTTPException(400, str(e)) from e
 
 
-# URL names, never table names: `requests` is intake_requests on the wire
-# elsewhere (the capture kind, /api/intake)
+# URL name -> table name: `requests` is the intake_requests table
 _SHARE_KINDS = {
     "standups": "standups",
     "notes": "notes",
@@ -1875,9 +1875,9 @@ def _crew_admin_override(user: str, request: Request) -> bool:
     # SKEIN_OIDC_ADMIN_GROUP is refused by an empty list, while the same person
     # can rename roster rows and revoke every key through AdminUser.
     groups = getattr(request.state, "auth_groups", [])
-    # is_named_admin, NOT _is_admin: the scarcity fallback makes every key
-    # holder an administrator in the default deployment, and that would let
-    # any of them take a crew from its steward in one call.
+    # is_named_admin, NOT _is_admin: in trusted-header mode with no named
+    # administrator, the scarcity fallback makes every key holder one, and
+    # that would let any of them take a crew from its steward in one call.
     return is_named_admin(user, groups)
 
 
@@ -3580,6 +3580,7 @@ def post_milestone(body: MilestoneIn, user: CurrentUser):
 
 
 class MilestonePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     # caps match MilestoneIn - see the note on TaskPatch
     status: str = Field("", max_length=20)
     title: str = Field("", max_length=work.TITLE_LEN)
@@ -3641,10 +3642,11 @@ def post_task(
 
 
 class TaskPatch(BaseModel):
-    # every cap here matches TaskIn (tests/test_patch_cap_parity.py): a
-    # create-time bound that a PATCH can step around is not a bound, and the
-    # oversized value lands in the list API, the search index and the
-    # team-visible ledger just the same
+    model_config = ConfigDict(extra="forbid")
+    # a field that TaskIn also has carries the same cap
+    # (tests/test_patch_cap_parity.py): a create-time bound that a PATCH can
+    # step around is not a bound, and the oversized value lands in the list
+    # API and the search index just the same
     status: str = Field("", max_length=20)
     assignee: str = Field("", max_length=64)
     priority: str = Field("", max_length=10)
@@ -3882,6 +3884,7 @@ def post_question(body: QuestionIn, user: CurrentUser):
 
 
 class QuestionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     assigned_to: str = Field(max_length=64)
 
 
@@ -4149,6 +4152,7 @@ class ResolveIn(BaseModel):
 
 
 class BlockerEditIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     title: str = Field("", max_length=200)
     detail: str = Field("", max_length=4000)
     owner: str = Field("", max_length=64)
@@ -4244,6 +4248,7 @@ class ScoreIn(BaseModel):
 
 
 class IntakeEditIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     title: str = Field("", max_length=200)
     detail: str = Field("", max_length=4000)
 
@@ -4946,6 +4951,7 @@ def post_engagement(body: EngagementIn, user: CurrentUser):
 
 
 class EngagementPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     status: str = Field("", max_length=20)
     name: str = Field("", max_length=120)  # rename propagates to milestone labels
     summary: str = Field("", max_length=4000)

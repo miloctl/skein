@@ -1002,8 +1002,8 @@ export function SharedChat({
                       Agent to add
                       <select
                         // The detail poll can drop the drafted slug from
-                        // availablePersonas (another steward added it) - a
-                        // stale value renders blank while the button re-adds.
+                        // availablePersonas (another steward added it), and a
+                        // value that matches no option renders blank.
                         value={
                           availablePersonas.some((persona) => persona.slug === agentDraft)
                             ? agentDraft

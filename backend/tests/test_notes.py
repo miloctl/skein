@@ -27,9 +27,9 @@ def test_note_edit_delete_and_deindex(client):
 def test_a_delete_that_cannot_deindex_keeps_the_note(client, fresh_db, monkeypatch):
     """All or nothing. Split across transactions, the row delete commits and
     the index delete does not, so the note is gone from `notes` while its FULL
-    body stays queryable through /api/search - unreachable by any delete, and
-    unbounded, where the ledger snapshot delete_note keeps is capped at 300
-    chars. Concurrency produces the same split; this reaches it deterministically."""
+    body stays in the search index and in every backup - unreachable by any
+    delete, and unbounded, where the ledger snapshot delete_note keeps is
+    capped at 300 chars. Concurrency produces the same split; this reaches it deterministically."""
     from app.services import collab, search
 
     n = client.post("/api/notes", json={"topic": "conv", "content": "ghost zebra"}).json()
@@ -43,6 +43,26 @@ def test_a_delete_that_cannot_deindex_keeps_the_note(client, fresh_db, monkeypat
         collab.delete_note(n["id"], actor="tester")
     assert fresh_db.query_one("SELECT * FROM notes WHERE id = ?", (n["id"],)) is not None
     assert client.get("/api/search", params={"q": "zebra"}).json()
+
+
+def test_an_edit_that_loses_to_a_delete_does_not_index_the_note(fresh_db, monkeypatch):
+    """The UPDATE waits for a delete in flight, then changes no row. Without
+    the re-read after it, the deleted body is stored in the search index
+    again, where no later delete reaches it and every backup carries it."""
+    from app.services import collab
+
+    nid = collab.save_note("conv", "ghost zebra", author="ava", actor="ava")["id"]
+    real = fresh_db.execute
+
+    def spy(sql, params=()):
+        if sql.startswith("UPDATE notes"):
+            monkeypatch.setattr(fresh_db, "execute", real)
+            collab.delete_note(nid, actor="ava")
+        return real(sql, params)
+
+    monkeypatch.setattr(fresh_db, "execute", spy)
+    collab.update_note(nid, content="ghost giraffe", actor="ava")
+    assert fresh_db.query("SELECT body FROM search_index") == []
 
 
 def test_notes_keyword_filter_ignores_case(client):

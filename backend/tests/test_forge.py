@@ -458,6 +458,8 @@ def test_a_non_http_url_never_reaches_a_task(fresh_db):
         "javascript:fetch('//evil/')",
         "data:text/html,<script>alert(1)</script>",
         'https://ok.example/" onmouseover="alert(1)',
+        "https://ok.example/x'onmouseover='alert(1)",  # a quote and no space
+        "https://ok.example/x onmouseover=alert(1)",  # a space and no quote
         "https://user:pass@evil.example/x",
         "https://ok.example/x\x0conmouseover=alert(1)",
         "https://ok.example/x\u2028y",  # line separator: HTML whitespace

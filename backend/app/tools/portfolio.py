@@ -55,7 +55,7 @@ def get_portfolio_health() -> str:
         tool="get_portfolio_health",
     )
     with db.read_transaction():
-        rows = portfolio.engagement_health(resource_filter=policy.permits)
+        rows = portfolio.engagement_health(resource_filter=policy.permits, name_assignees=False)
         return json.dumps(policy.filter_rows("engagement", rows))
 
 

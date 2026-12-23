@@ -4,18 +4,11 @@ someone in a workspace that describes THEIR work, not seed fiction."""
 
 from .. import db
 
-# (id, label, link, hint, scope) - every step must be actionable from the UI:
-# the link goes where the step happens, the hint says HOW, so nobody needs to
-# have read the docs to finish setup. A hint writes the capture shortcut as
-# the literal ⌘K, which is a TOKEN: app/page.tsx renders hints through
-# components/shortcut.tsx, which spells it for the reader's own keyboard
-# (Ctrl+K off Apple hardware). A link starting with "#" names an action
-# on the CURRENT page (app/page.tsx runStep) rather than a route: capture and
-# standup both happen on My Day, so a "/" link would be a dead self-link for
-# the first-run reader the checklist exists to help. Personal steps come
-# first - a new teammate must never be routed into team-level workflows
-# before they have captured a single todo; team facts render as a separate
-# strip.
+# (id, label, link, hint, scope). The link goes where the step happens, and the
+# hint says how. ⌘K in a hint is a token that components/shortcut.tsx spells
+# for the reader's keyboard. A link that starts with "#" runs an action on My
+# Day (app/page.tsx::runStep), where a "/" link does nothing. Personal steps
+# come before team steps.
 STEPS = (
     (
         "pick_name",

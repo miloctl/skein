@@ -15,6 +15,23 @@ def test_cancel_event_deindexes_and_404s_on_missing(client):
     assert client.delete(f"/api/events/{e['id']}").status_code == 404
 
 
+def test_a_cancel_that_cannot_deindex_keeps_the_event(client, fresh_db, monkeypatch):
+    """The row delete and the index delete are one transaction. Split, the
+    text of a cancelled event stays in the search index and in every backup,
+    and nobody can cancel it again."""
+    from app.services import schedule, search
+
+    eid = schedule.schedule_event("Quarterly offsite", "2026-08-01T10:00")["id"]
+
+    def boom(*_a, **_k):
+        raise RuntimeError("index backend down")
+
+    monkeypatch.setattr(search, "deindex_record", boom)
+    with pytest.raises(RuntimeError):
+        schedule.cancel_event(eid, actor="tester")
+    assert fresh_db.query_one("SELECT id FROM events WHERE id = ?", (eid,))
+
+
 def test_event_cancel_is_always_a_proposal(client, fresh_db, monkeypatch):
     import json as j
 
@@ -178,14 +195,52 @@ def test_an_all_day_event_is_listed_on_its_own_day_only(client, fresh_db, monkey
 def test_the_ics_feed_marks_timed_events_as_utc_and_stamps_them(client, fresh_db, monkeypatch):
     """A time without Z is floating: every calendar client shows it at that
     wall time in ITS OWN zone, so two readers see one meeting at two hours."""
+    from datetime import UTC, datetime, time, timedelta
+    from zoneinfo import ZoneInfo
+
     from app.services import schedule
 
     _team_zone(monkeypatch, "America/New_York")
-    schedule.schedule_event("Standup", "2026-09-23T09:00")
+    # The feed drops an event more than ICS_LOOKBACK_DAYS old.
+    day = fresh_db.today() + timedelta(days=1)
+    schedule.schedule_event("Standup", f"{day}T09:00")
+    starts = datetime.combine(day, time(9), ZoneInfo("America/New_York")).astimezone(UTC)
     body = client.get("/api/calendar.ics").text
-    assert "DTSTART:20260923T130000Z" in body
+    assert f"DTSTART:{starts:%Y%m%dT%H%M%SZ}" in body
     events = body.split("BEGIN:VEVENT")[1:]
     assert events and all("DTSTAMP:" in e for e in events)
+
+
+@pytest.mark.parametrize("ends_at", ["2026-09-23T09:00", "2026-09-23"])
+def test_the_ics_feed_leaves_out_an_end_a_client_cannot_place(client, fresh_db, ends_at):
+    """Rows older than the write check can hold an end before the start or of
+    the other kind. A calendar client drops or misplaces that event."""
+    from datetime import timedelta
+
+    from app.services import schedule
+
+    day = fresh_db.today() + timedelta(days=1)
+    eid = schedule.schedule_event("legacy sync", f"{day}T10:00")["id"]
+    fresh_db.execute(
+        "UPDATE events SET ends_at = ? WHERE id = ?",
+        (ends_at.replace("2026-09-23", day.isoformat()), eid),
+    )
+    body = client.get("/api/calendar.ics").text
+    assert "SUMMARY:legacy sync" in body and "DTEND" not in body
+
+
+def test_a_crew_event_stays_out_of_the_digest(fresh_db):
+    """The digest goes to the whole roster, so its list of today's events
+    carries workspace rows only."""
+    from app.services import crews, digest, schedule, users
+
+    users.ensure_user("ava")
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    today = fresh_db.today().isoformat()
+    schedule.schedule_event("Team lunch", today, actor="ava")
+    schedule.schedule_event("ZZCREWZZ", today, actor="ava", visibility="crew", crew_id=crew)
+    text = digest.build_digest()
+    assert "Team lunch" in text and "ZZCREWZZ" not in text
 
 
 def test_the_ics_feed_keeps_upcoming_events_behind_a_long_history(client, fresh_db):
@@ -234,6 +289,32 @@ def test_an_event_year_outside_four_digits_is_refused_so_the_list_keeps_answerin
     r = client.post("/api/events", json={"title": "far", "starts_at": "9999-12-31T23:59"})
     assert r.status_code == 400
     assert client.get("/api/events").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("zone", "in_day", "before"),
+    [
+        ("America/Los_Angeles", "2026-10-01T00:30", "2026-09-30T18:00"),
+        ("Asia/Tokyo", "2026-10-01T08:00", "2026-09-30T23:30"),
+    ],
+)
+def test_from_date_is_a_day_on_the_teams_clock(fresh_db, monkeypatch, zone, in_day, before):
+    """starts_at is UTC. Compared with the date as text, a list from 1 October
+    loses that morning east of UTC, and shows the evening before west of it."""
+    from app.services import schedule
+
+    _team_zone(monkeypatch, zone)
+    for title, start in (
+        ("in", in_day),
+        ("before", before),
+        ("all day", "2026-10-01"),
+        ("day before", "2026-09-30"),
+    ):
+        schedule.schedule_event(title, start, actor="ava")
+    assert {e["title"] for e in schedule.list_events("2026-10-01")} == {"in", "all day"}
+    # A time is on the team's clock too, as in starts_at. An event with no time
+    # lasts the whole day, so it is not over yet.
+    assert {e["title"] for e in schedule.list_events(in_day)} == {"in", "all day"}
 
 
 def test_a_bad_time_part_on_from_date_is_refused(fresh_db):

@@ -21,8 +21,7 @@ from .. import config, db
 from . import artifact_files, handoff, scope
 from .search import index_record
 
-# A document is markdown a person reads on Work → Reports, so it is bounded by
-# what that reader can take rather than by what a model can emit.
+# Bounded by what a person can read on Work -> Reports.
 MAX_DOCUMENT_BYTES = 512 * 1024
 TITLE_LIMIT = 120
 HISTORY_LIMIT = 100
@@ -105,8 +104,7 @@ def create_document(
     """
     _check_content(content)
     _check_source(source_id)
-    # checked, not left to the foreign key: its violation is a 500 that an
-    # approval repeats on every try, and the reader learns nothing
+    # Checked here: a foreign key violation is a 500 on every approval.
     efrag, ep = scope.visible_filter(scope.Viewer.for_actor(actor), "engagements")
     if engagement_id and not db.query_one(
         f"SELECT id FROM engagements WHERE id = ? AND {efrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -115,11 +113,10 @@ def create_document(
         raise ValueError(scope.missing_text("engagements", engagement_id))
     clean_title = title.strip()[:TITLE_LIMIT] or "Untitled document"
     with db.transaction():
-        # inside the transaction: services/scope.py::resolve_write says why
+        # Inside the transaction: services/scope.py::resolve_write says why.
         tier, cid = scope.resolve_write(visibility, crew_id, actor=actor)
-        # The row is inserted before the file, because the file is named after
-        # the row id - see services/uploads.py::save_upload for the same
-        # ordering and the same reason.
+        # The file is named after the row id, so the row comes first
+        # (uploads.save_upload).
         row = db.query_row(
             "INSERT INTO artifacts (engagement_id, kind, title, path, created_by, created_at,"
             " visibility, crew_id, mime, size, derived_from)"
@@ -143,10 +140,8 @@ def create_document(
         )
         db.log_activity(actor, "create_document", _ledger_detail(row, revision))
         artifact_id = int(row["id"])
-        # "id" as well as "artifact_id": tools/_gate.py stamps the receipt ref
-        # from result["id"] and review.py stamps the proposal's lineage from
-        # it. Absent, both silently become 0 - a receipt with no reference is
-        # dropped from the transcript rather than reported wrong.
+        # "id" as well: tools/_gate.py takes the receipt's reference from
+        # result["id"], and review.py the proposal's result_id.
         return {"id": artifact_id, "artifact_id": artifact_id, "title": clean_title}
 
 
@@ -165,9 +160,8 @@ def _document_row(artifact_id: int) -> dict:
     if not row or row["visibility"] != "workspace":
         raise scope.missing("artifacts", artifact_id)
     if row["kind"] != "document":
-        # Named, not a generic refusal: an agent told only "no" retries with
-        # the same id. An upload is a person's own file and is never rewritten
-        # - the revision path is a new document carrying derived_from.
+        # The refusal names the reason: an agent told only "no" retries the
+        # same id.
         raise PermissionError(
             f"artifact #{artifact_id} is not a document, so it cannot be changed."
             " If it is a file somebody attached, answer in the conversation instead."
@@ -211,8 +205,8 @@ def _head(row: dict) -> dict:
     same row lock, as the body stands: earlier edits were never kept. A file
     that fails its digest is not taken as the truth.
     """
-    # first, whatever the write: a row whose stored path escapes the root is a
-    # restored or hand-edited row, and no write may go on to publish over it
+    # First, whatever the write: a stored path that escapes the root is a
+    # restored or hand-edited row, and no write may publish over it.
     _stored_path(row)
     head = db.query_one(
         "SELECT revision, body FROM document_revisions WHERE artifact_id = ?"
@@ -228,7 +222,7 @@ def _head(row: dict) -> dict:
             " Restore the matching artifact volume, or create a new document."
         )
     body = source.decode("utf-8")
-    # origin agent: agents were the only writers before people could edit
+    # A document with no revision row was written by an agent.
     db.execute(
         "INSERT INTO document_revisions (artifact_id, revision, body, content_sha256,"
         " author, origin, created_at) VALUES (?, 1, ?, ?, ?, 'agent', ?)",
@@ -266,9 +260,8 @@ def _publish_revision(
     revision = head + 1
     logical = _root() / f"{row['id']}.md"
     if row["path"]:
-        # From the LOGICAL name, never the stored path: a revision derived from
-        # the previous revision compounds one uuid per edit and crosses
-        # NAME_MAX on the seventh, making the document permanently uneditable.
+        # From the LOGICAL name: derived from the previous revision, the name
+        # grows by a uuid per edit and passes NAME_MAX.
         target = artifact_files.unique_revision(logical)
         digest = artifact_files.publish(target, data, old=_stored_path(row))
     else:
@@ -278,9 +271,7 @@ def _publish_revision(
         "UPDATE artifacts SET path = ?, size = ?, content_sha256 = ? WHERE id = ?",
         (str(target), len(data), digest, row["id"]),
     )
-    # the current text only: the index upserts on (entity, entity_id), so an
-    # old revision's words stop matching, and a private document is kept out
-    # by index_record itself (search._is_private)
+    # index_record keeps a private document out (search._is_private).
     index_record("document", int(row["id"]), row["title"], body)
     db.execute(
         "INSERT INTO document_revisions (artifact_id, revision, body, content_sha256, author,"
@@ -539,9 +530,9 @@ def edit_refusal(artifact_id: int, payload: dict) -> str:
     apply.
     """
     row = db.query_one("SELECT visibility, kind FROM artifacts WHERE id = ?", (artifact_id,))
-    # the _document_row sentence: an agent writes workspace documents only, and
-    # a proposal on any other row would settle as "target vanished" while the
-    # document is on the reviewer's screen
+    # The _document_row rule: an agent writes workspace documents only. Filed,
+    # the proposal settles as "target vanished" while the reviewer can see the
+    # document.
     if not row or row["visibility"] != scope.WORKSPACE:
         return scope.missing_text("artifacts", artifact_id)
     if row["kind"] != "document":
@@ -587,12 +578,9 @@ def edit_document(
         raise ValueError(_NO_QUOTE)
     with db.transaction():
         row = _document_row(artifact_id)
-        # the head ROW, never the file: a changed file is republished by this
-        # write, and handoff.read_artifact refuses the mismatch until then
         head = _head(row)
-        # before the quote: a quote that still matches after a person's save
-        # would land on text the agent never read (StaleRevision settles the
-        # proposal once, uncounted)
+        # Before the quote: one that still matches after a person's save would
+        # land on text the agent never read.
         _check_base(artifact_id, base_revision, int(head["revision"]))
         updated = _replace_once(artifact_id, head["body"], old, new)
         if updated == head["body"]:

@@ -60,8 +60,8 @@ def _ready() -> None:
     them."""
     if not _schema_ready:
         with db.transaction():
-            # ensure_owned_schema's xact lock stays held until every table and
-            # index exists, so a concurrent first use cannot enter halfway.
+            # ensure_owned_schema's lock holds until commit, so a second first
+            # use waits for every table.
             db.ensure_owned_schema(config.PRIVATE_SCHEMA)
             db.execute(_SCHEMA)
             db.on_commit(_mark_schema_ready)
@@ -103,9 +103,6 @@ def list_notes(author: str, person: str = "") -> list[dict]:
     with db.transaction():
         if person:
             rows = db.query(
-                # same 200 cap as the unfiltered branch below: self-scoped, so
-                # the risk is a slow render rather than a leak, but a long 1:1
-                # history returned whole is still an unbounded response
                 "SELECT * FROM private.notes WHERE author = ? AND person = ?"
                 " ORDER BY id DESC LIMIT 200",
                 (author, person.strip()),
@@ -323,7 +320,6 @@ def one_on_one_brief(
             (person, *f["tasks"][1], since),
         ),
         "promises_made": db.query(
-            # direction = 'given': the heading says "promises they made"
             f"SELECT * FROM promises WHERE created_by = ? AND created_at >= ?"  # noqa: S608 - scope filters emit only bound marks
             f" AND direction = 'given' AND {f['promises'][0]}"
             " ORDER BY id DESC",
@@ -341,17 +337,16 @@ def one_on_one_brief(
     return brief
 
 
-# a bare '-' only separates when whitespace-surrounded, so hyphenated names
-# (mary-jane) never get split into person="mary", body="jane - …"
+# A bare '-' separates only between spaces, so mary-jane stays one name.
 #
-# The guard also matches the command-wrapped shape ("/remember fb: …"). Every
-# surface that sinks text to disk, a model provider, or a team-visible record
-# (chat gate, session bridge, capture) asks this ONE predicate: a narrower one
-# on any of them makes a slash prefix a private-data smuggling route, and the
-# capture route skips domain policy for exactly what this matches
-# (tests/test_extension_policy.py pins the wrapped multi-line capture).
-FB_GUARD = re.compile(r"^\s*(?:/[a-z]+\s+)?fb:", re.I)
-_FB = re.compile(r"^\s*fb:\s*(?P<person>.+?)\s*(?:\u2014|:|\s-\s)\s*(?P<body>.+)$", re.I | re.S)
+# fb: in the first five words, because a command, a label or an invisible mark can
+# come before it. Chat, the session bridge, ingest and capture must ask this ONE
+# predicate: a narrower one files private text for the team. \b and re.I are
+# narrower (tests/test_privacy.py).
+FB_GUARD = re.compile(r"^\s*(?:\S+\s+){0,4}(?:\S*[^\sA-Za-z0-9_])?[Ff][Bb]:")
+_FB = re.compile(
+    r"^[\s\ufeff]*fb:\s*(?P<person>.+?)\s*(?:\u2014|:|\s-\s)\s*(?P<body>.+)$", re.I | re.S
+)
 
 
 def parse_feedback(text: str) -> tuple[str, str]:

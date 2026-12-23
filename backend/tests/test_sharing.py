@@ -6,7 +6,7 @@ import json
 import pytest
 from conftest import _strong, _turn
 
-from app import config
+from app import config, db
 from app.agents import identity
 from app.services import scope, search, users
 
@@ -94,6 +94,28 @@ def test_every_shareable_index_format_names_real_columns(fresh_db):
         row = {c["column_name"]: None for c in columns}
         title, body = text(row)
         assert isinstance(title, str) and isinstance(body, str), table
+
+
+def test_a_shared_row_is_indexed_in_the_words_its_service_writes(fresh_db):
+    """A share indexes the row itself, in a copy of each service's format. A
+    copy that drifts leaves the shared row findable by other words."""
+    from app.services import blockers, collab, intake, promises, work
+    from app.services.sharing import SHAREABLE
+
+    users.ensure_user("ava")
+    work.create_task("t", "details", assignee="ava", actor="ava")
+    collab.post_standup("ava", "y", "t", actor="ava")
+    collab.save_note("topic", "content", author="ava", actor="ava")
+    question = collab.ask_question("why?", "ava", actor="ava")
+    collab.answer_question(question["id"], "because", actor="ava")
+    collab.record_decision("title", "yes", "context", actor="ava")
+    blockers.raise_blocker("stuck", "detail", owner="ava", actor="ava")
+    promises.add_promise("ship it", "the client", actor="ava")
+    intake.submit_request("ask", "detail", "ava", "general", actor="ava")
+    for table, (entity, text) in SHAREABLE.items():
+        row = db.query_row(f"SELECT * FROM {table}")  # noqa: S608 - table from SHAREABLE
+        indexed = db.query_row("SELECT title, body FROM search_index WHERE entity = ?", (entity,))
+        assert (indexed["title"], indexed["body"]) == text(row), table
 
 
 def test_a_share_refuses_what_readers_would_still_hide(client, fresh_db):

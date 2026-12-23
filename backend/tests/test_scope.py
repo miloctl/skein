@@ -345,6 +345,14 @@ def test_a_weak_or_shared_identity_is_not_a_viewer(fresh_db):
     assert params == [scope.WORKSPACE, "ava"]
 
 
+def test_a_service_reads_no_private_row_for_a_shared_name(fresh_db):
+    """Every unnamed caller writes as `anonymous`, so a match on that name
+    hands one of them another one's private row."""
+    task = work.create_task("mine", actor="anonymous", visibility="private")["id"]
+    with pytest.raises(db.NotFound):
+        work.get_task(task, scope.Viewer.for_actor("anonymous"))
+
+
 def test_the_author_column_is_one_a_rename_moves(client, fresh_db):
     """The filter reads this column and rename_user must move it, or a renamed
     person loses every scoped row they wrote."""

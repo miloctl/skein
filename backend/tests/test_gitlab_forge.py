@@ -254,6 +254,7 @@ def test_a_red_default_branch_pipeline_files_one_blocker_and_green_resolves_it(g
         pipeline("canceled"),
         pipeline("skipped"),
         pipeline("failed", ref="v1.0", tag=True),
+        pipeline("failed", ref="main", tag=True),  # a tag can take a branch's name
         pipeline("failed", ref="feature/x"),
         # a merge request pipeline carries the source branch as `ref`: a
         # fork's `main` is not this project's main
@@ -272,6 +273,7 @@ def test_a_red_default_branch_pipeline_files_one_blocker_and_green_resolves_it(g
         "canceled",
         "skipped",
         "tag",
+        "tag-named-main",
         "other-branch",
         "merge-request",
         "child",
@@ -300,9 +302,11 @@ def test_a_pipeline_stopped_at_a_manual_gate_resolves_the_red_blocker(gitlab, fr
     assert len(gitlab(pipeline("manual", pipeline_id=32)).json()["resolved"]) == 1
 
 
-def test_the_pipeline_link_falls_back_to_the_project_path(gitlab, fresh_db):
-    gitlab(pipeline("failed", url=""))
-    assert f"{WEB_URL}/-/pipelines/31" in _open_ci()[0]["detail"]
+@pytest.mark.parametrize("url", ["", "javascript:alert(1)"])
+def test_the_pipeline_link_falls_back_to_the_project_path(gitlab, fresh_db, url):
+    """The link lands in a blocker that every teammate reads."""
+    gitlab(pipeline("failed", url=url))
+    assert _open_ci()[0]["detail"] == f"Failing build: {WEB_URL}/-/pipelines/31"
 
 
 def test_an_opened_merge_request_starts_the_task(gitlab, fresh_db):
@@ -315,6 +319,16 @@ def test_a_branch_with_url_characters_links_its_tree_page(gitlab, fresh_db):
     tid = _task()
     gitlab(push(f"task/{tid}-a b#c"))
     assert _status(tid)[1] == f"{WEB_URL}/-/tree/task/{tid}-a%20b%23c"
+
+
+def test_a_branch_name_that_is_not_utf8_moves_nothing(gitlab, fresh_db):
+    """A lone surrogate is valid JSON. The link builder raises on it, and the
+    codec's message repeats the name in the refusal."""
+    tid = _task()
+    answer = gitlab(push(f"task/{tid}-\ud800"))
+    assert answer.status_code == 200, answer.text
+    assert "ignored" in answer.json()
+    assert _status(tid) == ("todo", "")
 
 
 def test_a_branch_deleted_in_a_sha256_repository_moves_nothing(gitlab, fresh_db):
@@ -351,6 +365,8 @@ def test_events_that_change_nothing_spend_no_rate_budget(gitlab, fresh_db, monke
     tid = _task()
     for status in ("running", "pending", "canceled"):
         assert gitlab(pipeline(status)).status_code == 200
+    for run in (31, 32):  # a red feature branch files nothing either
+        assert gitlab(pipeline("failed", ref="feature/x", pipeline_id=run)).status_code == 200
     gitlab(merge_request("update", source_branch=f"task/{tid}-x"))
     assert gitlab(merge_request("merge", source_branch=f"task/{tid}-x")).status_code == 200
     assert _status(tid)[0] == "done"

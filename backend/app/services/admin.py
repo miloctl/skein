@@ -36,81 +36,70 @@ from . import schedule
 
 log = logging.getLogger(__name__)
 
-# Every real table is either exported (TABLES) or excluded here with its
-# reason - test_admin_export.py::test_export_accounts_for_every_table walks
-# the catalog and fails on a table in neither set, so a new migration
-# cannot silently fall out of the export.
+# Every table is in TABLES or here, with its reason
+# (test_admin_export.py::test_export_accounts_for_every_table).
 EXCLUDED = frozenset(
     {
-        # derived: rebuilt from the exported rows on each record's next write
+        # Derived: each record's next write rebuilds them.
         "search_index",
         "embeddings",
         "schema_version",
-        # durable operational delivery state; events carry public identifiers,
-        # and a JSON export must not replay integrations on restore
+        # Delivery state: a restored JSON export must not replay integrations.
         "extension_outbox",
         "extension_event_deliveries",
         "extension_event_attempts",
         "extension_command_receipts",
         "extension_review_invocations",
         "forge_receipts",
-        # secret hashes and IdP subject bindings must not travel in portable
-        # exports. Recreate keys, and preserve bindings only in full backups.
+        # Secret hashes and IdP subject bindings travel in full backups only.
         "api_keys",
         "oidc_identities",
-        # Restoring a logged-out browser session would restore its authority.
-        # Session rows are also omitted from both pg_dump recovery archives.
+        # A restored row gives a logged-out browser its authority back.
         "browser_sessions",
-        # sealed personal tokens and private server URLs
+        # Sealed personal tokens and private server URLs.
         "mcp_servers",
-        # revision bodies carry no tier of their own (they join their
-        # document's), so an exported row would carry a private document's
-        # text. The database backups keep them.
+        # Revision bodies have no tier, so a private document's text would
+        # travel.
         "document_revisions",
-        # folded names a rename freed: a restore target keeps its own roster
-        # history, and a copied row would refuse a name that was never freed there
+        # A copied row refuses a name that the restore target never freed.
         "released_names",
-        # proposal payloads can contain private target bodies and extension
-        # previews. The portable export cannot reconstruct their governing tier.
+        # Payloads can hold private bodies, and the export cannot rebuild their
+        # tier.
         "pending_changes",
-        # rendered delivery rows can quote private source content but carry no
-        # visibility column of their own
+        # Delivery rows can quote private content and have no tier of their
+        # own.
         "notifications",
         "notification_reads",
-        # arbitrary feedback can contain chat input, model output, and a human
-        # correction. The database backup keeps this evaluation corpus.
+        # Chat input, model output and corrections: the database backup keeps
+        # them.
         "feedback",
-        # deployment state and scheduler diagnostics are not portable work. They
-        # can also carry model names, integrity marks, exception text, and paths.
+        # Deployment state can carry model names, exception text and paths.
         "app_settings",
         "job_runs",
         "rate_hits",
         "job_outcomes",
         "agent_wakeups",
-        # the immutable ledger carries historical settings and operational
-        # details. A projection would no longer be a verifiable chain.
+        # A projection of the ledger is no longer a verifiable chain.
         "activity",
-        # owner-scoped telemetry and discovery state do not become an
-        # administrator surveillance export
+        # Owner-scoped telemetry must not become a surveillance export.
         "usage_log",
         "tool_usage",
         "flock_traces",
         "feature_unlocks",
-        # materialized context bodies can retain source text after its row changes
+        # Materialized context can keep source text after its row changes.
         "context_packs",
-        # findings can copy excluded proposal, chat, scheduler, and budget data
-        # into their message and receipt. Dispositions identify those rows.
+        # Findings can copy excluded proposal, chat, scheduler and budget data.
         "findings",
         "finding_dispositions",
-        # mention delivery/dedupe rows can point at private entities but have no
-        # visibility column of their own
+        # Mention rows can point at private entities and have no tier of their
+        # own.
         "mention_log",
-        # who prepares 1:1s with whom is between those two people
+        # Who prepares 1:1s with whom is between those two people.
         "one_on_one_pairs",
-        # a pending merge is between the two accounts it names
+        # A pending merge is between the two accounts it names.
         "merge_requests",
-        # owner-scoped conversation state stays out of portable exports on
-        # purpose; the pg_dump backups still carry it
+        # Conversation state is its owners'. The pg_dump backups still carry
+        # it.
         "chat_threads",
         "chat_messages",
         "chat_members",
@@ -134,8 +123,8 @@ TABLES = (
     "events",
     "notes",
     "blockers",
-    # no parent redaction: a comment's tier is never wider than its parent's
-    # (services/comments.py), so an exported comment has an exported parent
+    # No parent redaction: a comment's tier is never wider than its parent's
+    # (services/comments.py).
     "comments",
     "routines",
     "intake_requests",
@@ -157,13 +146,13 @@ TABLES = (
 _BACKUP_LOCK = Lock()
 _BACKUP_LOCK_WAIT_SECONDS = 5
 _BACKUP_RUN_TIMEOUT_SECONDS = 300
-# Export takes the thread lock and the database session lock that reaches every
-# worker (_held_export_lock). Backup also takes a file lock (_held_backup_lock)
-# because its files are recovery state.
+# Export takes this lock and a database session lock (_held_export_lock).
+# Backup also takes a file lock (_held_backup_lock): its files are recovery
+# state.
 _EXPORT_LOCK = Lock()
 _EXPORT_LOCK_WAIT_SECONDS = 5
 _EXPORT_ID_BATCH = 10_000
-# the tables that carry the meeting a row came out of
+# The tables that carry the meeting a row came out of.
 _MEETING_LINKED = frozenset(table for table, _title in schedule.LINKED.values())
 MAX_EXPORT_DOWNLOAD_BYTES = 256 * 1024 * 1024
 
@@ -206,10 +195,8 @@ def _export_writer(path: Path, max_bytes: int):
         yield _ExportWriter(file, max_bytes)
 
 
-# Recovery units kept locally AND on the mirror. One count, because a record
-# deleted today lives on in every older dump, and the longer of the two
-# counts is how long a deletion or an erasure really takes
-# (services/retention.py).
+# One count for the local units AND the mirror: a deleted record lives on in
+# every older dump, so the longer count is how long an erasure really takes.
 BACKUP_KEEP = 14
 
 
@@ -236,9 +223,9 @@ def _harden_retained_backups(directory: Path, keep: int, *, current: str = "") -
         path.chmod(0o600)
         match = _BACKUP_FILE.fullmatch(path.name)
         if match:
-            # Unknown extension prefixes are deployment-owned archives. Never
-            # prune them after an extension was removed from the registry. The
-            # core database/platform/private companions share one recovery id.
+            # One recovery unit's core files share an id. An extension-prefixed
+            # archive belongs to the deployment: never prune it, even after its
+            # extension leaves the registry.
             if match.group(1).startswith("extension-"):
                 continue
             groups.setdefault(match.group(2), []).append(path)
@@ -259,19 +246,19 @@ def _today() -> str:
     return db.today().isoformat()
 
 
-# EVERY extension schema, opted out ones included - see set_extension_stores.
+# EVERY extension schema, opted out ones included.
 _EXTENSION_STORES: dict[str, str] = {}
-# The subset included in the local database recovery unit.
+# The subset in the local database recovery unit.
 _BACKED_UP_STORES: set[str] = set()
 
 
 def set_extension_stores(stores: dict[str, str], dumped: set[str]) -> None:
     """Register the extension-owned schemas, and which of them to dump.
 
-    `stores` is EVERY store, so the public mirror excludes each extension
-    schema. `dumped` is the subset with include_in_backup=True, which joins the
-    local database recovery unit. Registering only that subset can copy an
-    unknown extension schema into the public mirror.
+    `stores` maps EVERY extension to its schema. `dumped` is the subset with
+    include_in_backup=True, which joins the local database recovery unit. The
+    platform dump takes the public schema alone, so a store outside `dumped`
+    is in no backup.
 
     The composition root calls this so the service layer never imports the
     extension layer, the way agents/narrator.py registers into digest.
@@ -345,9 +332,8 @@ def _backup_one(args: list[str], dest: Path, prefix: str = "") -> None:
     descriptor = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(descriptor)
     try:
-        # The sanitized conninfo keeps TLS and routing options without putting a
-        # password in argv. A timeout kills the client before it can hold every
-        # later backup behind the workflow lock.
+        # No password in argv. The timeout kills a client that hangs, or it
+        # holds every later backup behind the workflow lock.
         try:
             subprocess.run(  # noqa: S603 - fixed argv, no shell, values are not caller input
                 [
@@ -355,8 +341,8 @@ def _backup_one(args: list[str], dest: Path, prefix: str = "") -> None:
                     "--dbname",
                     _pg_conninfo(),
                     "--format=custom",
-                    # Keep schema, never live browser authority: a restored
-                    # archive must not undo a logout completed after its snapshot.
+                    # Keep the schema, never the rows: a restored archive must
+                    # not undo a logout completed after its snapshot.
                     "--exclude-table-data=public.browser_sessions",
                     "--file",
                     str(tmp),
@@ -433,9 +419,8 @@ def _backup(*, keep: int, actor: str | None) -> dict:
     keep = max(1, int(keep))
     backups_dir = _backups_dir()
     _harden_retained_backups(backups_dir, keep)
-    # Include the schema unconditionally. Creating it before pg_dump closes the
-    # race where the first private note appears after schema selection but before
-    # the dump snapshot.
+    # Create the schema before pg_dump. If the first private note arrives after
+    # the schema selection, the dump misses it.
     private_notes._ready()
     schemas = ["public", config.PRIVATE_SCHEMA]
     schemas.extend(
@@ -446,15 +431,14 @@ def _backup(*, keep: int, actor: str | None) -> dict:
     backup_id = f"{_today()}-{db.now()[11:19].replace(':', '')}-{uuid4().hex[:8]}"
     database_dest = backups_dir / f"database-{backup_id}.dump"
     _backup_one([f"--schema={schema}" for schema in schemas], database_dest, "database")
-    # The anchor logs hold the digest so a dump altered where it rests is
-    # detectable at restore time: restore verifies the ledger by exact anchor
-    # matching, but every other row restores silently. Import here, not at
-    # module top - activity.py reaches back for _backups_dir/mirror_dir.
+    # Restore checks the ledger, but every other row restores silently, so only
+    # this digest shows that a dump was altered where it rests. Imported here
+    # because activity.py imports from this module.
     from . import activity
 
     database_sha256 = _sha256_file(database_dest)
-    # An all-paths append failure must be visible: a response carrying a
-    # digest no log holds reads as verifiable-later and is not.
+    # An append that failed on every path must be visible: a digest that no log
+    # holds cannot be verified later.
     digest_recorded = bool(activity.record_backup_digest(database_dest.name, database_sha256))
     if not digest_recorded:
         log.error("no anchor log recorded the backup digest for %s", database_dest.name)
@@ -464,8 +448,9 @@ def _backup(*, keep: int, actor: str | None) -> dict:
     if mirror is not None:
         platform_dest = backups_dir / f"platform-{backup_id}.dump"
         try:
-            # Positive selection: an unregistered or removed extension schema
-            # must not ride the public mirror because core does not know its name.
+            # Positive selection: core does not know the name of an
+            # unregistered or removed extension schema, and that schema must
+            # not reach the mirror.
             _backup_one(["--schema=public"], platform_dest, "platform")
             mirrored = _mirror(platform_dest, mirror)
         except Exception:
@@ -480,7 +465,7 @@ def _backup(*, keep: int, actor: str | None) -> dict:
         "status": status,
         "backup_id": backup_id,
         "database_path": str(database_dest),
-        # Legacy aliases remain until callers move to the explicit fields.
+        # Legacy aliases of the explicit fields above.
         "path": str(database_dest),
         "private_path": None,
         "extension_paths": [],
@@ -573,10 +558,9 @@ def backup_if_stale() -> dict:
     """Daily/startup hook. An incomplete backup can retry on the same day."""
     from . import activity
 
-    # Completion lives in the recovery files, not a committed job claim: a
-    # dump or mirror failure must not consume the day's retry. Recheck under
-    # the same lock as manual backups, or two stale callers both write a dump.
-    # Historical claims stay untouched because they do not identify an owner.
+    # The recovery files say that the day is done, never a job claim: a dump or
+    # mirror failure must not consume the day's retry. Checked under the lock
+    # of a manual backup, or two stale callers both write a dump.
     with _held_backup_lock():
         today = _today()
         dumps = sorted(_backups_dir().glob(f"database-{today}*.dump"))
@@ -594,9 +578,9 @@ def backup_if_stale() -> dict:
             mirror and any(mirror.glob(f"platform-{today}*.dump"))
         )
         if not database_done and dumps and not activity.recorded_backup_digests(dumps[-1].name):
-            # A dump with no digest line retries the APPEND, not the dump: an
-            # anchor log that stays unwritable would otherwise cost one pg_dump
-            # per boot and per daily tick. A disagreeing digest still re-dumps.
+            # No digest line: retry the APPEND, or an unwritable anchor log
+            # costs one pg_dump per boot and per daily tick. A digest that
+            # disagrees still writes a new dump.
             newest = dumps[-1]
             digest = _sha256_file(newest)
             database_done = bool(activity.record_backup_digest(newest.name, digest))
@@ -614,10 +598,9 @@ def backup_if_stale() -> dict:
         if database_done and mirror_done:
             return {"status": "noop"}
         if done is not None:
-            # The dump is sound and only the mirror copy is missing. A full
-            # _backup here wrote a new recovery unit per retry, and retention
-            # by count then deleted earlier days: a mirror left unmounted
-            # through a crash loop emptied the history.
+            # Only the mirror copy is missing. A full _backup writes a new
+            # recovery unit per retry, and retention by count then deletes
+            # earlier days.
             return _mirror_existing(done, mirror_status, mirror)
         return _backup(keep=BACKUP_KEEP, actor=None)
 
@@ -714,10 +697,10 @@ def _make_export(*, keep: int, actor: str, open_file: bool, max_bytes: int = 0):
                         if table in scope.CLASSIFIED:
                             frag, fp = scope.visible_filter(portable_viewer, table)
                             where, params = f" WHERE {frag}", tuple(fp)
-                        # a memory addressed to a person is theirs alone
+                        # A memory addressed to a person is theirs alone
                         # (review._addressed), and the exporting admin is
                         # somebody else. One addressed to an agent (the MCP
-                        # server over stdio) is no one's private data.
+                        # server over stdio) is nobody's private data.
                         if table == "memories":
                             where += (
                                 ' AND ("user" = \'\' OR "user" IN'
@@ -765,7 +748,7 @@ def _make_export(*, keep: int, actor: str, open_file: bool, max_bytes: int = 0):
                                     if int(row.get("task_id") or 0) not in visible_tasks:
                                         row["task_id"] = None
                             if table == "users":
-                                # the exporting admin is somebody else
+                                # The exporting admin is somebody else.
                                 for row in rows:
                                     if not row.get("growth_shared"):
                                         row["growth_interests"] = ""
@@ -789,8 +772,9 @@ def _make_export(*, keep: int, actor: str, open_file: bool, max_bytes: int = 0):
                                 json.dump(row, fh, ensure_ascii=False, separators=(",", ":"))
                                 count += 1
                     except Exception:
-                        # An unreadable table is not an empty table. Re-raise the
-                        # driver error so retryable load keeps its classification.
+                        # An unreadable table is not an empty one. Raise the
+                        # driver error itself, so retryable load keeps its
+                        # classification.
                         log.exception("export failed while reading table %s", table)
                         raise
                     fh.write("]")
@@ -805,8 +789,8 @@ def _make_export(*, keep: int, actor: str, open_file: bool, max_bytes: int = 0):
             tmp.unlink(missing_ok=True)
         opened = path.open("rb") if open_file else None
         if opened is not None:
-            # Linux keeps the open inode readable while removing transient disk
-            # use. Remove it before retention counts the files it must keep.
+            # The open inode stays readable. Unlink before retention counts the
+            # files it must keep.
             path.unlink(missing_ok=True)
         keep = max(1, int(keep))
         files = sorted(exports_dir.glob("export-*.json"))
@@ -815,8 +799,8 @@ def _make_export(*, keep: int, actor: str, open_file: bool, max_bytes: int = 0):
             old.unlink(missing_ok=True)
         if actor:
             db.log_activity(actor, "export", path.name)
-            # every workspace row the export carries is the team's, and the
-            # ledger row reaches the exporting admin's feed alone
+            # The ledger row reaches the exporting admin's feed alone, so the
+            # team gets a notice.
             from .notifications import notify
 
             carried = ", ".join(

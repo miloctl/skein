@@ -339,8 +339,8 @@ def enforce_mutation_policy(
         # own included, so this row would be unreadable by everyone the moment
         # it landed. routes/api.py::_personal_default steers an UNNAMED tier
         # to the roster for the same reason; this is the named one. Creates
-        # only: every edit body forbids the field (extra="forbid"), and that
-        # 422 is the true answer there - a key would not make it allowed.
+        # only: every edit body refuses the field with a 422 (extra="forbid").
+        # A model that starts to accept one needs this check too.
         from ..services import wording
 
         raise HTTPException(

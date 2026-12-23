@@ -239,8 +239,8 @@ def test_the_write_bucket_is_per_person_even_on_the_shared_agent(fresh_db, monke
     """The default chat identity is one name ("agent") for the whole team.
     Keyed on the actor alone, the gate made it one team-wide 30/minute
     bucket - person B's write refused because person A was mid-turn, under a
-    message claiming the cap was per person. The gate keys on the
-    (agent, requester) pair now, so each person spends only their own."""
+    message claiming the cap was per person. The gate keys on the requester,
+    so each person spends only their own."""
     import json
 
     from app import ratelimit

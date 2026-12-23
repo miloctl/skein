@@ -18,17 +18,17 @@ import json
 from pathlib import Path
 
 from .. import db
-from . import artifact_files, erasure, private_notes, scope, uploads, work
+from . import artifact_files, comments, erasure, policy_context, private_notes, scope, uploads, work
 from .projection_policy import ProjectionPolicy
 
-# One line that names a record in the list. Memories keep their own surface
-# (memory.forget), which also cleans the search index, and attached files
-# theirs (uploads.delete_upload, the Attached files card); tests/test_my_data.py
-# checks that LABELS and OWN_SURFACE together cover scope.CLASSIFIED.
+# One line that names a record in the list. Memories (memory.forget) and
+# attached files (uploads.delete_upload) have their own surface:
+# tests/test_my_data.py checks that LABELS and OWN_SURFACE together cover
+# scope.CLASSIFIED.
 LABELS = {
     "absences": "kind || ' ' || starts_on || ' to ' || ends_on",
-    # every private artifact but an upload: a handoff made for a private
-    # engagement, for one
+    # Every private artifact but an upload, such as the handoff of a private
+    # engagement.
     "artifacts": "kind || ': ' || title",
     "blockers": "title",
     "decisions": "title",
@@ -48,9 +48,7 @@ LABELS = {
 }
 OWN_SURFACE = frozenset({"memories"})
 
-# what the workplace policy calls a row of each table (policy_context._TABLES).
-# Standups, time away and worklog entries carry no project, so no project
-# rule can reach them.
+# What the workplace policy calls a row of each table (policy_context._TABLES).
 _POLICY_ENTITY = {
     "artifacts": "artifact",
     "blockers": "blocker",
@@ -67,9 +65,9 @@ _POLICY_ENTITY = {
     "tasks": "task",
 }
 
-# Rows that point at a record: deleting it would leave them pointing at
-# nothing, or take them along (allocations cascade, and one names another
-# person's time). The delete is refused while any exists.
+# Rows that point at a record. The delete is refused while any exists: it would
+# leave them pointing at nothing, or take them along (allocations cascade, and
+# one names another person's time).
 _ENGAGEMENT_CHILDREN = (
     "tasks",
     "milestones",
@@ -98,8 +96,7 @@ _LINKED: dict[str, tuple[tuple[str, str], ...]] = {
 def summary(person: str) -> dict:
     counts = erasure.holdings(person)
     files = uploads.list_uploads(person)["files"]
-    # the holdings count every private artifact; attached files have their
-    # own card, so the rest is counted apart
+    # The Attached files card counts uploads apart.
     counts["uploads"] = len(files)
     counts["artifacts"] = max(0, counts["artifacts"] - len(files))
     return {"counts": counts, "file_bytes": uploads.used_bytes(person)}
@@ -118,24 +115,75 @@ def _private(table: str) -> str:
 
 
 def _permitted(table: str, rows: list[dict], policy: ProjectionPolicy) -> list[dict]:
+    if policy.allows_unclassified():
+        # The core policy alone denies a row whose parent this person can no
+        # longer read. Here that hides their own record from them, with no
+        # other place to find it.
+        return rows
+    if table == "comments":
+        # A comment has no project of its own: the record it is on decides, as
+        # in routes/api.py::_decide_comment.
+        parents = {
+            row["id"]: comments.parent_of(row["task_id"], row["decision_id"], row["blocker_id"])
+            for row in rows
+        }
+        contexts = policy_context.resource_contexts(list(parents.values()), policy.viewer)
+        return [
+            row
+            for row in rows
+            if (parent := parents[row["id"]]) in contexts
+            and policy.permits(*parent, contexts[parent])
+        ]
     entity = _POLICY_ENTITY.get(table)
-    rows = policy.filter_rows(entity, rows) if entity else rows
-    if table == "tasks":
-        # a link to a milestone, an engagement or a waited-on record the
-        # person can no longer read names only an id, and still names it
-        rows = work.redact_task_relationships(rows, policy.viewer, policy.permits)
+    return policy.filter_rows(entity, rows) if entity else rows
+
+
+# A link to a record the person can no longer read is only an id, and still
+# names it. The tasks have their own redaction, which also judges policy.
+_LINKS = {
+    "engagement_id": "engagements",
+    "milestone_id": "milestones",
+    "task_id": "tasks",
+    "decision_id": "decisions",
+    "blocker_id": "blockers",
+    "event_id": "events",
+}
+
+
+def _without_hidden_links(rows: list[dict], policy: ProjectionPolicy) -> list[dict]:
+    for column, target in _LINKS.items():
+        ids = sorted({row[column] for row in rows if row.get(column)})
+        if not ids:
+            continue
+        frag, params = scope.visible_filter(policy.viewer, target)
+        marks = ",".join("?" * len(ids))
+        linked = db.query(
+            f"SELECT id FROM {target} WHERE id IN ({marks}) AND {frag}",  # noqa: S608 - names from _LINKS
+            (*ids, *params),
+        )
+        readable = {row["id"] for row in _permitted(target, linked, policy)}
+        for row in rows:
+            if row.get(column) and row[column] not in readable:
+                row[column] = None
+                if column == "engagement_id" and "project" in row:
+                    # The engagement's name: update_engagement copies each
+                    # rename onto its milestones.
+                    row["project"] = ""
     return rows
 
 
 def list_private(table: str, person: str, policy: ProjectionPolicy) -> list[dict]:
     _kind(table)
+    links = ", task_id, decision_id, blocker_id" if table == "comments" else ""
     rows = db.query(
-        f"SELECT id, left({LABELS[table]}, 120) AS label, created_at FROM {table}"  # noqa: S608 - table and label from LABELS
+        f"SELECT id, left({LABELS[table]}, 120) AS label, created_at{links} FROM {table}"  # noqa: S608 - table and label from LABELS
         f" WHERE {_private(table)} ORDER BY id DESC LIMIT 200",
         (scope.PRIVATE, person),
     )
-    entity = _POLICY_ENTITY.get(table)
-    return policy.filter_rows(entity, rows) if entity else rows
+    return [
+        {key: row[key] for key in ("id", "label", "created_at")}
+        for row in _permitted(table, rows, policy)
+    ]
 
 
 def delete_private(table: str, row_id: int, *, actor: str) -> dict:
@@ -165,12 +213,13 @@ def delete_private(table: str, row_id: int, *, actor: str) -> dict:
                     " Delete or move them first."
                 )
         if table == "tasks":
-            # a worklog entry is about its task and has no meaning without it
+            # task_worklog.task_id has no foreign key, so nothing else removes
+            # these.
             db.execute("DELETE FROM task_worklog WHERE task_id = ?", (row_id,))
         db.execute(f"DELETE FROM {table} WHERE id = ?", (row_id,))  # noqa: S608 - table from LABELS
         if table == "artifacts" and row["path"]:
             artifact_files.delete_after_commit(Path(row["path"]))
-        # the id and the kind, never the text: the ledger cannot be rewritten
+        # The id and the kind, never the text: the ledger cannot be rewritten.
         db.log_activity(actor, "delete_private_record", f"#{row_id} {scope.NOUN[table]}")
     return {"id": row_id, "deleted": True}
 
@@ -187,13 +236,18 @@ def export(person: str, policy: ProjectionPolicy) -> dict:
             f"SELECT * FROM {table} WHERE {_private(table)} ORDER BY id",  # noqa: S608 - table from scope.CLASSIFIED
             (scope.PRIVATE, person),
         )
-        records[table] = _permitted(table, rows, policy)
+        rows = _permitted(table, rows, policy)
+        records[table] = (
+            work.redact_task_relationships(rows, policy.viewer, policy.permits)
+            if table == "tasks"
+            else _without_hidden_links(rows, policy)
+        )
     for row in records["artifacts"]:
-        # a server path maps the data volume; the title is what a person reads
+        # A server path maps the data volume.
         row.pop("path", None)
         if row["kind"] == "document":
-            # a private document is its author's alone (nobody else can read
-            # it, and agents are refused), so every revision is theirs to take
+            # Nobody else can read a private document, so every revision is its
+            # author's to take.
             row["revisions"] = db.query(
                 "SELECT revision, body, restored_from, created_at FROM document_revisions"
                 " WHERE artifact_id = ? ORDER BY revision",
@@ -233,6 +287,6 @@ def export(person: str, policy: ProjectionPolicy) -> dict:
         ],
         "growth_interests": user["growth_interests"] if user else "",
     }
-    # the ledger records that an export happened, never what it held
+    # The ledger records that an export happened, never what it held.
     db.log_activity(person, "export_my_data", f"{sum(map(len, records.values()))} record(s)")
     return json.loads(json.dumps(body, default=str))

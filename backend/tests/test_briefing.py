@@ -31,6 +31,25 @@ def test_due_soon_excludes_other_peoples_tasks(fresh_db):
     assert titles == {"mine", "unassigned"}
 
 
+def test_an_unowned_crew_task_that_is_due_reaches_its_crew_alone(fresh_db):
+    """The crew sees every other due task with no owner, so its own must not
+    be missing. The title must not reach the rest of the roster."""
+    from app.services import briefing, crews, scope, users, work
+
+    for name in ("ava", "bob", "cass"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Ops", actor="ava")["id"]
+    crews.add_member(crew, "bob", actor="ava")
+    today = _utc_today().isoformat()
+    work.create_task("crew work", due_date=today, actor="ava", visibility=scope.CREW, crew_id=crew)
+
+    def due(name):
+        day = briefing.my_day(name, viewer=scope.Viewer(name, True))
+        return [t["title"] for t in day["your_work"]["due_soon"]]
+
+    assert (due("ava"), due("bob"), due("cass")) == (["crew work"], ["crew work"], [])
+
+
 def test_attention_groups_and_reasons(client, fresh_db):
     client.post("/api/questions", json={"question": "who owns infra?", "assigned_to": "tester"})
     client.post("/api/blockers", json={"title": "stuck on vendor", "owner": "tester"})
@@ -192,6 +211,72 @@ def test_your_work_lists_are_capped(fresh_db):
     assert len(work["tasks"]) == 200
 
 
+def test_the_due_soon_cap_drops_the_least_overdue(fresh_db):
+    """The cap cuts from the end, so the oldest due date must come first, or
+    the row that waited longest is the one the page does not show."""
+    from app.services import briefing
+
+    for i, due in enumerate([_utc_today().isoformat()] * 50 + ["2020-01-01"]):
+        fresh_db.execute(
+            "INSERT INTO tasks (title, assignee, due_date, created_at, updated_at)"
+            " VALUES (?, 'ava', ?, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+            (f"t{i}", due),
+        )
+    assert briefing.my_day("ava")["your_work"]["due_soon"][0]["title"] == "t50"
+
+
+def test_an_unproven_name_reads_no_private_row(fresh_db):
+    """In trusted-header mode a caller types the name. Each of these lists
+    selects by that name, so the viewer must decide what it returns."""
+    from datetime import timedelta
+
+    from app.services import blockers, briefing, schedule, scope, users, work
+
+    users.ensure_user("ava")
+    work.create_task(
+        "ZZTASKZZ", assignee="ava", due_date="2020-01-01", actor="ava", visibility="private"
+    )
+    blockers.raise_blocker("ZZBLOCKERZZ", owner="ava", actor="ava", visibility="private")
+    ran = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=8)
+    met = schedule.schedule_event(
+        "ZZMEETINGZZ", ran.isoformat(timespec="minutes"), actor="ava", visibility="private"
+    )["id"]
+    # on the calendar before it ran, or nobody is asked about it
+    fresh_db.execute(
+        "UPDATE events SET created_at = ? WHERE id = ?",
+        ((ran - timedelta(days=1)).isoformat(), met),
+    )
+    # the activity rows are the actor's own writes, so they stay out of this
+    fresh_db.execute("UPDATE activity SET actor = 'job' WHERE actor = 'ava'")
+
+    mine = str(briefing.my_day("ava", scope.Viewer("ava", True)))
+    typed = str(briefing.my_day("ava", scope.NOBODY))
+    for secret in ("ZZTASKZZ", "ZZBLOCKERZZ", "ZZMEETINGZZ"):
+        assert secret in mine
+        assert secret not in typed
+
+
+def test_the_standup_suggestion_starts_at_the_teams_yesterday(fresh_db, monkeypatch):
+    """created_at is UTC. From a bare date, the suggestion in New York also
+    offers what the person did on the evening before yesterday."""
+    from datetime import date
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import briefing
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/New_York"))
+    monkeypatch.setattr(fresh_db, "today", lambda: date(2026, 8, 12))
+    for stamp, what in (("2026-08-11T02:00:00", "too old"), ("2026-08-11T05:00:00", "yesterday")):
+        fresh_db.execute(
+            "INSERT INTO activity (actor, action, detail, created_at)"
+            " VALUES ('dana', 'capture', ?, ?)",
+            (what, stamp + "+00:00"),
+        )
+    s = briefing.my_day("dana")["your_work"]["standup_suggestion"]
+    assert s == "capture yesterday"
+
+
 def test_due_soon_reads_the_assignee_index(fresh_db):
     """idx_tasks_assignee_due (001_baseline.sql) exists for this query shape;
     without it the plan is a sequential scan of tasks. The SQL here mirrors
@@ -234,6 +319,27 @@ def test_an_owned_blockers_escalation_is_said_once(client, fresh_db):
     assert ("blocker", bid) in kinds
     assert not any(k == "notification" for k, _ in kinds)
     assert all(e["owner"] != "tester" for e in b["team"]["escalated_blockers"])
+
+
+def test_the_notice_stays_when_the_blocker_row_is_hidden(fresh_db):
+    """The notice is dropped because the blocker row says the same. A reader
+    who does not get the row must keep the notice, or nothing tells them."""
+    from app.services import blockers, briefing, notifications, scope, users
+
+    users.ensure_user("ava")
+    bid = blockers.raise_blocker("stuck", owner="ava", actor="ava", visibility="private")["id"]
+    notifications.notify(
+        "ava",
+        lambda source: f"Blocker #{source['id']} escalated",
+        link="/",
+        source_entity="blocker",
+        source_id=bid,
+    )
+    shown = {
+        viewer.name: [a["kind"] for a in briefing.my_day("ava", viewer)["attention"]]
+        for viewer in (scope.Viewer("ava", True), scope.NOBODY)
+    }
+    assert shown == {"ava": ["blocker"], "": ["notification"]}
 
 
 def test_someone_elses_escalated_blocker_stays_in_team_today(client, fresh_db):

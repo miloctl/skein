@@ -74,10 +74,8 @@ def add_promise(
             from .schedule import check_event_link
 
             check_event_link(event_id, actor=actor, tier=tier, crew_id=crew, label="promise")
-        # NO assert_readable_by on to_whom: unlike an assignee or an owner,
-        # a promise recipient is deliberately not a roster name. The default
-        # audience is `external` and to_whom holds "the board" or a customer,
-        # so checking it against crew membership refuses the ordinary case.
+        # No assert_readable_by on to_whom: a recipient is not a roster name.
+        # It holds "the board" or a customer.
         cid = db.execute(
             "INSERT INTO promises (promise, to_whom, engagement_id, due_date, audience,"
             " direction, origin, created_by, created_at, updated_at, visibility, crew_id,"
@@ -100,10 +98,9 @@ def add_promise(
                 event_id or None,
             ),
         )
-        # the literal in each branch, not a variable: the activity registry is
-        # checked against the actions the code actually logs by reading for
-        # `log_activity(actor, "…"` (tests/test_activity_feed.py), and an
-        # indirection there hides BOTH verbs from that scan.
+        # A literal verb in each branch: tests/test_activity_feed.py finds the
+        # logged verbs by reading the source for `log_activity(actor, "`, and a
+        # variable hides both.
         detail = scope.detail(tier, f"#{cid}", promise[:80])
         if direction == "received":
             db.log_activity(actor, "await_promise", detail)
@@ -201,14 +198,10 @@ def _edit_promise_locked(
     if fields.get("to_whom") == "-":
         fields["to_whom"] = ""
     sets = ", ".join(f"{k} = ?" for k in fields)
-    # A new due date renegotiates the promise, so the chase starts over. Kept
-    # here rather than in the chaser: without it a promise moved out by a week
-    # carries its old nudge_count, and the first chase after the NEW date
-    # passes lands on ESCALATE_AFTER_CYCLES and goes straight to the team.
-    # a CHANGED date, not a present one. An edit form that round-trips the
-    # current values reset the chase every save, so the team-wide escalation
-    # the feature exists for could be deferred forever, and the cleared
-    # last_nudged_at fired an extra nudge inside the same 24-hour cycle.
+    # A CHANGED due date renegotiates the promise, so the chase starts over.
+    # Without the reset, the first chase after the new date goes straight to
+    # the team. A form that sends the current date back must not reset it, or
+    # the team never hears.
     renegotiated = "due_date" in fields and fields["due_date"] != row["due_date"]
     reset = ", nudge_count = 0, last_nudged_at = NULL" if renegotiated else ""
     db.execute(
@@ -218,8 +211,8 @@ def _edit_promise_locked(
     # the id and the field names, never the text (collab.update_note)
     db.log_activity(actor, "edit_promise", f"#{promise_id} {' '.join(fields)}")
     if "promise" in fields or "to_whom" in fields:
-        # the same title and body add_promise indexes: unchanged, search and
-        # /ask keep citing the old wording
+        # The title and body that add_promise indexes, or search keeps the old
+        # wording.
         edited = db.query_row("SELECT promise, to_whom FROM promises WHERE id = ?", (promise_id,))
         index_record(
             "promise",
@@ -262,11 +255,8 @@ def list_promises(
     )
 
 
-# The chaser's cadence. A received promise that is overdue gets one nudge per
-# CYCLE, not per hourly run - the job fires every hour and a nudge every hour
-# is a nudge nobody reads. Two silent cycles is the point where the person
-# waiting has chased twice and nothing moved, which is when it stops being
-# their problem alone.
+# One nudge per cycle, not per hourly run. The second silent cycle reaches the
+# team.
 NUDGE_CYCLE_HOURS = 24
 ESCALATE_AFTER_CYCLES = 2
 
@@ -298,9 +288,8 @@ def _chase_received_locked(*, actor: str) -> dict:
     now = datetime.now(UTC)
     today = db.today().isoformat()
     nudged, escalated, unroutable = [], [], []
-    # No viewer filter, deliberately: a job has no viewer, and this reads
-    # every tier so a crew-scoped promise is still chased for the person who
-    # recorded it. What LEAVES is the guard - see the escalation below.
+    # No viewer filter: a crew or private promise is still chased for the
+    # person who recorded it. The guard is on what leaves, below.
     rows = db.query(
         "SELECT * FROM promises WHERE direction = 'received' AND status = 'open'"
         " AND due_date IS NOT NULL AND due_date < ?",
@@ -315,23 +304,14 @@ def _chase_received_locked(*, actor: str) -> dict:
             if now - seen < timedelta(hours=NUDGE_CYCLE_HOURS):
                 continue  # already chased this cycle
         cycles = int(row["nudge_count"] or 0) + 1
-        # The recorder is the person waiting, and the only one who can chase
-        # it. An agent identity cannot: it reads no notifications and cannot
-        # send an email, so the nudge would land nowhere (the same reason
-        # rituals.py::week_open routes an agent-recorded promise to the team).
+        # An agent reads no notifications, so its promise goes to the team, as
+        # in rituals.week_open.
         target = row["created_by"] or "team"
-        # users.is_agent, not a local SELECT on `name`: that match is
-        # case-sensitive, so "Scout" passes it and the nudge is addressed to
-        # an identity that reads no notifications - landing nowhere,
-        # silently, forever.
+        # users.is_agent folds the name, as every other agent check does.
         if is_agent(target):
             target = "team"
-        # "team" is EVERY viewer (notifications.py, `user IN (?, 'team')`), so
-        # that fallback turns a personal nudge into a broadcast. A scoped row's
-        # body must not take it, or an agent-authored PRIVATE promise reaches
-        # the whole roster. No team-safe wording exists for a body nobody else
-        # may read, so the row is skipped and counted rather than the job going
-        # quiet about it.
+        # "team" reaches the whole roster, and a scoped promise's text must
+        # not. The row is skipped and counted.
         if target == "team" and row["visibility"] != scope.WORKSPACE:
             unroutable.append(row["id"])
             continue
@@ -347,12 +327,9 @@ def _chase_received_locked(*, actor: str) -> dict:
             source_id=int(row["id"]),
         )
         nudged.append(row["id"])
-        # The team escalation names only its promise source. It quotes the
-        # body only when the body and party fields name no teammate.
-        #
-        # Once, not daily. `==`, not `>=`: the recorder keeps being nudged,
-        # but a team-wide message repeating the same promise every 24 hours
-        # forever is how a digest gets muted.
+        # `==`, not `>=`: a daily repeat of one promise to the whole team gets
+        # muted. The recorder is still nudged. The text is quoted only when it
+        # names no teammate.
         if cycles == ESCALATE_AFTER_CYCLES and row["visibility"] == scope.WORKSPACE:
             notify(
                 "team",
@@ -382,8 +359,7 @@ def _chase_received_locked(*, actor: str) -> dict:
     return {
         "nudged": len(nudged),
         "escalated": len(escalated),
-        # a scoped row whose only routable target was "team" - reported, not
-        # dropped silently, or the job's own log would read as "nothing due"
+        # Reported, or the job's own log reads as "nothing due".
         "unroutable": len(unroutable),
         "ids": nudged,
     }

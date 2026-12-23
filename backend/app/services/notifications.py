@@ -115,10 +115,9 @@ def _insert_notification(
     return {"id": nid, "tier": tier}
 
 
-# Unread, for ONE reader. A personal row is unread while its own `read_at` is
-# NULL. A 'team' row is a single shared record, so "read" is per person and
-# lives in `notification_reads` - without that table the first teammate to
-# press dismiss clears the announcement for everybody else.
+# Unread for ONE reader. A 'team' row is one shared record, so its reads live
+# in notification_reads: a dismiss that set read_at clears the notice for
+# everybody.
 UNREAD_FOR = (
     "\"user\" IN (?, 'team') AND read_at IS NULL"
     ' AND id NOT IN (SELECT notification_id FROM notification_reads WHERE "user" = ?)'
@@ -128,7 +127,6 @@ UNREAD_FOR = (
 def list_notifications(
     user: str, unread_only: bool = True, *, limit: int = 50, offset: int = 0
 ) -> list[dict]:
-    # 'team' notifications are addressed to everyone - same rule as briefing
     if unread_only:
         return db.query(
             f"SELECT * FROM notifications WHERE {UNREAD_FOR}"  # noqa: S608 - UNREAD_FOR is a module constant with bound marks
@@ -247,11 +245,12 @@ def policy_filter(
             continue
         current = current_contexts.get((entity, entity_id))
         if current is None:
-            # A deleted or unsupported source cannot make free-form text safe.
+            # The source is gone, or this viewer cannot read it, and the saved
+            # message can quote it.
             continue
         if str(current.get("relationship_conflict") or "").lower() == "true":
-            # Do not show the saved unscoped parent context to a policy rule.
-            # The current viewer cannot classify this relationship safely.
+            # The viewer cannot read the source's parent, so no rule can
+            # classify the notice for them.
             continue
         if not resource_filter(entity, entity_id, current):
             continue
@@ -315,9 +314,8 @@ def mark_source_read(user: str, source_entity: str, source_id: int) -> dict:
         " AND source_entity = ? AND source_id = ?",
         (now, user, source_entity, source_id),
     )
-    # the team row's read is recorded and NOT counted: a count that moved on
-    # a team row the reader cannot list (its source dropped below workspace
-    # tier, policy_filter) answered "does (entity, id) exist" for any id
+    # Not counted: a count that moves on a team row the reader cannot list
+    # (policy_filter) says that (entity, id) exists.
     db.execute_rowcount(
         'INSERT INTO notification_reads (notification_id, "user", read_at)'
         " SELECT id, ?, ? FROM notifications WHERE \"user\" = 'team' AND read_at IS NULL"
@@ -353,9 +351,8 @@ def mark_read(
             "SELECT * FROM notifications WHERE id = ? AND \"user\" IN (?, 'team')",
             (notification_id, user),
         )
-        # the same answer for another reader's row and an absent id: a 200
-        # with marked 0 reads as a dismiss that landed, and a 404 that only
-        # the absent id gets confirms that the other row exists
+        # One answer for another reader's row and for an absent id: two answers
+        # confirm that the row exists.
         if not row or (
             row.get("source_entity") in {"chat_invitation", "chat_message"}
             and not policy_filter(

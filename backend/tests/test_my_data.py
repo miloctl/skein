@@ -125,6 +125,9 @@ class _DenyRegulated(ProjectionPolicy):
     def permits(self, entity, entity_id, attributes):
         return attributes.get("project_type") != "regulated"
 
+    def allows_unclassified(self):
+        return False
+
 
 def _policy(person: str) -> ProjectionPolicy:
     return _DenyRegulated(None, None, "skein.rest.get.my-data", "rest", scope.Viewer(person, True))
@@ -176,6 +179,49 @@ def test_a_delete_refuses_a_record_others_point_at(client):
     assert client.delete(f"/api/my-data/decisions/{second}", headers=ava).status_code == 400
 
 
+def test_a_delete_refuses_a_record_a_task_waits_on(client):
+    """A wait is a type and an id with no foreign key. Deleting its target
+    leaves the task blocked on nothing, with no way to see why."""
+    ava = _strong(client, "ava")
+    target, waiting = (
+        client.post(
+            "/api/tasks", json={"title": title, "visibility": "private"}, headers=ava
+        ).json()["id"]
+        for title in ("first", "second")
+    )
+    linked = client.patch(
+        f"/api/tasks/{waiting}",
+        json={"waiting_on": f"task:{target}"},
+        headers=ava,
+    )
+    assert linked.status_code == 200, linked.text
+    assert client.delete(f"/api/my-data/tasks/{target}", headers=ava).status_code == 400
+    assert client.delete(f"/api/my-data/tasks/{waiting}", headers=ava).status_code == 200
+
+
+def test_the_export_drops_a_link_to_work_the_person_can_no_longer_read(client):
+    """A private task can wait on a crew's task. After its author leaves the
+    crew, the id still says which hidden task it is."""
+    from app.services import crews, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    ava = _strong(client, "ava")
+    crew = crews.create_crew("Ops", actor="bo")["id"]
+    crews.add_member(crew, "ava", actor="bo")
+    target = work.create_task("theirs", actor="bo", visibility="crew", crew_id=crew)["id"]
+    mine = work.create_task("mine", actor="ava", visibility="private")["id"]
+    work.update_task(mine, waiting_on=f"task:{target}", actor="ava")
+
+    def exported():
+        body = client.get("/api/my-data/export", headers=ava).json()
+        return [row["waiting_on_id"] for row in body["records"]["tasks"]]
+
+    assert exported() == [target]
+    crews.remove_member(crew, "ava", actor="bo")
+    assert exported() == [None]
+
+
 def test_a_private_handoff_is_listed_deleted_and_counted_apart_from_files(client):
     """A handoff made for a private engagement is private, and it was counted
     under Attached files, where nothing lists or deletes it."""
@@ -193,6 +239,9 @@ def test_a_private_handoff_is_listed_deleted_and_counted_apart_from_files(client
     assert (counts["uploads"], counts["artifacts"]) == (1, 1)
     listed = client.get("/api/my-data/artifacts", headers=ava).json()
     assert [row["id"] for row in listed] == [handoff["artifact_id"]]
+    # a server path maps the data volume
+    exported = client.get("/api/my-data/export", headers=ava).json()["records"]["artifacts"]
+    assert exported and not any("path" in row for row in exported)
     path = db.query_row("SELECT path FROM artifacts WHERE id = ?", (handoff["artifact_id"],))[
         "path"
     ]
@@ -224,4 +273,113 @@ def test_the_export_carries_every_revision_of_a_private_document(client):
     assert [(r["revision"], r["body"]) for r in exported["revisions"]] == [
         (1, "first draft"),
         (2, "second draft"),
+    ]
+
+
+def test_a_comment_passes_the_policy_of_the_record_it_is_on(client):
+    """The rule removed the regulated task from the export, and the text of
+    the person's comment on it stayed."""
+    ava = _strong(client, "ava")
+    regulated = client.post(
+        "/api/engagements",
+        json={"name": "Audit prep", "project_class": "regulated", "visibility": "private"},
+        headers=ava,
+    ).json()["id"]
+    for title, engagement in (("audit plan", regulated), ("garden", 0)):
+        task = client.post(
+            "/api/tasks",
+            json={"title": title, "visibility": "private", "engagement_id": engagement},
+            headers=ava,
+        ).json()["id"]
+        r = client.post(f"/api/tasks/{task}/comments", json={"body": f"on {title}"}, headers=ava)
+        assert r.status_code == 200, r.text
+    listed = my_data.list_private("comments", "ava", _policy("ava"))
+    assert [set(row) for row in listed] == [{"id", "label", "created_at"}]
+    assert listed[0]["label"] == "on garden"
+    rows = my_data.export("ava", _policy("ava"))["records"]["comments"]
+    assert [row["body"] for row in rows] == ["on garden"]
+
+
+def test_the_export_does_not_name_a_project_that_a_workplace_rule_denies(client):
+    """The person can read the project, and the rule judges the project alone."""
+    ava = _strong(client, "ava")
+    for name in ("Atlas", "Garden"):
+        client.post("/api/engagements", json={"name": name}, headers=ava)
+        client.post(
+            "/api/milestones",
+            json={"title": f"in {name}", "project": name, "visibility": "private"},
+            headers=ava,
+        )
+    atlas = db.query_row("SELECT id FROM engagements WHERE name = 'Atlas'")["id"]
+    garden = db.query_row("SELECT id FROM engagements WHERE name = 'Garden'")["id"]
+
+    class _DenyAtlas(_DenyRegulated):
+        def permits(self, entity, entity_id, attributes):
+            return (entity, entity_id) != ("engagement", atlas)
+
+    policy = _DenyAtlas(None, None, "skein.rest.get.my-data", "rest", scope.Viewer("ava", True))
+    rows = my_data.export("ava", policy)["records"]["milestones"]
+    assert [(r["title"], r["engagement_id"], r["project"]) for r in rows] == [
+        ("in Atlas", None, ""),
+        ("in Garden", garden, "Garden"),
+    ]
+
+
+def test_a_workplace_rule_hides_a_comment_on_a_record_you_cannot_read(client):
+    """The rule cannot judge a parent that this person cannot read, so the
+    comment stays out and the page still answers."""
+    from app.services import comments, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    mine = work.create_task("mine", actor="ava", visibility="private")["id"]
+    theirs = work.create_task("theirs", actor="bo", visibility="private")["id"]
+    for body in ("kept", "moved"):
+        comments.add_comment(body, task_id=mine, actor="ava")
+    # Direct SQL, because no writer creates a comment on a hidden record now.
+    db.execute("UPDATE comments SET task_id = ? WHERE body = 'moved'", (theirs,))
+    assert [r["label"] for r in my_data.list_private("comments", "ava", _policy("ava"))] == ["kept"]
+
+
+def test_a_private_record_stays_yours_when_you_leave_the_crew_above_it(client):
+    """The hidden parent hid the person's own private rows too: the count said
+    1, the list was empty, and nothing showed the id to delete it by."""
+    from app.services import blockers, crews, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    ava = _strong(client, "ava")
+    crew = crews.create_crew("Ops", actor="bo")["id"]
+    crews.add_member(crew, "ava", actor="bo")
+    parent = work.create_milestone("Theirs", actor="bo", visibility="crew", crew_id=crew)["id"]
+    shared = work.create_task("Shared", actor="bo", visibility="crew", crew_id=crew)["id"]
+    mine = work.create_task("mine", milestone_id=parent, actor="ava", visibility="private")["id"]
+    blockers.raise_blocker("stuck", task_id=shared, actor="ava", visibility="private")
+    crews.remove_member(crew, "ava", actor="bo")
+    assert [r["id"] for r in client.get("/api/my-data/tasks", headers=ava).json()] == [mine]
+    records = client.get("/api/my-data/export", headers=ava).json()["records"]
+    # an id alone still names the hidden record
+    assert [(r["title"], r["milestone_id"]) for r in records["tasks"]] == [("mine", None)]
+    assert [(r["title"], r["task_id"]) for r in records["blockers"]] == [("stuck", None)]
+
+
+def test_the_export_does_not_name_a_project_you_can_no_longer_read(client):
+    """A milestone carries its engagement's name, and a rename copies the new
+    one onto it. Without its id alone, the export still tells the new name."""
+    from app.services import crews, engagements, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    ava = _strong(client, "ava")
+    crew = crews.create_crew("Ops", actor="bo")["id"]
+    crews.add_member(crew, "ava", actor="bo")
+    eng = engagements.create_engagement("Atlas", actor="bo", visibility="crew", crew_id=crew)["id"]
+    work.create_milestone("mine", project="Atlas", actor="ava", visibility="private")
+    work.create_milestone("own label", project="Garden", actor="ava", visibility="private")
+    crews.remove_member(crew, "ava", actor="bo")
+    engagements.update_engagement(eng, name="Buy Acme", actor="bo")
+    records = client.get("/api/my-data/export", headers=ava).json()["records"]
+    assert [(r["title"], r["engagement_id"], r["project"]) for r in records["milestones"]] == [
+        ("mine", None, ""),
+        ("own label", None, "Garden"),
     ]

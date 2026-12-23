@@ -58,6 +58,57 @@ def test_decision_half_life_sweep_and_supersede(client, fresh_db):
     assert r.status_code == 400
 
 
+def test_a_crew_decision_takes_a_crew_decider(fresh_db):
+    """The stale sweep quotes the title to the decider, so a decider outside
+    the crew reads text that they cannot open."""
+    from app.services import collab, crews, users
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    with pytest.raises(ValueError, match="decider"):
+        collab.record_decision(
+            "crew call", "x", decided_by="bo", actor="ava", visibility="crew", crew_id=crew
+        )
+    assert fresh_db.query("SELECT id FROM decisions") == []
+
+
+def test_a_stale_crew_decision_without_a_decider_tells_nobody(fresh_db):
+    """The message quotes the title, and the "team" fallback is the whole
+    roster."""
+    from app.services import collab, crews, users
+
+    users.ensure_user("ava")
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    did = collab.record_decision(
+        "ZZCREWZZ", "x", review_by=_days_ahead(5), actor="ava", visibility="crew", crew_id=crew
+    )["id"]
+    fresh_db.execute("UPDATE decisions SET review_by = '2026-01-01' WHERE id = ?", (did,))
+    assert [d["id"] for d in collab.sweep_stale_decisions()] == [did]
+    assert fresh_db.query("SELECT id FROM notifications WHERE message LIKE '%ZZCREWZZ%'") == []
+
+
+@pytest.mark.parametrize("left", [False, True])
+def test_a_stale_crew_decision_tells_no_decider_who_left_the_crew(fresh_db, left):
+    """The decider was in the crew when the decision was filed. The notice
+    quotes the title, and it is stored."""
+    from app.services import collab, crews, users
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Platform", actor="ava")["id"]
+    crews.add_member(crew, "bo", actor="ava")
+    did = collab.record_decision(
+        "ZZCREWZZ", "x", decided_by="bo", actor="ava", visibility="crew", crew_id=crew
+    )["id"]
+    fresh_db.execute("UPDATE decisions SET review_by = '2026-01-01' WHERE id = ?", (did,))
+    if left:
+        crews.remove_member(crew, "bo", actor="ava")
+    assert [d["id"] for d in collab.sweep_stale_decisions()] == [did]
+    told = fresh_db.query("SELECT \"user\" FROM notifications WHERE message LIKE '%ZZCREWZZ%'")
+    assert [n["user"] for n in told] == ([] if left else ["bo"])
+
+
 def test_decision_reconfirm(client, fresh_db):
     d = client.post(
         "/api/decisions", json={"title": "T", "decision": "D", "review_by": "2026-01-01"}

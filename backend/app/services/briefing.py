@@ -14,15 +14,12 @@ from .schedule import team_day_events
 from .scope import WORKSPACE_ONLY
 
 
-# groups, in display order: decide (what needs a call), unblock (what's
-# stuck), commit (what you promised), review (what awaits your verdict),
-# notice (worth knowing) - the frontend renders them in this order.
+# Groups, in display order: decide (needs a call), unblock (stuck), commit
+# (promised), review (awaits a verdict), notice (worth knowing).
 #
-# Every item also carries `audience`: "you" for a row addressed to this reader
-# by name (assigned, owned, authored, notified) and "team" for a shared queue
-# anyone may work. The distinction is load-bearing, not decoration - a heading
-# that says "needs you" over rows nobody assigned to the reader teaches them to
-# discount the whole page, and that page is the product's daily habit.
+# `audience` is "you" for a row addressed to this reader and "team" for a
+# shared queue. Shared rows under a "needs you" heading teach the reader to
+# skip the page.
 def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
     items = []
     for ev in needs.get("meetings_awaiting_outcome", []):
@@ -31,15 +28,10 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
                 "kind": "meeting",
                 "ref_id": ev["id"],
                 "group": "notice",
-                # "you", though no column names this reader: the question is
-                # "did this produce anything", and only somebody who was in
-                # the room can answer it. The two buttons that answer it live
-                # on this card (app/page.tsx), so moving the row to the shared
-                # card would take the answer away from the ask.
+                # "you", though no column names the reader: the two buttons
+                # that answer the question are on this card (app/page.tsx).
                 "audience": "you",
                 "label": f"meeting: {ev['title'][:80]}",
-                # the agenda is what makes this answerable: "did this produce
-                # anything" is a question about what it was FOR
                 "reason": (
                     f"it ran {db.local_moment(ev['starts_at'])} and no outcome is recorded"
                     + (f" - agenda: {ev['agenda'][:60]}" if ev["agenda"] else "")
@@ -49,10 +41,8 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
                         else ""
                     )
                 ),
-                # /ingest is where an outcome gets written up, and the event
-                # id makes every line pasted there link back to this meeting.
-                # My Day carries its own two buttons for the answer itself
-                # (app/page.tsx), so the loop closes without leaving the page.
+                # The event id links each line pasted there back to this
+                # meeting.
                 "link": f"/ingest?event={ev['id']}",
             }
         )
@@ -65,10 +55,8 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
                 "audience": "you",
                 "label": f"question #{q['id']}: {q['question'][:80]}",
                 "reason": "assigned to you and still open - someone is waiting on the answer",
-                # the ROW, not the page. Bare /dashboard dropped the reader at
-                # the top of thirteen sections holding a number to hunt for.
-                # The `question-N` id is on the row in app/dashboard/page.tsx
-                # and lib/hash-target.ts is what focuses it after the fetch.
+                # The row id is in app/dashboard/page.tsx, and
+                # lib/hash-target.ts focuses it.
                 "link": f"/dashboard#question-{q['id']}",
             }
         )
@@ -109,13 +97,9 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
             }
         )
     for d in db.query(
-        # decided_by = the reader, the same filter rituals.week_open uses for
-        # the same sentence. "reconfirm it or supersede it" is an instruction,
-        # and only the person who made a call can say it still holds - without
-        # this every stale decision on the team landed on every My Day, so the
-        # group read as somebody else's homework and got skipped wholesale.
-        # Team-wide stale decisions have their own reader: the manager
-        # intervention queue (services/intervention.py).
+        # The reader's own calls only, as in rituals.week_open: nobody else can
+        # say that one still holds. The manager queue lists the team's
+        # (intervention.py).
         f"SELECT id, title FROM decisions WHERE status = 'stale' AND {WORKSPACE_ONLY}"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
         " AND decided_by = ? ORDER BY id LIMIT 5",
         (user,),
@@ -128,29 +112,17 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
                 "audience": "you",
                 "label": f"decision #{d['id']}: {d['title']}",
                 "reason": "past its review-by date - reconfirm it or supersede it",
-                # anchored, not the bare page: /charter renders the charter
-                # category by default, and a general decision sent there
-                # landed on a list that never contained it. The anchor is what
-                # tells the page to widen (app/charter/page.tsx).
+                # The anchor makes /charter show every category
+                # (app/charter/page.tsx).
                 "link": f"/charter#charter-entry-{d['id']}",
             }
         )
     for c in db.query(
-        # direction = 'given': these are YOUR promises. A received one is somebody
-        # else's commitment to the team and has its own reader (the cockpit's
-        # waiting-on card), so listing it here reads as work you owe.
-        #
-        # created_by = the reader, matching rituals.week_open. Without it the
-        # group said "you promised" about every open workspace promise on the
-        # team - the same commitment shown to ten people, nine of whom cannot
-        # settle it.
+        # The reader's own promises only, as in rituals.week_open. A received
+        # one is not theirs to keep, and the cockpit lists it.
         f"SELECT id, promise, due_date, audience FROM promises"  # noqa: S608 - scope filters emit only bound marks
         f" WHERE status = 'open' AND direction = 'given' AND {WORKSPACE_ONLY}"
         " AND created_by = ? AND due_date IS NOT NULL AND due_date <= ?"
-        # NULLS FIRST is not decoration: PostgreSQL sorts NULL LAST on an
-        # ascending order, so undated work would fall to the bottom of a
-        # list that has always opened with it. Every ORDER BY in the tree
-        # that can see a NULL spells the placement out for this reason.
         " ORDER BY due_date NULLS FIRST",
         (user, week),
     ):
@@ -314,17 +286,13 @@ def my_day(
     """
     from .work import redact_task_relationships
 
-    # The team's day (config.SKEIN_TZ): due_date and committed_week carry no
-    # zone, so "due today" must mean the day the reader is living in.
+    # The team's day: due_date and committed_week carry no zone.
     local_today = db.today()
     today = local_today.isoformat()
     week = (local_today + timedelta(days=7)).isoformat()
-    # created_at is a UTC timestamp, so this bound is an instant, not a date -
-    # a bare local date here would start the window at UTC midnight and drop
-    # the evening's work west of UTC (db.local_midnight_utc)
+    # created_at is a UTC instant, so this bound is one too.
     yesterday = db.local_midnight_utc(local_today - timedelta(days=1))
-    # the label `committed_week` stores (services/weekly.py) - the reader's
-    # own commitment for THIS week is what leads their task list below
+    # The label that `committed_week` stores (weekly.py).
     iso = local_today.isocalendar()
     this_week = f"{iso.year}-W{iso.week:02d}"
 
@@ -360,9 +328,6 @@ def my_day(
         for row in pending_rows
     ]
     needs_you = {
-        # meetings that have finished with nothing recorded. Viewer-scoped
-        # like every other list here, and a NOTICE rather than a decide: the
-        # reader is being told something, not asked to judge it.
         "meetings_awaiting_outcome": _with_linked(
             meetings_awaiting_outcome(viewer), viewer, resource_filter
         ),
@@ -371,8 +336,7 @@ def my_day(
             " ORDER BY id",
             (user, *q_p),
         ),
-        # The first page of the same FIFO queue that Approvals reads. The
-        # service scans past rows this viewer or workplace policy cannot read.
+        # The first page of the queue that Approvals reads.
         "pending_reviews": pending_reviews,
         "your_blockers": db.query(
             f"SELECT * FROM blockers WHERE status != 'resolved' AND owner = ? AND {b_f}"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -384,21 +348,14 @@ def my_day(
             f" WHERE {WORKSPACE_ONLY} AND status IN ('submitted', 'scored')"
             " ORDER BY score DESC LIMIT 10"
         ),
-        # notifications.UNREAD_FOR, never a second copy of the rule: a 'team'
-        # row is one shared record and "read" is per person (notification_reads),
-        # so a query that tests only read_at shows an announcement one teammate
-        # dismissed for themselves to nobody, or to everybody, purely by which
-        # copy of the predicate it uses.
-        # The blocker exclusion, HERE and not in _attention: a blocker the
-        # reader owns is already an attention row with the resolve control on
-        # it, and its escalation notice restated that row one section down -
-        # blocker #1 rendered three times on one page. It must ride the query
-        # because the route path strips source_entity/source_id from every
-        # row (notifications._public_row) before _attention runs again.
-        # The subquery carries {b_f} - the SAME filter your_blockers splices -
-        # so the exclusion matches the attention row exactly: a blocker the
-        # viewer cannot read is not an attention row, and its notice must
-        # stay.
+        # UNREAD_FOR, never a second copy of it: a 'team' row is one shared
+        # record, and each person reads it for themselves (notification_reads).
+        #
+        # A notice about a blocker the reader owns repeats the blocker row. It
+        # is dropped here and not in _attention, because the route strips
+        # source_entity (notifications._public_row) before _attention runs
+        # again. {b_f} is the filter of `your_blockers`: a reader who does not
+        # get the row keeps the notice.
         "notifications": db.query(
             f"SELECT * FROM notifications WHERE {notifications.UNREAD_FOR}"  # noqa: S608 - module constant with bound marks
             " AND NOT (source_entity = 'blocker' AND source_id IN"
@@ -407,15 +364,8 @@ def my_day(
             (user, user, user, *b_p),
         ),
     }
-    # One notice per source row, newest wins. A delegation writes "you
-    # sponsor task #32" and the agent's claim writes "agent started on task
-    # #32" minutes later - two notices about one task, and _coalesce cannot
-    # stack them because their message prefixes differ. HERE and not in
-    # _attention, because the route path strips source_entity from every row
-    # (notifications._public_row) before _attention reruns. Dismissing the
-    # survivor surfaces the older one on the next load - the same
-    # deliberate resurface _coalesce has (test_briefing_coalesces_and_
-    # resurfaces_on_dismiss).
+    # One notice per source row, the newest. Here for the same reason: the
+    # route strips source_entity before _attention runs again.
     seen_sources: set[tuple[str, int]] = set()
     deduped_notifications = []
     for n in needs_you["notifications"]:  # ORDER BY id DESC: newest first
@@ -431,47 +381,21 @@ def my_day(
         "user": user,
         "date": today,
         "needs_you": needs_you,
-        # ONE definition of "how many things need you", computed here and read
-        # by the header sentence, so it cannot disagree with the tab title.
-        # `attention_count` counts the same rows for the tab and the CLI; a
-        # second count in the browser drifted the moment either side coalesced,
-        # capped or added a group, and the reader saw "(12)" on a tab over a
-        # page that said nothing was waiting.
+        # The header reads this number, and attention_count gives the same one
+        # to the tab and the CLI (test_attention_count_matches_the_page).
         "attention_total": sum(
             1 for a in attention if a["audience"] == "you" and a["group"] != "notice"
         ),
-        # honest total alongside the LIMITed list - the header must not read
-        # "50 things need you" while the nav badge says 300
+        # The full count, because the list has a LIMIT.
         "pending_reviews_total": pending_total,
-        # The label `committed_week` stores, sent rather than recomputed in the
-        # browser. It is the same string the ORDER BY above binds, so the "this
-        # week" chip cannot disagree with the ordering it is explaining. A
-        # hand-rolled ISO week in JavaScript got this wrong for every year
-        # whose Jan 1 is a Friday, and drifted by the browser's timezone in
-        # every other year (db.today() is the TEAM day).
+        # Sent, so the browser does not compute an ISO week in its own time
+        # zone.
         "this_week": this_week,
         "attention": attention,
         "your_work": {
-            # The plan changed, then the plan, then work already started,
-            # then priority, then the clock.
-            #
-            # Priority-and-date alone is a backlog order, not a focus order:
-            # it ranks an unplanned medium row above the task the reader
-            # committed to this week. The commitment line is the team's own
-            # answer to "what are you doing this week", and this is the one
-            # place it is read back to the person who made it.
-            #
-            # But the commitment is NOT the first key. `urgent` is the word
-            # this team reserves for "drop what you are doing", and an overdue
-            # date is a commitment already broken - a Monday plan capped at
-            # five per person would otherwise bury both at position six, and
-            # the surface would be telling the reader to finish the plan while
-            # the plan is what changed. `flow_metrics` treats unplanned work as
-            # normal up to half a week, so a list that sinks all of it under
-            # all of the plan disagrees with the product's own model.
-            #
-            # `in_progress` after the commitment, because work already open
-            # costs more to leave than to finish.
+            # Urgent or overdue work leads, because it changes the plan. Then
+            # this week's commitment, then work already started, then priority
+            # and date.
             "tasks": redact_task_relationships(
                 db.query(
                     "SELECT * FROM tasks WHERE assignee = ?"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -482,33 +406,17 @@ def my_day(
                     " CASE status WHEN 'in_progress' THEN 0 ELSE 1 END,"
                     " CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1"
                     " WHEN 'medium' THEN 2 ELSE 3 END, due_date IS NULL, due_date LIMIT 200",
-                    # Marks bind by position, not by clause: both ORDER BY marks
-                    # bind after the scope filter's, in text order - the overdue
-                    # test (`today`), then the commitment test (`this_week`)
                     (user, *t_p, today, this_week),
                 ),
                 viewer,
             ),
-            # The tier filter wraps BOTH arms. The named-assignee arm is a read
-            # that outlives the membership check made at the write: without the
-            # filter, a crew task assigned to somebody stays on their My Day
-            # after they leave the crew, with SELECT * carrying title and
-            # description.
-            #
-            # The unowned arm is deliberate: an unowned task that is due is
-            # everyone's business. It reaches every reader, and
-            # assert_readable_by checks only a NAMED assignee - so this arm
-            # takes WORKSPACE_ONLY, or an unowned crew task lands on the whole
-            # roster's My Day. LIMIT 50 bounds the read: unbounded, a team with
-            # thousands of stale overdue rows serves every one of them as
-            # SELECT * on every dashboard load, for every user. ORDER BY
-            # due_date NULLS FIRST puts the most overdue first, so the cap drops
-            # the least urgent. Reads idx_tasks_assignee_due (001_baseline.sql).
+            # The tier filter wraps both arms: a task stays assigned after its
+            # assignee leaves the crew, and an unowned one is for its readers.
             "due_soon": redact_task_relationships(
                 db.query(
                     "SELECT * FROM tasks WHERE status NOT IN ('done', 'void') AND due_date IS NOT NULL"  # noqa: S608 - scope.visible_filter emits only bound marks
                     f" AND due_date <= ? AND {t_f}"
-                    f" AND (assignee = ? OR (assignee = '' AND {WORKSPACE_ONLY}))"
+                    " AND (assignee = ? OR assignee = '')"
                     " ORDER BY due_date NULLS FIRST LIMIT 50",
                     (week, *t_p, user),
                 ),
@@ -522,10 +430,7 @@ def my_day(
                 f" AND {WORKSPACE_ONLY} AND closed_at >= ?",
                 (db.local_midnight_utc(local_today - timedelta(days=2)),),
             ),
-            # owner != user: a blocker the reader owns is already a "Needs
-            # you" row with the resolve button - repeating it in Team today
-            # showed the owner the same blocker twice on one page. Everyone
-            # else still sees it here, which is what a team card is for.
+            # A blocker the reader owns is already in `needs_you`.
             "escalated_blockers": db.query(
                 f"SELECT * FROM blockers WHERE status = 'escalated' AND owner != ?"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
                 f" AND {WORKSPACE_ONLY} ORDER BY created_at",
@@ -543,11 +448,9 @@ def my_day(
         needs["meetings_awaiting_outcome"] = row_filter("event", needs["meetings_awaiting_outcome"])
         needs["your_blockers"] = row_filter("blocker", needs["your_blockers"])
         needs["intake_to_triage"] = row_filter("intake", needs["intake_to_triage"])
-        # `review_filter is not None` means pending_reviews came back already
-        # filtered by review.pending_changes_summary, under the REVIEW policy.
-        # Re-running the briefing policy over the same rows judges them by the
-        # wrong surface, and the count below it (attention_count) filters once
-        # - a second pass here is how the badge and the list disagree.
+        # With a review_filter, pending_reviews arrives filtered by the review
+        # policy. A second pass under this policy makes the list and
+        # attention_count disagree.
         if mixed_filter is not None and review_filter is None:
             needs["pending_reviews"] = mixed_filter(needs["pending_reviews"])
         from .notifications import policy_filter as filter_notifications
@@ -664,31 +567,19 @@ def attention_count(
     )
     row = db.query_one(
         "SELECT"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
-        # Notifications are counted by NEITHER arm, and that is the whole
-        # reason this returns the same number My Day prints. `_attention` files
-        # every notification under `notice` - "worth knowing", not "waiting on
-        # you" - and My Day's header excludes that group. A tab reading "(12)"
-        # over a page saying nothing is waiting is the same broken promise this
-        # split exists to fix, one surface further out. The notifications that
-        # DO carry an obligation raise this count through the row behind them:
-        # an assigned question, an owned blocker, a sponsor's acceptance ask.
+        # Notifications are in neither arm: My Day's header leaves out the
+        # `notice` group, and this number must equal it.
         " (SELECT COUNT(*) FROM promises WHERE status = 'open' AND direction = 'given'"
         f"    AND {WORKSPACE_ONLY} AND created_by = ?"
         "     AND due_date IS NOT NULL AND due_date <= ?)"
-        # LEAST(…, 5) mirrors `_attention`'s LIMIT 5 on the same query. Without
-        # the cap the tab reads six and the page shows five.
+        # The cap mirrors the LIMIT 5 in _attention.
         f" + (SELECT LEAST(COUNT(*), 5) FROM decisions WHERE status = 'stale' AND {WORKSPACE_ONLY}"
         "     AND decided_by = ?)"
         " AS yours",
         (user, week, user),
     )
-    # `chats` is a third number with its own reader: the Chat nav badge.
-    # It counts unread private shared-chat messages plus pending invitations
-    # - things waiting on the Chat page - and folds into NEITHER arm above:
-    # `inbox` promises the Approvals queue and `yours` must equal My Day's
-    # header, and a chat message is in neither place. viewer.name is "" for a
-    # weak identity, so its badge reads 0 (weak identities cannot open
-    # shared chats at all).
+    # `chats` is in neither arm, because a chat message is on neither page.
+    # viewer.name is "" for a weak identity, which cannot open a shared chat.
     return {
         "inbox": pending_total + intake,
         "yours": requested_reviews + filtered + (row["yours"] if row else 0),

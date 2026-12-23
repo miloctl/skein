@@ -23,9 +23,8 @@ def create_key(owner: str, label: str = "", *, at_server: bool = False) -> dict:
     key = PREFIX + secrets.token_hex(20)
     with db.transaction():
         # users.set_active revokes every key under this lock. Without it, a
-        # mint that passed the route's active check before a deactivation
-        # committed inserts a live key after the revocation, and a later
-        # reactivation brings that key back.
+        # mint that passed the route's check first inserts a live key after the
+        # revocation, and a reactivation brings that key back.
         db.name_lock(db.LOCK_IDENTITY, fold(owner))
         if not is_active(owner):
             raise ValueError("The account is not active. An API key cannot be created for it.")
@@ -34,18 +33,15 @@ def create_key(owner: str, label: str = "", *, at_server: bool = False) -> dict:
             " VALUES (?, ?, ?, ?, ?) RETURNING id",
             (_hash(key), key[: len(PREFIX) + 6], owner, label, db.now()),
         )
-        # Under the owner's name, so it shows in their feed and nobody else's.
-        # `at_server` says the operator minted it (app.bootstrap_key): logged
-        # as theirs alone, a key someone else issued read as one they made.
+        # Under the owner's name, so only their feed shows it. `at_server` says
+        # the operator minted it (app.bootstrap_key).
         where = " (minted at the server)" if at_server else ""
         db.log_activity(owner, "create_api_key", f"#{kid} {label}{where}")
     return {"id": kid, "key": key, "label": label, "note": "store this now - it is not shown again"}
 
 
-# "@" and "+" for sign-in names, which are often email addresses. After the
-# first character both are literal in bash, sh, zsh and PowerShell, and
-# shlex.quote leaves them bare. The first character is a letter, digit or _:
-# PowerShell expands a leading "@" (it turns "@true" into "True").
+# Sign-in names are often email addresses, so "@" and "+" are allowed. Not as
+# the first character: PowerShell expands a leading "@".
 _SAFE_NAME = re.compile(r"\w[\w .@+\-]{0,63}")
 
 
@@ -82,16 +78,10 @@ def request_key(user: str, *, strong: bool = False) -> dict:
     )
     from .. import config
 
-    # the roster's spelling: SKEIN_ADMINS=Casey names roster `casey`
-    # (deps.is_named_admin folds), and a notice to the literal spelling
-    # reaches nobody
-    # a deactivated administrator, or a name a rename freed, reads nothing,
-    # so a notice to them reaches nobody while the requester reads that
-    # whoever runs the server has it. A name with no roster row yet stays:
-    # that person reads it on sign-in if they sign in with the SKEIN_ADMINS
-    # spelling (notifications match the name exactly, and there is no roster
-    # row yet to fold against). The rule routes/deps.py::administrator_possible
-    # applies.
+    # The roster's spelling: a notice matches the exact name, and SKEIN_ADMINS
+    # can differ in case. A deactivated or released name reads nothing, so it
+    # gets none (is_claimable, as in routes/deps.py::administrator_possible). A
+    # name with no roster row yet stays.
     from .users import fold, is_claimable, list_users
 
     roster = {fold(u["name"]): u["name"] for u in list_users()}
@@ -101,23 +91,18 @@ def request_key(user: str, *, strong: bool = False) -> dict:
     marks = ", ".join("?" for _ in recipients)
     with db.transaction():
         db.name_lock(db.LOCK_KEY_REQUEST, user)
-        # "Unread by ANYONE", not notifications.UNREAD_FOR. This nudge asks a
-        # question about the world - has whoever runs the server minted the key
-        # - so one operator dismissing it means the ask was seen and the
-        # requester may ask again. The per-person read (notification_reads)
-        # governs whose FEED shows it; this governs whether a second request is
-        # a duplicate.
-        # starts_with, not LIKE: "_" is a wildcard there, so "a_b" would
-        # match an earlier request from "axb" and its own request would never
-        # be sent
+        # Unread by ANYONE, not notifications.UNREAD_FOR: once one
+        # administrator dismisses it, the requester can ask again.
+        #
+        # starts_with, not LIKE: "_" is a wildcard there, so "a_b" matches an
+        # earlier request from "axb" and is never sent.
         pending = db.query_one(
             f'SELECT id FROM notifications WHERE "user" IN ({marks}) AND starts_with(message, ?)'  # noqa: S608 - marks built above
             " AND read_at IS NULL"
             " AND id NOT IN (SELECT notification_id FROM notification_reads)",
             (*recipients, prefix),
         )
-        # to_team: no administrator is named, so every teammate got the
-        # nudge, and the confirmation says so rather than "whoever runs it"
+        # Every teammate got the nudge, and the confirmation says so.
         to_team = recipients == ["team"]
         if pending:
             return {"requested": True, "already_pending": True, "to_team": to_team}
@@ -139,11 +124,9 @@ def verify_key(key: str) -> str | None:
     )
     if not row:
         return None
-    # last_used_at is display telemetry (the key list's "last used" column) -
-    # stamped per call, every keyed request pays a write-lock acquisition
-    # for it. Under 60 seconds since the stored stamp, skip the write.
-    # A negative age (a clock step wrote a future stamp) rewrites too, else
-    # the stamp freezes until the wall clock catches up.
+    # Under 60 seconds since the last stamp, skip the write: it costs each
+    # keyed request a row lock. A negative age (a clock step) rewrites, or the
+    # stamp freezes.
     last = row["last_used_at"]
     try:
         age = (datetime.now(UTC) - datetime.fromisoformat(last)).total_seconds()
@@ -155,11 +138,9 @@ def verify_key(key: str) -> str | None:
     return row["owner"]
 
 
-# ACTIVE first in both lists below, so the cap can only drop rows that are
-# already revoked until a caller passes LIST_LIMIT *live* keys - past that the
-# oldest live one falls off, which is exactly the long-lived key an
-# administrator hunting a spoofed mint is looking for. Neither list is a count:
-# use active_key_count for that.
+# ACTIVE first in both lists, so the cap drops revoked rows first. Past
+# LIST_LIMIT live keys the oldest falls off, so neither list is a count
+# (active_key_count).
 LIST_LIMIT = 200
 
 
@@ -186,8 +167,7 @@ def revoke_key(key_id: int, owner: str) -> dict:
     )
     if not n:
         raise db.NotFound(f"key #{key_id} not found (or not yours)")
-    # a revoked key is a suspect one, and a merge request is one call it can
-    # have made (services/merges.py)
+    # A suspect key can have filed a merge request (services/merges.py).
     from .merges import cancel_for
 
     cancel_for(owner)
@@ -212,14 +192,12 @@ def revoke_all_keys(*, actor: str) -> dict:
     """Kill switch: revoke every active key (e.g. after rotating the shared
     token, so a leaked token can't have left durable access behind)."""
     n = db.execute_rowcount("UPDATE api_keys SET active = 0 WHERE active = 1")
-    # every credential is suspect: a request filed with one must not be
-    # confirmable after the kill switch (services/merges.py)
+    # Any key can have filed one, so no request survives the kill switch.
     from .merges import cancel_for
 
     cancel_for()
     db.log_activity(actor, "revoke_all_api_keys", f"{n} keys")
-    # every key holder just lost access; the ledger row reaches the actor's
-    # feed alone
+    # Every key holder lost access, and the ledger row reaches the actor alone.
     from .notifications import notify
 
     notify("team", f"{actor} revoked every API key. Ask for a new key.", tier="immediate")
@@ -232,8 +210,7 @@ def revoke_keys_for(owner: str, *, actor: str = "system") -> int:
     n = db.execute_rowcount(
         "UPDATE api_keys SET active = 0 WHERE owner = ? AND active = 1", (owner,)
     )
-    # deactivation and every merge land here: a pending merge request that
-    # names this account is cancelled with its credentials
+    # Deactivation and every merge land here.
     from .merges import cancel_for
 
     cancel_for(owner)

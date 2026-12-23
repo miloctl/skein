@@ -1,5 +1,7 @@
 """Slash commands: deterministic dispatch shared by chat and mock."""
 
+import pytest
+
 from app.agents import commands
 from app.services import wording
 
@@ -83,12 +85,12 @@ def test_help_lists_every_command(client):
 def test_command_stream_bridges_exchange(client, monkeypatch):
     calls = []
     monkeypatch.setattr(
-        "app.agents.session_log.log_exchange", lambda t, u, a: calls.append((t, u, a))
+        "app.agents.session_log.log_exchange", lambda t, o, u, a: calls.append((t, o, u, a))
     )
     _read_chat(client, "/briefing")
     assert len(calls) == 1
-    thread, user_text, assistant_text = calls[0]
-    assert (thread, user_text) == ("t", "/briefing")
+    thread, owner, user_text, assistant_text = calls[0]
+    assert (thread, owner, user_text) == ("t", "tester", "/briefing")
     # the model copy carries the content but not the 🔧 chip markup
     assert "My Day" in assistant_text and "🔧" not in assistant_text
 
@@ -420,6 +422,25 @@ def test_a_pick_that_left_the_menu_is_reported_not_guessed(client, fresh_db, mon
     out = _read_chat(client, "/model")
     assert "team model" in out
     assert "no longer in the menu" in out
+
+
+def test_a_pick_on_a_chat_deleted_under_it_leaves_no_ledger_row(fresh_db, monkeypatch):
+    """A delete can land after the ownership read."""
+    from app.services import chat_threads
+
+    _menu(monkeypatch)
+    chat_threads.claim_thread("t", "tester")
+    real = chat_threads._own
+
+    def owned_then_deleted(thread_id, owner):
+        row = real(thread_id, owner)
+        chat_threads.remove_thread(thread_id)
+        return row
+
+    monkeypatch.setattr(chat_threads, "_own", owned_then_deleted)
+    with pytest.raises(fresh_db.NotFound):
+        chat_threads.set_thread_model("t", "tester", "mini")
+    assert not fresh_db.query("SELECT 1 FROM activity WHERE action = 'set_chat_model'")
 
 
 def test_the_chat_pick_reaches_the_agent_build(client, fresh_db, monkeypatch):

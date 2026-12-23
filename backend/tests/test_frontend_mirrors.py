@@ -7,7 +7,15 @@ from pathlib import Path
 
 from conftest import authored_repo_root
 
-from app.services import blockers, capture, chat_threads, search, work
+from app.services import (
+    blockers,
+    capture,
+    chat_threads,
+    engagement_brief,
+    private_notes,
+    search,
+    work,
+)
 
 FRONTEND = authored_repo_root(Path(__file__)) / "frontend"
 
@@ -39,6 +47,9 @@ def test_the_capture_preview_classifies_with_the_backend_grammar():
     # feedback before it reads PREFIX
     assert known.replace("|fb)", ")") == capture.PREFIX.pattern
     assert capture.PREFIX.flags & re.I
+    guard = re.search(r"const FB_GUARD = /(.+)/;", source).group(1)
+    assert guard == private_notes.FB_GUARD.pattern
+    assert not private_notes.FB_GUARD.flags & re.I
 
 
 def test_the_task_and_blocker_selects_offer_only_values_the_backend_accepts():
@@ -59,6 +70,18 @@ def test_the_rename_field_stops_at_the_chat_title_length():
     sidebar = _source("components/chat-sidebar.tsx")
     cap = re.search(r"chat_threads\.TITLE_LEN.*?maxLength=\{(\d+)\}", sidebar, re.S).group(1)
     assert int(cap) == chat_threads.TITLE_LEN
+
+
+def test_the_pages_use_the_caps_and_windows_the_backend_reads():
+    """The engagement page shows "50+" at the cap: a different number there
+    shows a cut list as complete. Health and the board both say what finished
+    lately, and two windows give two answers."""
+
+    def constant(relative: str, name: str) -> int:
+        return int(re.search(rf"const {name} = (\d+);", _source(relative)).group(1))
+
+    assert constant("app/engagement/[id]/page.tsx", "TASK_CAP") == engagement_brief.TASK_CAP
+    assert constant("app/dashboard/page.tsx", "SHIPPED_WINDOW_DAYS") == work.BOARD_DONE_DAYS
 
 
 def test_every_indexed_entity_links_to_a_page_from_search():

@@ -8,10 +8,6 @@ SILENCE_DAYS = 7  # portfolio: engagement with open tasks but no activity
 AGING_WIP_DAYS = 14  # insights: aging_wip findings rule
 ABANDONED_DAYS = 14  # insights: task_abandoned findings rule (spike then silence)
 
-# The n floor docs/INSIGHTS.md holds every verdict to: below it a claim is
-# noise wearing a percentage sign, so the number is shown and the verdict is
-# withheld. It lives HERE because portfolio and insights both need it and
-# must never import each other (services/readout.py records that rule), so
-# any other home means two spellings and a rule that can pick the friendlier
-# one.
+# Below this n a verdict is withheld (docs/INSIGHTS.md). portfolio and insights
+# both read it, so the floor has one spelling.
 VERDICT_FLOOR_N = 8

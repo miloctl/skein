@@ -87,6 +87,44 @@ def test_an_unknown_name_is_refused_without_echoing_it(fresh_db):
     assert "chat_limit" in str(exc.value)  # names what IS accepted
 
 
+def test_clearing_the_socket_timeout_cannot_invert_the_pair(fresh_db):
+    """A clear moves the value to the default, so it is a write like any
+    other: unchecked, it lands under a deadline that was raised meanwhile."""
+    default = tuning.default_of("read_timeout_s")
+    tuning.set_tunable("read_timeout_s", default + 60, actor="admin")
+    tuning.set_tunable("member_timeout_s", default + 30, actor="admin")
+    with pytest.raises(ValueError, match="must be greater than"):
+        tuning.set_tunable("read_timeout_s", None, actor="admin")
+    assert tuning.effective("read_timeout_s") == default + 60
+
+
+def test_the_pair_refusal_names_the_stored_numbers_only(fresh_db):
+    """An error never echoes the rejected value."""
+    with pytest.raises(ValueError, match="must be greater than") as refused:
+        tuning.set_tunable("read_timeout_s", 61, actor="admin")
+    assert "61" not in str(refused.value)
+    assert f"{tuning.default_of('read_timeout_s')} seconds" in str(refused.value)
+
+
+def test_a_foreign_setting_key_drives_no_limit(fresh_db):
+    """`_` is a LIKE wildcard, so a pattern also takes `tuningXchat_limit`
+    from this shared table and reads it as the chat limit."""
+    db.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?, '3', ?)",
+        (tuning.PREFIX.replace("_", "X") + "chat_limit", db.now()),
+    )
+    assert tuning.override_of("chat_limit") is None
+
+
+def test_a_default_follows_the_config_module(monkeypatch):
+    """The suite reloads config. A default captured at import reports a number
+    that the module no longer holds."""
+    from app import config
+
+    monkeypatch.setattr(config, "AGENT_RUN_TURNS", 7)
+    assert tuning.default_of("agent_run_turns") == 7
+
+
 def test_a_stored_value_outside_new_bounds_is_ignored_and_reported(fresh_db):
     """Bounds move between releases. Clamping would silently run at a number
     nobody chose; ignoring it runs the default and says so."""

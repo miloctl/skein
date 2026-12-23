@@ -11,13 +11,13 @@ _TABLES = {
     "task": ("tasks", "engagement_id"),
     "milestone": ("milestones", "engagement_id"),
     "question": ("questions", ""),
-    # Without these three the gate classifies them as nothing, and a shared
-    # chat, which writes workspace rows only (tools/_gate.py), refuses every
-    # standup, time-away window and question assignment its tools offer.
+    # A shared chat writes workspace rows only (tools/_gate.py). An entity
+    # missing here has no classification, so the gate refuses these three in
+    # every room.
     "question_assign": ("questions", ""),
     "standup": ("standups", ""),
     "absence": ("absences", ""),
-    # a comment create is judged on its thread's parent (for_change below)
+    # for_change judges a comment create on its thread's parent.
     "comment": ("comments", ""),
     "decision": ("decisions", ""),
     "document": ("artifacts", "engagement_id"),
@@ -109,7 +109,8 @@ def hold_resource(entity: str, entity_id: int) -> None:
 
     Call it FIRST in the transaction, before any other lock: the resource row
     first, the activity-chain lock last, which is the order that keeps this
-    out of every deadlock cycle. The enforcement entry points
+    out of every deadlock cycle. LOCK_IDENTITY alone comes before it, the
+    order users.rename_user takes them in. The enforcement entry points
     (enforce_mutation_policy for REST, mcp_server._policy_refusal for MCP) do
     that, and so must the services that call it directly - blockers, review,
     delegation, webhooks, core_tools, public/work and routes/api all do
@@ -132,15 +133,20 @@ def hold_resource(entity: str, entity_id: int) -> None:
     against a concurrent relink. Making one of those routes atomic means
     adding it to _ATOMIC_POLICY, not calling this harder.
     """
-    # A silent return, not a raise: every caller above is an enforcement entry
-    # point that runs on both kinds of route, so raising would take down the
-    # non-atomic ones for a lock they were never designed to hold.
+    # Not a raise: for_route_scoped also runs on routes with no transaction
+    # (extensions/fastapi.py::_ATOMIC_POLICY).
     if entity_id <= 0 or not db.in_transaction():
         return
     selected = _TABLES.get(entity)
     table = selected[0] if selected is not None else _UNSCOPED_RESOURCES.get(entity)
     if table is None:
         return
+    if table == "blockers":
+        # Its task first, as blockers.resolve_blocker and the escalation sweep
+        # hold them. The reverse deadlocks with either.
+        blocker = db.query_one("SELECT task_id FROM blockers WHERE id = ?", (entity_id,))
+        if blocker and blocker["task_id"]:
+            hold_resource("task", int(blocker["task_id"]))
     db.query(f"SELECT 1 FROM {table} WHERE id = ? FOR UPDATE", (entity_id,))  # noqa: S608 -- closed table map
 
 
@@ -465,8 +471,8 @@ def for_change(
             return work.task_read_policy_context(task, viewer)
         return _task_context(task_id, {})
     if entity == "comment" and not entity_id:
-        # the parent's context, the delegation branch's shape: a project rule
-        # on a task's project governs the comments on it
+        # The parent's context: a project rule on a task's project governs the
+        # comments on it.
         from . import comments
 
         for kind in ("task", "decision", "blocker"):
@@ -477,8 +483,8 @@ def for_change(
                         kind, parent_id, scope.Viewer.for_actor(actor) if actor else scope.NOBODY
                     )
                 except db.NotFound:
-                    # an unreadable parent must deny: a bare context would let
-                    # a project rule that names the parent's project miss it
+                    # An unreadable parent must deny: a bare context lets a
+                    # project rule that names the parent's project miss it.
                     return {
                         "classification": "",
                         "project_type": "",
@@ -530,12 +536,10 @@ def for_change(
             return _task_context(entity_id, payload)
     viewer = scope.Viewer.for_actor(actor) if actor else scope.NOBODY
     # Policy context is metadata, never content, so an agent gets the row's
-    # authoritative classification, as mcp_server._policy_refusal does for a
-    # task. Read through the agent's own filter, a crew row came back
-    # unclassified (an agent is in no crew), and a rule that denies agents a
-    # crew row never ran at the gate or at approval. Whether the agent may
-    # touch the row is decided elsewhere: the gate's requester check and
-    # scope.assert_editable at apply.
+    # stored classification. An agent is in no crew: read through its own
+    # filter, a crew row has no classification, and a rule that denies agents a
+    # crew row never runs. The gate's requester check and scope.assert_editable
+    # decide whether the agent can touch the row.
     current = (
         existing_scoped(entity, entity_id, viewer)
         if actor and entity_id and not scope.is_machine(actor)
@@ -546,9 +550,8 @@ def for_change(
     classification = str(current.get("classification") or "")
     project_type = str(current.get("project_type") or "")
 
-    # Core update services do not accept visibility. Therefore an ignored
-    # extra JSON field cannot replace stored classification. Creates use the
-    # public service default when callers omit the field.
+    # Creates only. No core update accepts visibility, so an extra JSON field
+    # must not replace the stored classification.
     if not entity_id:
         classification = str(payload.get("visibility") or "workspace")
     if not entity_id and selected[1] == "project_class" and "project_class" in payload:
@@ -737,9 +740,7 @@ def resource_contexts(
             continue
         selected = _TABLES.get(entity)
         if selected is not None and selected[1] in ("", "project_class"):
-            # one IN query per entity, the same SQL shape existing_scoped uses
-            # per row - an artifact naming twenty decisions must not cost
-            # twenty PK lookups inside one read transaction
+            # One IN query per entity: an artifact can name twenty decisions.
             table, project_source = selected
             visible, params = scope.visible_filter(viewer, table, "value")
             marks = ",".join("?" for _ in ids)
@@ -809,9 +810,9 @@ def opaque_project_contexts(_viewer: scope.Viewer) -> list[tuple[int, dict[str, 
         )
         for row in rows
     ]
-    # A standalone lesson or intake row can introduce a project class before
-    # an engagement exists. Opaque reports can include both, so include all
-    # of their classes as synthetic, negative resource identifiers.
+    # A lesson or an intake row can introduce a project class before an
+    # engagement has it. An opaque report can include both, so their classes
+    # count too, under negative ids.
     offset = 1
     for table in ("lessons", "intake_requests"):
         for row in db.query(
@@ -842,7 +843,6 @@ def has_visible_relationship_conflict(viewer: scope.Viewer) -> bool:
     )
     milestone_visible, milestone_params = scope.visible_filter(viewer, "milestones", "milestone")
 
-    # Direct parent missing or hidden.
     if exists(
         "SELECT 1 AS conflict FROM tasks task LEFT JOIN engagements engagement"  # noqa: S608 -- scope emits only bound marks
         f" ON engagement.id = task.engagement_id AND {engagement_visible}"
@@ -852,7 +852,6 @@ def has_visible_relationship_conflict(viewer: scope.Viewer) -> bool:
     ):
         return True
 
-    # Milestone missing or hidden.
     if exists(
         "SELECT 1 AS conflict FROM tasks task LEFT JOIN milestones milestone"  # noqa: S608 -- scope emits only bound marks
         f" ON milestone.id = task.milestone_id AND {milestone_visible}"
@@ -862,7 +861,8 @@ def has_visible_relationship_conflict(viewer: scope.Viewer) -> bool:
     ):
         return True
 
-    # Milestone parent missing or hidden, and direct/milestone parents disagree.
+    # Milestone parent missing or hidden, or the direct and milestone parents
+    # disagree.
     if exists(
         "SELECT 1 AS conflict FROM tasks task JOIN milestones milestone"  # noqa: S608 -- scope emits only bound marks
         f" ON milestone.id = task.milestone_id AND {milestone_visible}"
@@ -985,8 +985,8 @@ def for_route_scoped(
 
 def playbook_context(slug: str, definition: dict | None = None) -> dict[str, str]:
     """Resolve one selected definition for REST, agent, and command policy."""
-    # An invalid slug remains the entry point's validation error. Policy must
-    # not turn it into a different response or trust a caller-supplied class.
+    # An invalid slug stays the entry point's validation error: policy must not
+    # turn it into a different response, or trust a class the caller supplies.
     if not slug:
         return {}
     from . import playbooks

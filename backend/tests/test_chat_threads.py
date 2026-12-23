@@ -1,5 +1,7 @@
 """Chat threads: folders, transcripts, rehydration, deletion."""
 
+import pytest
+
 
 def _read_chat(client, message, thread="t-hist"):
     with client.stream("POST", "/api/chat", json={"thread_id": thread, "message": message}) as resp:
@@ -181,6 +183,18 @@ def test_folder_snap_is_case_insensitive(client):
     client.patch("/api/chats/f-1", json={"folder": "ops"})
     r = client.patch("/api/chats/f-2", json={"folder": "OPS"}).json()
     assert r["folder"] == "ops"
+
+
+def test_a_folder_past_the_list_cap_absorbs_its_other_spelling(client, monkeypatch):
+    """The list is capped and the match is not. The primary key compares case,
+    so a match over the capped list files `Zebra` beside `zebra`."""
+    from app.services import chat_threads
+
+    monkeypatch.setattr(chat_threads, "FOLDER_LIMIT", 1)
+    for name in ("alpha", "zebra"):
+        client.post("/api/chats/folders", json={"name": name})
+    assert client.get("/api/chats/folders").json() == ["alpha"]
+    assert client.post("/api/chats/folders", json={"name": "Zebra"}).json()["name"] == "zebra"
 
 
 def test_remember_refuses_fb(client):
@@ -550,7 +564,7 @@ def test_a_held_turn_answers_with_its_own_sentence(client, fresh_db):
     from app.services import chat_threads
 
     chat_threads.claim_thread("t-held", "tester")
-    chat_threads.start_model_turn("t-held")
+    chat_threads.start_model_turn("t-held", "tester")
     response = client.post("/api/chat", json={"thread_id": "t-held", "message": "again"})
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "5"
@@ -617,10 +631,128 @@ def test_a_chat_cannot_be_deleted_while_a_turn_answers_it(client, fresh_db):
 
     chat_threads.claim_thread("t-busy", "tester")
     chat_threads.log_message("t-busy", "tester", "user", "hello")
-    key = chat_threads.start_model_turn("t-busy")
+    key = chat_threads.start_model_turn("t-busy", "tester")
     assert client.delete("/api/chats/t-busy").status_code == 409
     chat_threads.finish_model_turn("t-busy", key)
     assert client.delete("/api/chats/t-busy").status_code == 200
+
+
+def test_a_turn_on_a_deleted_chat_is_refused(fresh_db):
+    """The route claims the chat, then the turn. A delete between the two
+    leaves a turn that writes a session with no chat, and delete, retention
+    and erasure all find a session through its chat."""
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-gone", "tester")
+    chat_threads.delete_thread("t-gone", "tester")
+    for session in ("t-gone", chat_threads.persona_session_id("t-gone", "growth-mentor")):
+        with pytest.raises(fresh_db.NotFound):
+            chat_threads.start_model_turn(session, "tester")
+    assert fresh_db.query("SELECT 1 FROM job_runs WHERE job LIKE 'chat-turn:%'") == []
+
+
+def test_a_turn_does_not_run_in_a_chat_that_somebody_else_took(fresh_db, monkeypatch):
+    """The id is free after a delete. A turn or a command that started before
+    it restores the next owner's conversation, and writes into it."""
+    from app import config
+    from app.agents import session_log
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    chat_threads.claim_thread("t-reuse", "tester")
+    chat_threads.delete_thread("t-reuse", "tester")
+    chat_threads.claim_thread("t-reuse", "ava")
+    with pytest.raises(fresh_db.NotFound):
+        chat_threads.start_model_turn("t-reuse", "tester")
+    session_log.log_exchange("t-reuse", "tester", "/help", "here is help")
+    assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-reuse'") == []
+
+
+def test_a_delete_waits_for_a_turn_that_is_starting(fresh_db):
+    """The delete reads the leases, then deletes. Without the hold it does not
+    see a lease that commits in between, and removes the chat under the turn."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-race", "tester")
+    with ThreadPoolExecutor(1) as pool:
+        with fresh_db.transaction():
+            chat_threads.start_model_turn("t-race", "tester")
+            delete = pool.submit(chat_threads.delete_thread, "t-race", "tester")
+            assert not wait([delete], timeout=1).done
+        with pytest.raises(fresh_db.Conflict):
+            delete.result(10)
+    assert fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-race'")
+
+
+def test_a_second_delete_stops_when_the_first_one_wins(fresh_db, monkeypatch):
+    """The second delete reads the chat, then waits for the first. If it goes
+    on with no row held, it removes a chat that claimed the id since, under a
+    turn whose lease it did not see, or under another owner."""
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-twice", "someone-else")
+    monkeypatch.setattr(chat_threads, "_own", lambda *_: {})
+    with pytest.raises(fresh_db.NotFound):
+        chat_threads.delete_thread("t-twice", "tester")
+    assert fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-twice'")
+
+
+def test_a_reply_that_meets_a_delete_is_dropped(fresh_db):
+    """The reply reads the chat, then inserts its message. A delete between
+    the two failed the insert on its foreign key."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-late", "tester")
+    with ThreadPoolExecutor(1) as pool:
+        with fresh_db.transaction():
+            fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-late' FOR UPDATE")
+            reply = pool.submit(chat_threads.log_message, "t-late", "tester", "assistant", "hi")
+            assert not wait([reply], timeout=1).done
+            chat_threads.remove_thread("t-late")
+        reply.result(10)
+    assert fresh_db.query("SELECT 1 FROM chat_messages WHERE thread_id = 't-late'") == []
+
+
+def test_a_chat_cannot_be_deleted_while_a_specialist_answers_it(client, fresh_db):
+    """A persona turn leases `<thread>:<slug>`, not the thread itself."""
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-as", "tester")
+    session = chat_threads.persona_session_id("t-as", "growth-mentor")
+    key = chat_threads.start_model_turn(session, "tester")
+    assert client.delete("/api/chats/t-as").status_code == 409
+    chat_threads.finish_model_turn(session, key)
+    assert client.delete("/api/chats/t-as").status_code == 200
+
+
+def test_deleting_a_chat_takes_its_flock_traces(client, fresh_db):
+    """A trace names the person and what each member spent, and
+    GET /api/flocks/traces serves it without a look at the chat."""
+    from app.services import chat_threads, flocks
+
+    for thread in ("t-flock", "t-other"):
+        chat_threads.claim_thread(thread, "tester")
+        flocks.record_trace(thread, "tester", "delivery", [])
+    assert client.delete("/api/chats/t-flock").status_code == 200
+    assert [t["thread_id"] for t in client.get("/api/flocks/traces").json()] == ["t-other"]
+
+
+def test_a_late_flock_leaves_no_trace_of_a_deleted_chat(client, fresh_db):
+    """A flock holds no turn lease, so its chat can go while the members
+    answer. Another person can then claim the id."""
+    from app.services import chat_threads, flocks
+
+    chat_threads.claim_thread("t-flock", "tester")
+    assert client.delete("/api/chats/t-flock").status_code == 200
+    flocks.record_trace("t-flock", "tester", "delivery", [])
+    chat_threads.claim_thread("t-flock", "mallory")
+    flocks.record_trace("t-flock", "tester", "delivery", [])
+    assert fresh_db.query("SELECT id FROM flock_traces") == []
 
 
 def test_a_late_reply_does_not_recreate_a_deleted_chat(client, fresh_db):
@@ -716,7 +848,7 @@ def test_a_bridge_after_a_delete_writes_no_session_and_a_claim_starts_empty(
     monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
     chat_threads.claim_thread("t-gone", "tester")
     chat_threads.delete_thread("t-gone", "tester")
-    session_log.log_exchange("t-gone", "/help", "here is help")
+    session_log.log_exchange("t-gone", "tester", "/help", "here is help")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-gone'") == []
 
     repo = DatabaseSessionRepository()
@@ -725,6 +857,6 @@ def test_a_bridge_after_a_delete_writes_no_session_and_a_claim_starts_empty(
     chat_threads.claim_thread("t-orphan", "tester")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-orphan'") == []
     # an existing claim keeps its history
-    session_log.log_exchange("t-orphan", "/help", "again")
+    session_log.log_exchange("t-orphan", "tester", "/help", "again")
     chat_threads.claim_thread("t-orphan", "tester")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-orphan'")

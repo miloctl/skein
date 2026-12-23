@@ -404,6 +404,30 @@ def test_a_failing_ungated_writer_reports_the_failure(fresh_db):
     assert [r["kind"] for r in got] == ["failed"]
 
 
+@pytest.mark.parametrize(
+    ("value", "held"),
+    [("1", 1), ("true", 1), ("false", 1), (" 1", 1), ("0", 0), (" 0 ", 0)],
+)
+def test_only_zero_opens_agent_writes(value, held):
+    """The gate reads its variable at import, so each value needs a fresh
+    process. A value nobody documented must keep the gate on: read as off, a
+    deployment that set `true` writes with no review and nothing says so."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    out = subprocess.run(
+        [sys.executable, "-c", "from app import config; print(int(config.AGENT_REVIEW))"],
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "SKEIN_AGENT_REVIEW": value},
+        check=True,
+    )
+    assert out.stdout.strip() == str(held)
+
+
 def test_the_shipped_default_holds_agent_writes_for_review():
     """Gate ON with the variable unset - the fail-closed posture every other
     trust boundary already has (an unset auth mode refuses every request).

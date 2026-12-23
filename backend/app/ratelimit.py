@@ -106,9 +106,11 @@ LIMITS = {
     # disclosure into a dataset. Generous for a person opening panels, useless
     # for a script walking ids.
     "provenance": 60,
-    # the one surface an UNAUTHENTICATED caller can use to make us call out to
-    # the identity provider. Generous for a person signing in, useless as an
+    # an UNAUTHENTICATED caller can use sign-in to make us call out to the
+    # identity provider. Generous for a person signing in, useless as an
     # amplifier. Keyed by client address, since a signed-out caller has no name.
+    # GET /api/auth/config can cause a discovery fetch outside this cap, which
+    # oidc.metadata bounds with one fetch at a time and a cooldown.
     "signin": 10,
     # the forge webhook, metered as ONE integration rather than per pusher: a
     # signed caller must never be able to spend a named teammate's write

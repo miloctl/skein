@@ -33,11 +33,9 @@ from ..identity_names import content_subject_refusal
 PERSONAS_DIR = config.STOCK_DIR / "personas"
 PACK_FILE = PERSONAS_DIR / "pack.json"
 
-# consult_specialist routes on descriptions alone (the roster is inlined in
-# the Chief-of-Staff prompt), so a description too thin to match on, or two
-# that read alike, misroutes silently - the wrong specialist answers and no
-# error surfaces. The shipped bench's highest pairwise overlap is 0.12, so
-# 0.5 flags only a near-duplicate, never shared domain vocabulary.
+# consult_specialist routes on descriptions alone. A thin description, or two
+# that read alike, sends the question to the wrong specialist, and no error
+# shows.
 _DESCRIPTION_STOPWORDS = frozenset(
     [
         "a",
@@ -65,9 +63,8 @@ _DESCRIPTION_STOPWORDS = frozenset(
 )
 _MIN_DESCRIPTION_TOKENS = 5
 _SIMILARITY_LIMIT = 0.5
-# A pair allowed to share vocabulary needs a written reason HERE - a persona
-# file cannot exempt itself. A stale entry (pair no longer over the limit)
-# fails too, the tests/test_bounded_routes.py EXEMPT discipline.
+# Each exemption needs a written reason here: a persona file cannot exempt
+# itself. An entry whose pair no longer overlaps fails too.
 _SIMILARITY_EXEMPT: dict[tuple[str, str], str] = {}
 
 
@@ -212,9 +209,7 @@ def _read_pack(pack: Path) -> dict:
         if v is None:
             out[k] = ""  # explicit clear - see _pack_files
         elif isinstance(v, list):
-            # a JSON list is the natural way to write a tool list in a JSON
-            # file; str() on it would produce a repr that matches no tool,
-            # silently building every persona with ZERO tools
+            # str() on the list matches no tool: every persona gets ZERO tools
             out[k] = ",".join(str(i) for i in v)
         else:
             out[k] = str(v)
@@ -269,8 +264,7 @@ def flock_allowed(slug: str) -> bool:
     try:
         return bool(get_persona(slug)["flock"])
     except ValueError:
-        # bench_slugs reserves valid filenames before parsing. A malformed
-        # overlay member drops its flock at runtime instead of crashing startup.
+        # bench_slugs reserves a filename before anything parses the file
         return False
 
 
@@ -287,10 +281,9 @@ def _known_tool_names() -> set[str]:
         if name:
             names.add(str(name))
     names.add("plan_project")
-    # consult_specialist is omitted on purpose. agents/team_agent.py builds it
-    # only for the Chief of Staff (persona == ""), so a persona can never hold
-    # it - accepting the name here would validate an allowlist entry that
-    # silently grants nothing. Refusing it tells the author at lint time.
+    # consult_specialist is absent on purpose. agents/team_agent.py builds it
+    # for the Chief of Staff only, so an allowlist that names it grants
+    # nothing.
     return names
 
 
@@ -321,8 +314,6 @@ def validate_all() -> list[str]:
     malformed persona fails CI instead of silently vanishing from the bench."""
     errors: list[str] = []
     known = _known_tool_names()
-    # BOTH packs, each labeled by path: with two layers "pack.json:" alone
-    # cannot say which file carries the error
     for pack in _pack_files():
         label = "pack.json" if pack == PACK_FILE else f"{pack} (overlay)"
         try:
@@ -347,16 +338,12 @@ def validate_all() -> list[str]:
                         )
         except json.JSONDecodeError as exc:
             errors.append(f"{label}: not valid JSON ({exc})")
-    # the MERGED result is what personas actually run on, so check it once
     merged = _pack_defaults()
     errors += _check_behavior(
         "pack defaults (merged)", merged.get("temperature", ""), merged.get("tools", ""), known
     )
-    # STOCK descriptions only: the routing-quality bar is ours to hold, and a
-    # new shape rule that hard-fails a deployment's existing overlay file on
-    # upgrade breaks the legacy-open-shape contract
-    # (tests/test_content_schemas.py). An overlay that overrides a stock slug
-    # takes its description out of the check - the deployment's choice.
+    # Stock descriptions only: a new rule must not fail a deployment's own
+    # overlay file on upgrade (tests/test_content_schemas.py).
     descriptions: dict[str, str] = {}
     for d in _persona_dirs():
         for path in sorted(d.glob("*.md")):
@@ -383,8 +370,7 @@ def validate_all() -> list[str]:
             }
             keys = set(frontmatter)
             unknown = keys - set(_FIELDS)
-            # Old persona frontmatter was open-ended. A declared schema
-            # version opts into the closed, versioned field contract.
+            # a file with no schema_version keeps the open shape
             if "schema_version" in keys and unknown:
                 errors.append(f"{label}: unknown frontmatter field(s): {sorted(unknown)}")
             if "flock" in frontmatter and frontmatter["flock"].lower() not in {
@@ -404,8 +390,7 @@ def validate_all() -> list[str]:
             if d == PERSONAS_DIR:
                 descriptions[path.stem] = p["description"]
             else:
-                # an overlay override retires the stock description from the
-                # routing checks - routing sees the override, not the stock
+                # routing reads the override, never the stock description
                 descriptions.pop(path.stem, None)
     tokens = {slug: _description_tokens(desc) for slug, desc in descriptions.items()}
     for slug in sorted(tokens):
@@ -475,8 +460,7 @@ def get_persona(slug: str) -> dict:
             if p:
                 return p
     roster = ", ".join(p["slug"] for p in list_personas()) or "none installed"
-    # an off-charset slug is arbitrary caller text and is not echoed, the
-    # rule services/flocks.py::get_flock follows
+    # arbitrary caller text, so it is not echoed
     if not _SLUG.match(slug):
         raise ValueError(f"no persona with that name on the bench - available: {roster}")
     raise ValueError(f"no persona '{slug}' on the bench - available: {roster}")

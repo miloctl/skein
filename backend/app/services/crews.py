@@ -22,16 +22,10 @@ NAME_LEN = 60
 SUMMARY_LEN = 280
 ROLES = ("member", "steward")
 
-# crews_of is ONE indexed SELECT and is deliberately not memoized. Two
-# things make the obvious cache wrong here, and both fail silently:
-# a ContextVar copies the MAPPING and not the value, so one mutable dict set
-# in an outer context is shared process-wide; and a job thread runs on
-# APScheduler's plain ThreadPoolExecutor, which neither copies nor resets
-# contexts, so its worker holds a membership no request-side invalidation can
-# reach. A correct cache needs db.on_commit (db.py) for invalidation, an
-# immutable value per context, and no caching outside a request scope.
-# scope.Viewer resolves the list once per request instead, which is where the
-# repetition actually was.
+# crews_of is not memoized. A stale membership shows a crew's rows to a person
+# who left it, and a cached list in a job thread outlives every invalidation,
+# because APScheduler's pool copies no context. scope.Viewer resolves it once
+# per request.
 
 
 def _row(crew_id: int, *, hold: bool = False) -> dict:
@@ -62,20 +56,14 @@ def _clean_name(name: str, crew_id: int = 0) -> str:
     name = " ".join(name.split())[:NAME_LEN]
     if not name:
         raise ValueError("a crew needs a name")
-    # the reserved system names (identity_names.HUMAN_RESERVED_SUBJECTS) are
-    # refused for roster rows because holding one walks your writes past the
-    # anti-surveillance rule. A crew named
-    # `team` is the same hazard from the other side: notifications address
-    # `user = 'team'` as a broadcast, so a crew by that name reads as one.
+    # Notifications address `team` as a broadcast, so a crew by that name reads
+    # as one.
     users.refuse_reserved_name(name)
     folded = users.fold(name)
-    # The scan below decides whether the caller may write this name, and no
-    # index can back it up: the unique index is on lower(name), and folding is
-    # users.fold - NFKC, format-character stripping and casefold - which no
-    # collation reproduces. Without this lock, concurrent creates of the NFC and NFD
-    # spellings of one name both read "no collision" and both insert, leaving
-    # two crews whose names render identically in the picker that decides who
-    # can read a row. users.ensure_user closes the same hole the same way.
+    # The scan below decides the insert, and no index backs it: the unique
+    # index is on lower(name), and users.fold also applies NFKC. Without the
+    # lock, two spellings that render the same both insert, and a writer cannot
+    # tell in the picker who will read the row.
     db.name_lock(db.LOCK_CREW, folded)
     for row in db.query("SELECT id, name FROM crews"):
         if row["id"] != crew_id and users.fold(row["name"]) == folded:
@@ -91,9 +79,6 @@ def create_crew(name: str, *, summary: str = "", actor: str, origin: str = "huma
     belongs in it.
     """
     with db.transaction():
-        # inside the transaction, not before it: _clean_name takes the name
-        # lock that makes its check-then-insert atomic, the lock must last
-        # until the INSERT it protects, and db.name_lock raises outside one.
         name = _clean_name(name)
         now = db.now()
         crew_id = db.execute(
@@ -122,9 +107,8 @@ def update_crew(
     admin_override: bool = False,
 ) -> dict:
     with db.transaction():
-        # hold=True, like add_member and remove_member: assert_steward is a
-        # check-then-write, and a plain read lets a concurrent add_member
-        # demote this actor between the check and the UPDATE below.
+        # Held before the steward check. Otherwise a concurrent add_member
+        # demotes this actor between the check and the UPDATE.
         _row(crew_id, hold=True)
         assert_steward(crew_id, actor, admin_override=admin_override)
         if name:
@@ -188,10 +172,7 @@ def crews_of(person: str) -> list[int]:
     """
     if not person:
         return []
-    # ORDER BY so the params scope.visible_filter emits are deterministic -
-    # two callers with the same membership must produce the same query, and
-    # a test that asserts on it must not depend on insert order. Free: the
-    # index is (person, crew_id), so this is served without a sort.
+    # Ordered, so two callers with the same membership emit the same query.
     rows = db.query("SELECT crew_id FROM crew_members WHERE person = ? ORDER BY crew_id", (person,))
     return [r["crew_id"] for r in rows]
 
@@ -244,17 +225,12 @@ def assert_writable(crew_id: int, person: str) -> int:
     is the other half of the rule crews_of documents: old rows stay readable,
     no new ones arrive.
     """
-    # hold=True is what makes the paragraph above true. Being inside the
-    # caller's transaction is not enough on its own: READ COMMITTED takes a
-    # fresh snapshot per statement, so a plain read here blocks nobody and
-    # remove_member commits between this check and the caller's INSERT.
-    # add_member and remove_member hold this same crew row, which is where the
-    # two contend - the members table has no single row for them to meet at.
+    # add_member and remove_member hold the same crew row. A plain read blocks
+    # neither, so remove_member can commit between this check and the caller's
+    # INSERT.
     crew = _row(crew_id, hold=True)
-    # membership FIRST: the not-active refusal names the crew, and checking
-    # it first told a non-member that a crew by that id exists and what it is
-    # called. An error never confirms the existence of something the caller
-    # cannot see.
+    # Membership first: the refusal below names the crew, and a non-member must
+    # not learn that it exists.
     if crew_id not in crews_of(person):
         raise db.NotFound(f"no crew #{crew_id} for {person}")
     if not crew["active"]:
@@ -291,18 +267,16 @@ def add_member(
         raise ValueError(f"role must be one of {', '.join(ROLES)}")
     if expected_role is not None and expected_role not in ROLES:
         raise ValueError("expected_role must name a crew role")
-    # allow_team=False: 'team' is the notifications broadcast address, and a
-    # membership row naming it would be a phantom member no rename can move
+    # `team` is the notifications broadcast address, not a person.
     person = users.resolve_teammate(person, actor, "person", allow_team=False)
     if users.is_agent(person):
-        # a crew scopes what PEOPLE read. Agents read through the gated tool
-        # surface, which has its own authority matrix (tools/_gate.py), and a
-        # membership row for one would hand it a human's read scope.
+        # A crew scopes what people read. An agent reads through the gated
+        # tools (tools/_gate.py), and a membership would give it a person's
+        # read scope.
         raise ValueError(f"'{person}' is an agent identity and cannot join a crew")
     with db.transaction():
-        # held for the same reason as remove_member: the steward floor below
-        # is a count-then-write, and a demotion racing a removal must not slip
-        # the crew to zero stewards between the two.
+        # Held, because the steward floor below is a count and then a write: a
+        # demotion that races a removal could leave no steward.
         crew = _row(crew_id, hold=True)
         assert_steward(crew_id, actor, admin_override=admin_override)
         current = db.query_one(
@@ -314,13 +288,12 @@ def add_member(
                 "The crew membership changed after this confirmation."
                 " Reload Settings, then confirm the role change again."
             )
-        # a role change on an existing member still works, so a deactivated
-        # crew can be tidied. Only a NEW member is refused.
+        # A role change still works in a deactivated crew. Only a new member is
+        # refused.
         if not crew["active"] and not already:
             raise ValueError(f"crew '{crew['name']}' is not active. Reactivate it first.")
-        # demotion is a role CHANGE, so the steward floor belongs here too.
-        # Guarding only remove_member let a sole steward set their own role to
-        # member and lock the crew: nobody could then edit it, including them.
+        # A demotion counts against the steward floor too. Otherwise a sole
+        # steward can demote themselves, and nobody can edit the crew.
         if role != "steward" and _stewards(crew_id) == [person]:
             raise ValueError("a crew needs one steward. Make someone else a steward first.")
         db.execute(
@@ -339,15 +312,12 @@ def remove_member(crew_id: int, person: str, *, actor: str, admin_override: bool
     This revokes their read access to every row scoped to
     this crew, except the rows they authored themselves.
     """
-    # the same resolution add_member applies, so removing `Ava` finds `ava`.
-    # allow_team=False, and self-attribution passes through the way it does
-    # everywhere else resolve_teammate is called.
     person = users.resolve_teammate(person, actor, "person", allow_team=False)
     with db.transaction():
         _row(crew_id, hold=True)
         assert_steward(crew_id, actor, admin_override=admin_override)
-        # under the crew lock taken above: unheld, two concurrent removals
-        # both saw two stewards, both passed, and the crew ended with none
+        # Counted under the crew lock above. Without it, two concurrent
+        # removals both count two stewards, and the crew ends with none.
         if _stewards(crew_id) == [person]:
             raise ValueError("a crew needs one steward. Make someone else a steward first.")
         gone = db.execute_rowcount(

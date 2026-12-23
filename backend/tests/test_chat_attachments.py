@@ -502,6 +502,74 @@ def test_an_attached_text_file_is_stored_as_a_pointer_to_the_file(client, monkey
     assert "bay 4" not in restored("tester")
 
 
+@pytest.mark.parametrize("reads", [("image",), ()], ids=["model reads it", "sidecar reads it"])
+def test_deleting_an_image_clears_the_chat_that_discussed_it(client, monkeypatch, reads):
+    """The model's answer describes the image. With only a name stored, the
+    delete found no session to clear, and the answer outlived the file."""
+    from app.agents import team_agent
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    monkeypatch.setattr(config, "attachment_support", lambda _model="": reads)
+    monkeypatch.setattr("app.routes.chat.describe_image", lambda *_: "a floor plan of bay 4")
+    monkeypatch.setattr(team_agent, "_model", lambda **_: _SpendingModel())
+    chat_threads.claim_thread("t-image", "tester")
+    aid = _upload(client, "plan.png", _PNG)
+    blocks, _ = _attachment_prompt("where is it?", [aid], "tester")
+    team_agent.build_agent("t-image", "tester", personal_tools_for="tester")(blocks)
+    # a restore keeps the id, because a guardrail can write the message back
+    agent = team_agent.build_agent("t-image", "tester", personal_tools_for="tester")
+    assert f"[attached file #{aid}: plan.png]" in json.dumps(agent.messages)
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+    assert not db.query("SELECT 1 FROM sessions WHERE session_id = 't-image'")
+
+
+def test_a_file_is_not_deleted_while_a_chat_answers(client):
+    """The turn holds the file in memory and stores its answer at the end, so
+    a delete in between finds no session to clear."""
+    from app.services import chat_threads
+
+    aid = _upload(client, "plan.png", _PNG)
+    chat_threads.claim_thread("t-busy", "tester")
+    session = chat_threads.persona_session_id("t-busy", "growth-mentor")
+    key = chat_threads.start_model_turn(session, "tester", [aid])
+    assert client.delete(f"/api/files/{aid}").status_code == 409
+    chat_threads.finish_model_turn(session, key)
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+
+
+def test_a_turn_does_not_start_on_a_file_deleted_after_it_was_read(client):
+    """The route reads the file, and a second model can take a minute to
+    describe it, before the turn holds its lease."""
+    from app.services import chat_threads
+
+    aid = _upload(client, "plan.png", _PNG)
+    chat_threads.claim_thread("t-late", "tester")
+    _attachment_prompt("where is it?", [aid], "tester")
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+    with pytest.raises(db.NotFound):
+        chat_threads.start_model_turn("t-late", "tester", [aid])
+    assert db.query("SELECT 1 FROM job_runs WHERE job LIKE 'chat-turn:%'") == []
+
+
+def test_a_deleted_file_clears_no_other_persons_chat(client, monkeypatch):
+    """The pointer is only text, and anybody can type one. Without the owner
+    in the delete, a file of yours clears the memory of a teammate's chat."""
+    from app.agents import team_agent
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    monkeypatch.setattr(team_agent, "_model", lambda **_: _SpendingModel())
+    aid = _upload(client, "roof.md", b"the roof leaks over bay 4")
+    chat_threads.claim_thread("t-mallory", "mallory")
+    agent = team_agent.build_agent("t-mallory", "mallory", personal_tools_for="mallory")
+    agent(f"what is [attached file #{aid}: roof.md]?")
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+    assert db.query("SELECT 1 FROM sessions WHERE session_id = 't-mallory'")
+
+
 def test_a_restore_with_no_owner_writes_the_pointer_back_unchanged(client, monkeypatch):
     """The command bridge restores a session with no owner and can rewrite the
     last message. Restored as a name marker, the pointer was gone for good

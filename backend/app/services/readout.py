@@ -1,6 +1,6 @@
 """Exec readout: curated executive projection - never a raw table dump.
-Lives outside portfolio.py so portfolio and insights never import each other;
-this module is the one place that composes both."""
+Lives outside portfolio.py because it composes portfolio and insights, and
+insights already imports portfolio."""
 
 from datetime import date, timedelta
 from pathlib import Path
@@ -30,11 +30,10 @@ def _wip_summary(tasks: int, people: int) -> str:
 
 def exec_readout(*, actor: str = "system") -> dict:
     """Written as a markdown artifact so it can be forwarded as-is."""
-    # name_assignees=False: this markdown is built to be forwarded
-    # (portfolio.engagement_health's stale-WIP receipt states the rule)
+    # No names here or in flow_metrics below: this markdown is built to be
+    # forwarded (portfolio.engagement_health states the rule).
     health = engagement_health(name_assignees=False)
     conflicts = allocation_conflicts()
-    # name_people=False: the same reason as name_assignees=False above
     flow = flow_metrics(name_people=False)
     s = season()
     shipped = db.query(
@@ -43,9 +42,7 @@ def exec_readout(*, actor: str = "system") -> dict:
         (s["start_ts"],),  # a timestamp column - services/pulse.py::season
     )
     due_soon = db.query(
-        # direction = 'given' - the readout LEAVES, and a promise made TO the
-        # team listed under "our external promises" tells a stakeholder the
-        # opposite of the truth
+        # Only what the team owes: this heading leaves the team.
         f"SELECT * FROM promises WHERE status = 'open' AND audience = 'external'"  # noqa: S608 - scope filters emit only bound marks
         f" AND direction = 'given' AND {WORKSPACE_ONLY}"
         " AND due_date IS NOT NULL AND due_date <= ? ORDER BY due_date",
@@ -66,38 +63,26 @@ def exec_readout(*, actor: str = "system") -> dict:
             lines.append(f"  - {r}")
     if not health:
         lines.append("- none active")
-    # Direction, before state. A readout that lists colors makes the reader
-    # diff it against the last one by eye across two markdown files, which is
-    # the work this section exists to remove.
 
-    # the date the PREVIOUS readout covered, so the heading is true. Without
-    # it the section compares back to yesterday and silently swallows every
-    # change that happened earlier in the week - for a weekly artifact, six
-    # days out of seven.
+    # The day the previous readout covered. health_changes defaults to
+    # yesterday, which hides a change from earlier in the week. Today's own
+    # readout is not the previous one: this one replaces it.
     prior = db.query_one(
         "SELECT created_at FROM artifacts WHERE kind = 'readout' AND created_at < ?"
         " ORDER BY created_at DESC LIMIT 1",
-        (db.now(),),
+        (db.local_midnight_utc(db.today()),),
     )
-    # local_day, never [:10]: artifacts.created_at is a UTC timestamp and
-    # health_snapshots.day is the TEAM day (adoption.snapshot_health writes
-    # db.today()). Sliced, a readout written after 20:00 Eastern yields
-    # tomorrow's key, health_changes then selects TODAY's snapshot, every
-    # engagement compares equal, and the whole delta section vanishes with no
-    # error.
+    # local_day, never [:10]: health_snapshots.day is the team day. Sliced, a
+    # late evening readout west of UTC compares with a later snapshot and the
+    # section vanishes.
     since = date.fromisoformat(db.local_day(prior["created_at"])) if prior else None
-    # filtered BEFORE the heading: a first-ever observation is not a change,
-    # and when every engagement has only its first one, a heading tested on
-    # the unfiltered list prints a verdict with nothing under it, in a
-    # document built to be forwarded
+    # A first observation is not a change. Filtered before the heading, or the
+    # heading prints with nothing under it.
     moved = [m for m in health_changes(health, since) if m["from"]]
     if moved:
         lines += [
             "",
-            # "yesterday", not "the last check": `check` is reserved for the user
-            # action (docs/LEXICON.md), and the fallback fires exactly when
-            # health_changes defaulted to yesterday - so any other word here
-            # claims a window the code did not use, in a forwardable document
+            # The word must match the window that health_changes used.
             f"## What changed since {since.isoformat() if since else 'yesterday'}",
         ]
         for m in moved:
@@ -106,10 +91,7 @@ def exec_readout(*, actor: str = "system") -> dict:
             )
 
     lines += ["", "## Shipped this season"]
-    # local_day, not [:10] (see the first local_day note in this function):
-    # closed_at is a UTC timestamp, and this artifact is forwarded outside the
-    # team, so the slice ships a date a reader in the team's zone did not
-    # experience.
+    # The team's day: closed_at is UTC.
     lines += [
         f"- {wording.quoted(r['name'])} ({db.local_day(r['closed_at'])})" for r in shipped
     ] or ["- none yet"]
@@ -138,14 +120,8 @@ def exec_readout(*, actor: str = "system") -> dict:
             if ct["tasks_done"]
             else ""
         ),
-        # AGGREGATED on purpose, never per person. This artifact is built to
-        # be forwarded outside the team, and the anti-surveillance rule allows
-        # person-level data only for planning the future. Named WIP counts
-        # here are person-level data judging the past, in front of the exact
-        # audience the rule exists to keep it from - and the honest standups
-        # the rest of the product runs on are what that costs.
-        # flow["wip_by_person"] stays available to /portfolio, which is a
-        # planning surface with a viewer. Do not re-expand this line.
+        # Totals, never names: a forwarded document must not judge a person's
+        # past work. /portfolio keeps the per-person list.
         "- WIP: " + _wip_summary(flow["wip_total"], flow["wip_people"]),
     ]
     markdown = "\n".join(lines)

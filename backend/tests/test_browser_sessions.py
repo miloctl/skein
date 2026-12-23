@@ -556,6 +556,103 @@ def test_refresh_rechecks_access_expiry_after_publication_lock(
         sessions.authenticate(issued.cookie, mode="oidc")
 
 
+@pytest.mark.parametrize(
+    "setting",
+    ["OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_AUDIENCE", "OIDC_TOKEN_URL", "OIDC_JWKS_URL"],
+)
+def test_a_changed_provider_setting_ends_the_session(sessions, provider, monkeypatch, setting):
+    """A refresh posts the stored credential to the configured endpoint. A
+    session from before the change must not send it to the new one."""
+    from app import config
+
+    tokens, claims, _ = provider
+    issued = sessions.create_oidc_session(tokens, claims, mode="oidc")
+    monkeypatch.setattr(config, setting, "https://changed.example.test")
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.authenticate(issued.cookie, mode="oidc")
+
+
+def test_a_logout_before_the_exchange_sends_no_refresh_credential(
+    sessions, provider, monkeypatch, fresh_db
+):
+    """The session is read again right before the exchange. The provider
+    fixture fails the test if the credential of the ended session is sent."""
+    tokens, claims, _ = provider
+    issued = sessions.create_oidc_session(tokens, claims, mode="oidc")
+    _expire_access(fresh_db)
+    unseal = sessions._unseal
+
+    def logout_then_unseal(row):
+        sessions.revoke(issued.cookie)
+        return unseal(row)
+
+    monkeypatch.setattr(sessions, "_unseal", logout_then_unseal)
+    with pytest.raises(sessions.SessionInvalid):
+        sessions.authenticate(issued.cookie, mode="oidc")
+
+
+def test_a_late_refresh_cannot_publish_over_a_newer_lease(
+    sessions, provider, monkeypatch, fresh_db
+):
+    """The key fetch can outlast the lease. Published anyway, the late tokens
+    replace those of the request that took the lease next."""
+    from app import oidc
+
+    tokens, claims, _ = provider
+    issued = sessions.create_oidc_session(tokens, claims, mode="oidc")
+    _expire_access(fresh_db)
+
+    def validate(token):
+        fresh_db.execute("UPDATE browser_sessions SET refresh_nonce = 'new-lease'")
+        return dict(claims)
+
+    monkeypatch.setattr(oidc, "exchange", lambda form: {"access_token": "replacement"})
+    monkeypatch.setattr(oidc, "validate", validate)
+    with pytest.raises(sessions.SessionUnavailable):
+        sessions.authenticate(issued.cookie, mode="oidc")
+    row = fresh_db.query_row("SELECT * FROM browser_sessions")
+    assert row["refresh_nonce"] == "new-lease"
+    assert row["access_expires_at"] == 0
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_a_refused_access_token_refreshes_only_past_its_stored_expiry(
+    sessions, provider, monkeypatch, expired
+):
+    """A token can expire while its signing keys are fetched, and that refresh
+    keeps the person signed in. A bad signature alone must not start one."""
+    from app import oidc
+
+    tokens, claims, _ = provider
+    issued = sessions.create_oidc_session(tokens, claims, mode="oidc")
+    exchanges = []
+
+    class Later(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.now(UTC) + timedelta(seconds=150)
+
+    def validate(token):
+        if token == "replacement":
+            return {**claims, "exp": claims["exp"] + 120}
+        if expired:
+            monkeypatch.setattr(sessions, "datetime", Later)
+        raise oidc.OIDCError("The access token was refused.")
+
+    def exchange(form):
+        exchanges.append(form["refresh_token"])
+        return {"access_token": "replacement"}
+
+    monkeypatch.setattr(oidc, "validate", validate)
+    monkeypatch.setattr(oidc, "exchange", exchange)
+    if expired:
+        assert sessions.authenticate(issued.cookie, mode="oidc").user == "mira"
+    else:
+        with pytest.raises(sessions.SessionInvalid):
+            sessions.authenticate(issued.cookie, mode="oidc")
+    assert len(exchanges) == int(expired)
+
+
 def test_oidc_authentication_never_fetches_inside_a_transaction(sessions, provider, fresh_db):
     tokens, claims, _ = provider
     issued = sessions.create_oidc_session(tokens, claims, mode="oidc")
@@ -601,6 +698,15 @@ def test_session_limit_prunes_oldest_and_expired(sessions, fresh_db, monkeypatch
         ((datetime.now(UTC) - timedelta(seconds=1)).isoformat(),),
     )
     assert sessions.prune_expired() == 2
+
+
+def test_the_session_limit_counts_one_person(sessions, monkeypatch):
+    """A prune across owners signs somebody else out at every sign-in."""
+    monkeypatch.setattr(sessions, "MAX_SESSIONS_PER_USER", 1)
+    mira, _ = _key_session(sessions)
+    ava, _ = _key_session(sessions, name="ava")
+    for issued in (mira, ava):
+        assert sessions.metadata(issued.cookie, mode="trusted-header")["authenticated"]
 
 
 def test_a_refresh_keeps_the_id_token_from_sign_in(sessions):

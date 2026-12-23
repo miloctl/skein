@@ -28,6 +28,18 @@ def test_remedy_false_keeps_the_fact_and_drops_the_env_var(fresh_db, monkeypatch
     assert "SKEIN_AGENT_REVIEW" not in msg
 
 
+def test_an_expired_grant_can_still_earn_trust_with_the_gate_off(fresh_db, monkeypatch):
+    """tools/_gate.py sends an expired grant to review in either mode, so
+    "Trust cannot increase" is false while one exists."""
+    monkeypatch.setattr(config, "AGENT_REVIEW", False)
+    delegation.set_authority("scribe", "note", "notify", actor="mira")
+    assert "Trust cannot increase" in delegation.trust_blocked()
+    fresh_db.execute("UPDATE agent_authority SET review_by = '2026-01-01'")
+    msg = delegation.trust_blocked()
+    assert "Expired elevated grants still wait for review" in msg
+    assert "Trust cannot increase" not in msg
+
+
 def test_silence_when_the_gate_is_on_and_nothing_is_settled(fresh_db, monkeypatch):
     """An empty ledger is a genuine "not yet". Warning there would train the
     reader to ignore the line that matters."""

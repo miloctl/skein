@@ -56,6 +56,15 @@ def test_a_meeting_still_running_is_not_asked_about(client):
     assert not [i for i in items if i["kind"] == "meeting"]
 
 
+def test_an_old_meeting_is_not_asked_about(client):
+    """outcome_status defaults to 'pending', so without a floor every past
+    meeting in the table lands on My Day."""
+    _past(24 * schedule.OUTCOME_ASK_LOOKBACK_DAYS + 2)
+    recent = _past(24 * schedule.OUTCOME_ASK_LOOKBACK_DAYS - 2)
+    asked = schedule.meetings_awaiting_outcome(scope.Viewer("ava", True))
+    assert [m["id"] for m in asked] == [recent]
+
+
 def test_recording_an_outcome_clears_it(client):
     eid = _past(schedule.OUTCOME_ASK_AFTER_HOURS + 1)
     r = client.post(f"/api/events/{eid}/outcome", json={"outcome": "recorded"})
@@ -97,8 +106,14 @@ def test_an_all_day_block_contributes_no_hours_rather_than_twenty_four(client):
     Counting the calendar span put a three-day offsite at 144 attendee-hours,
     which is the kind of number a manager checks and then stops trusting."""
     for week in range(schedule.OUTCOME_SILENT_WEEKS):
-        day = (db.today() - timedelta(days=1 + 7 * week)).isoformat()
-        schedule.schedule_event("Offsite", day, attendees="a, b", actor="ava")
+        day = db.today() - timedelta(days=3 + 7 * week)
+        schedule.schedule_event(
+            "Offsite",
+            day.isoformat(),
+            ends_at=(day + timedelta(days=2)).isoformat(),
+            attendees="a, b",
+            actor="ava",
+        )
     insights.run_findings()
     got = [f for f in insights.list_findings() if f["rule_id"] == "meeting_no_outcome"]
     assert got and got[0]["receipt"]["attendee_hours"] == 0
@@ -125,6 +140,25 @@ def test_a_meeting_that_recorded_its_outcome_is_not_in_the_finding(client):
         schedule.record_outcome(eid, "recorded", actor="ava")
     insights.run_findings()
     assert not [f for f in insights.list_findings() if f["rule_id"] == "meeting_no_outcome"]
+
+
+def test_a_series_that_answers_none_every_week_still_becomes_a_finding(client):
+    """ "Nothing came out of it" is the fact this rule totals. A rule that
+    counts pending meetings only lets a series escape by admitting each week
+    that it produced nothing."""
+    for week in range(schedule.OUTCOME_SILENT_WEEKS):
+        eid = _past(24 * (1 + 7 * week) + 5, title="Weekly sync")
+        schedule.record_outcome(eid, "none", actor="ava")
+    assert [f["rule_id"] for f in insights._r_meeting_no_outcome()] == ["meeting_no_outcome"]
+
+
+def test_todays_instance_does_not_complete_a_silent_series(client):
+    """The rule runs in the morning. A meeting of today can still record its
+    outcome this afternoon, so it must not be the instance that files."""
+    for day in [0] + [1 + 7 * week for week in range(schedule.OUTCOME_SILENT_WEEKS - 1)]:
+        starts = (db.today() - timedelta(days=day)).isoformat() + "T00:05"
+        schedule.schedule_event("Weekly sync", starts, actor="ava")
+    assert insights._r_meeting_no_outcome() == []
 
 
 def test_the_awaiting_list_is_viewer_scoped(client):

@@ -17,9 +17,8 @@ def _root() -> Path:
 def _contained(path: Path) -> Path:
     resolved = path.resolve()
     if not resolved.is_relative_to(_root()):
-        # Every caller passes a server-generated or stored path. Escaping the
-        # root is storage corruption, not malformed caller input (ValueError
-        # maps to 400), so let the generic JSON 500 handler report it.
+        # Every caller passes a server-made or stored path, so an escape is
+        # storage corruption: a 500, not the 400 that a ValueError maps to.
         raise RuntimeError("artifact path must stay under SKEIN_DATA_DIR/artifacts")
     return resolved
 

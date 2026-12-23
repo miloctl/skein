@@ -201,6 +201,38 @@ def test_hint_and_guide_use_the_same_tieable_total(fresh_db):
     assert fieldguide.hint("ava")["total"] == fieldguide.guide("ava")["total"] == 75
 
 
+@pytest.mark.parametrize("surface", ["hint", "guide"])
+def test_a_retired_card_is_not_counted_as_tied(fresh_db, monkeypatch, surface):
+    """The tied row outlives its card. Counted, it makes "N of M tied" name
+    more cards than the page draws."""
+    from app.services import capture, fieldguide
+
+    _mint(fresh_db, "ava")
+    capture.capture("todo: try the guide", actor="ava")
+    before = getattr(fieldguide, surface)("ava")["tied_count"]
+    kept = [card for card in fieldguide.registry() if card["id"] != "capture"]
+    monkeypatch.setattr(fieldguide, "registry", lambda: kept)
+    assert getattr(fieldguide, surface)("ava")["tied_count"] == before - 1
+
+
+def test_a_failed_sweep_runs_again_on_the_next_hint(fresh_db, monkeypatch):
+    """hint() reuses a sweep for 15 minutes. A sweep that stamps its time
+    before it finishes leaves the person's new cards untied for that long."""
+    from app.services import capture, fieldguide
+
+    _mint(fresh_db, "ava")
+    capture.capture("todo: try the guide", actor="ava")
+
+    def unavailable(person):
+        raise RuntimeError("database restarted")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(fieldguide, "_tied", unavailable)
+        with pytest.raises(RuntimeError, match="restarted"):
+            fieldguide.hint("ava")
+    assert fieldguide.hint("ava")["tied_count"] == 1
+
+
 def test_first_detection_seeds_silently(fresh_db):
     from app.services import capture, fieldguide
 
@@ -656,10 +688,90 @@ def test_unadopted_is_nameless_and_respects_grace(fresh_db):
     assert not any(k["id"] == "capture" for k in fieldguide.unadopted(grace_days=0))
 
 
+@pytest.mark.parametrize(("status", "knot"), [("done", "task_done"), ("void", "void_task")])
+def test_a_status_change_with_a_channel_note_ties_its_card(fresh_db, status, knot):
+    """A change through an extension logs "#4 done through <channel>". A
+    pattern that ends at the status never ties the card for that person."""
+    from app.services import fieldguide, work
+
+    _mint(fresh_db, "ava")
+    task = work.create_task(title="t", actor="ava")
+    work.update_task(task["id"], status=status, actor="ava", note=" through extension")
+    assert fieldguide.PREDICATES[knot]("ava")
+
+
+def test_the_tied_date_is_the_teams_day(fresh_db, monkeypatch):
+    """The first ten characters of the stored time are the UTC day, which is
+    tomorrow for a person who works in the evening west of UTC."""
+    from zoneinfo import ZoneInfo
+
+    from app import config
+    from app.services import capture, fieldguide
+
+    monkeypatch.setattr(config, "TZ", ZoneInfo("America/Los_Angeles"))
+    _mint(fresh_db, "ava")
+    capture.capture("todo: evening work", actor="ava")
+    fieldguide.guide("ava")
+    fresh_db.execute("UPDATE feature_unlocks SET first_at = '2026-03-10T03:00:00+00:00'")
+    dates = {c["tied_on"] for c in fieldguide.guide("ava")["cards"] if c["tied"]}
+    assert dates == {"2026-03-09"}
+
+
+def test_an_unlock_during_a_guide_read_shows_on_the_next_one(fresh_db, monkeypatch):
+    """The read marks as seen what it returned. Marked with the rest, an
+    unlock that lands during the read is never shown as newly tied."""
+    from app.services import capture, collab, fieldguide
+
+    _mint(fresh_db, "ava")
+    capture.capture("todo: seed history", actor="ava")
+    fieldguide.guide("ava")
+    collab.post_standup(author="ava", yesterday="x", today="y", actor="ava")
+    read = fieldguide._state
+
+    def then_a_search(person):
+        rows = read(person)
+        fieldguide.mark(person, "search")
+        return rows
+
+    with monkeypatch.context() as during:
+        during.setattr(fieldguide, "_state", then_a_search)
+        assert "search" not in {n["id"] for n in fieldguide.guide("ava")["newly_tied"]}
+    assert [n["id"] for n in fieldguide.guide("ava")["newly_tied"]] == ["search"]
+
+
+def test_a_failed_mark_leaves_the_callers_transaction_usable(fresh_db, monkeypatch):
+    """mark() hides its own errors. A database error that it hides without a
+    savepoint makes each later statement of the caller fail instead."""
+    from app.services import fieldguide, users
+
+    _mint(fresh_db, "ava")
+    monkeypatch.setattr(fieldguide, "_is_active_human", lambda _p: fresh_db.query("SELECT 1 / 0"))
+    with fresh_db.transaction():
+        fieldguide.mark("ava", "search")
+        users.ensure_user("bo")
+    assert fresh_db.query_one("SELECT 1 FROM users WHERE name = 'bo'")
+
+
+def test_one_broken_predicate_does_not_stop_the_sweep(fresh_db, monkeypatch):
+    """A sweep that stops at the first error takes the whole guide page down
+    for one bad query."""
+    from app.services import capture, fieldguide
+
+    def broken(person):
+        raise LookupError("no such column")
+
+    _mint(fresh_db, "ava")
+    capture.capture("todo: try the guide", actor="ava")
+    monkeypatch.setitem(fieldguide.PREDICATES, "standup", broken)
+    assert "capture" in {c["id"] for c in fieldguide.guide("ava")["cards"] if c["tied"]}
+
+
 def test_more_activity_wordings_are_pinned(fresh_db):
     from app.services import fieldguide
 
     _mint(fresh_db, "ava")
+    fresh_db.log_activity("ava", "disposition_finding", "#7 dismissed")
+    assert not fieldguide.PREDICATES["finding_converted"]("ava")
     fresh_db.log_activity("ava", "disposition_finding", "#7 converted")
     fresh_db.log_activity("ava", "complete_task", "#9 ship it")
     fresh_db.log_activity("ava", "update_promise", "#3 open")  # no-op, not a settle
@@ -856,9 +968,14 @@ def test_a_never_tying_card_is_out_of_the_denominator_and_the_sweep(fresh_db):
     assert never  # the mechanism is live, not theoretical
     assert fieldguide.hint("ava")["total"] == len(cards) - len(never)
     assert not any(k["id"] in never for k in fieldguide.unadopted(grace_days=0))
-    for _ in range(len(cards) + 1):
-        s = fieldguide.guide("ava")["suggestion"]
-        assert s is None or s["id"] not in never
+    # The pick is one card per week, so dismiss each until none is left.
+    for _ in cards:
+        s = fieldguide.hint("ava")["suggestion"]
+        if s is None:
+            break
+        assert s["id"] not in never
+        fieldguide.dismiss("ava", s["id"])
+    assert fieldguide.hint("ava")["suggestion"] is None
 
 
 def test_hint_skips_detect_within_ttl_and_guide_never_does(fresh_db, monkeypatch):

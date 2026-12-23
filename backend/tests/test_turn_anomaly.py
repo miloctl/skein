@@ -63,6 +63,8 @@ def test_a_specialist_that_fails_every_call_is_reported(fresh_db):
 def test_an_intermittent_failure_is_not_reported(fresh_db):
     """A persona that sometimes fails is a slow model. A rule that fires on
     that gets ignored, and then the rule that matters gets ignored with it."""
+    # two failures, so the two-call floor does not hide the finding by itself
+    _trace([{"slug": "code-reviewer", "status": "failed"}])
     _trace([{"slug": "code-reviewer", "status": "failed"}])
     _trace([{"slug": "code-reviewer", "status": "ok"}])
     assert _r_flock_failures() == []

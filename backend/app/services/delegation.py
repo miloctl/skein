@@ -20,16 +20,15 @@ from .users import (
 
 LEVELS = ("autonomous", "notify", "review", "forbidden")
 
-# Entities the authority matrix must never carry: internal flows file them and
-# no agent tool passes them to the gate, so a grant would be a placebo.
-# routes/api.py::get_agent_entities serves this same set to the picker.
+# Internal flows file these and no agent tool passes them to the gate, so a
+# grant would do nothing. routes/api.py::get_agent_entities serves this set to
+# the picker.
 NO_AUTHORITY = frozenset({"authority", "task_completion", "weekly_plan"})
 TRUST_STREAK = 5  # consecutive approvals before we suggest promotion
 
-# A routine repeats one piece of work: counted as hand work, its weekly
-# acceptances read as many judgments (docs/intent/routines.md D11). A settled
-# proposal is a routine verdict when it accepts a task a routine made.
-# review.season_readout splits on this same join, so the surfaces agree.
+# A settled proposal is a routine verdict when it accepts a task a routine made
+# (docs/intent/routines.md D11). trust_scores and review.season_readout must
+# split on this one join, or the two surfaces disagree.
 ROUTINE_JOIN = "LEFT JOIN tasks rt ON p.entity = 'task_completion' AND rt.id = p.entity_id"
 
 
@@ -47,8 +46,8 @@ def delegate_task(
     if not agent.strip():
         raise ValueError("agent name is required")
     acceptance_criteria = acceptance_criteria.strip()
-    # The service is the trust boundary: the REST door caps this, the tool and
-    # MCP doors did not, and the Approvals card renders the stored text.
+    # Checked here because the agent tool sets no cap, and Approvals renders
+    # this text.
     if len(acceptance_criteria) > 1000:
         raise ValueError(
             "acceptance_criteria is longer than 1000 characters."
@@ -56,8 +55,7 @@ def delegate_task(
         )
     check_in_at = check_in_at.strip()
     if check_in_at:
-        # a date, not a timestamp: the sweep compares it to the team's day,
-        # and "check in Wednesday" is a day, the same grain due_date uses
+        # A date, not a timestamp: the sweep compares it to the team's day.
         try:
             date.fromisoformat(check_in_at)
         except ValueError:
@@ -69,26 +67,18 @@ def delegate_task(
             "sponsor must be an active human teammate - the sponsor"
             " receives the acceptance proposal, so a typo here means nobody does"
         )
-    # an agent naming itself is not a delegation, it's a land-grab; the
-    # human-approved proposal path (origin agent_verified) stays open
+    # agent_verified is a person's approval of the agent's own proposal.
     if agent.strip() == actor and origin != "agent_verified":
         raise ValueError("an agent cannot delegate a task to itself - propose it instead")
-    # set_active(False) settles the queued wake; this keeps the next
-    # delegation from queueing a new one for an identity that is gone
     if not is_active(agent):
         raise ValueError(
             f"'{agent.strip()}' is deactivated. Reactivate the agent on the roster"
             " before you delegate to it."
         )
     with db.transaction():
-        # Delegating to an EXISTING agent is ordinary work. A name that does
-        # not exist MINTS an agent identity, which routes/deps.py refuses at
-        # every door, so an unproven caller could register a teammate's name
-        # before they join and lock them out. The scarce credential is the bar
-        # (POST /api/keys), and it is checked HERE so the REST door, the agent
-        # tool and the review verdict all take it: the tool path minted for a
-        # weak trusted-header turn, and a weak verdict minted for a weak
-        # proposal, where the REST door refused the same caller.
+        # An unknown name MINTS an agent identity, and routes/deps.py then
+        # refuses that name to a person. So it takes a strong caller, checked
+        # here for REST, the agent tool and the review verdict alike.
         if not mint_authorized and not is_agent(agent.strip()):
             from . import wording
 
@@ -96,25 +86,17 @@ def delegate_task(
                 wording.strong_identity_required("Creating an agent identity")
                 + " You can also delegate to an agent that already exists."
             )
-        # Identity BEFORE the task row, because rename_user acquires in that
-        # order: LOCK_IDENTITY first, then row locks on the tasks it
-        # re-attributes. This call's advisory lock is transaction-scoped, so
-        # taking the task row first and the identity second closes a deadlock
-        # cycle with any concurrent rename touching the same task.
+        # Identity before the task row: users.rename_user locks in that order,
+        # and the reverse deadlocks with it.
         row = ensure_agent_identity(agent)
-        # A person's own MCP door (owner "mcp") is not a delegate: the party
-        # door below (list_worklog, claim, report) would then read a crew
-        # task to a person outside the crew through their remote calls, and
-        # the picker already says so (is_delegatable_agent_identity).
+        # A person's own `<name>-mcp` door is not a delegate: the party door in
+        # list_worklog would show a crew task to a person outside the crew.
         if not is_delegatable_agent_identity(str(row["name"]), str(row["identity_owner"] or "")):
             raise ValueError(
                 "That agent identity cannot be delegated to. Pick an agent from the roster."
             )
-        # Then the hold, like submit_completion below: every check under this
-        # read decides a write, and the event emitted at the end carries the
-        # visibility read here. Without it a concurrent relink or visibility
-        # change lands between the read and the emit, and the event routes
-        # under a tier the task no longer has.
+        # Held before the read, so the checks below and the event's visibility
+        # describe the same row.
         from . import policy_context
 
         policy_context.hold_resource("task", task_id)
@@ -122,26 +104,21 @@ def delegate_task(
         if not task:
             raise scope.missing("tasks", task_id)
         scope.assert_editable("tasks", task, actor, verb="delegate")
-        # a closed task with a delegate sits in agent_inbox as work to do, and
-        # submit_completion refuses it as "already done" - nobody can end it
+        # A closed task with a delegate stays in agent_inbox as work nobody can
+        # end.
         if task["status"] in ("done", "void"):
             raise ValueError(
                 f"task #{task_id} is {task['status']} - set it back to todo before you delegate it"
             )
-        # A private task has ONE reader, and an agent is not it. THIS RAISE IS THE
-        # ONLY BARRIER: claim_task, report_progress, accept_completion and
-        # submit_completion below each gate on `delegated_agent` alone and never
-        # call scope.assert_editable, so once a private task carries a delegate
-        # nothing downstream refuses it. It would also put the title in
-        # agent_inbox.
+        # The only barrier: claim_task, report_progress, submit_completion and
+        # accept_completion check `delegated_agent` alone, and agent_inbox
+        # shows the title.
         if task["visibility"] == scope.PRIVATE:
             raise ValueError(
                 "a private task has one reader, so it cannot be delegated."
                 " Pick a crew, or make this task visible to everyone on the roster."
             )
-        # The notification quotes this title. The hold above is what makes the
-        # read, the mutation and the notice one serialized unit - the
-        # transaction alone would not, because a plain SELECT locks nothing.
+        # The notice below quotes this title to the sponsor.
         scope.assert_readable_by(
             task["visibility"],
             task["crew_id"],
@@ -155,9 +132,8 @@ def delegate_task(
             " WHERE id = ?",
             (agent, sponsor, agent, acceptance_criteria, check_in_at or None, db.now(), task_id),
         )
-        # review.season_readout splits hand and routine delegations by the id
-        # this detail starts with: a new shape moves routine delegations into
-        # the hand counts (tests/test_routine_counts.py)
+        # review.season_readout reads the task id this detail starts with
+        # (tests/test_routine_counts.py).
         db.log_activity(actor, "delegate_task", f"#{task_id} -> {agent} (sponsor: {sponsor})")
         from .work import _emit_task_event
 
@@ -183,8 +159,8 @@ def delegate_task(
             source_entity="task",
             source_id=task_id,
         )
-        # Human delegation is the explicit request for one bounded agent turn.
-        # Agent-origin writes must not create an unattended fan-out chain.
+        # An agent-origin delegation wakes nobody, or agents could start a
+        # chain that no person asked for.
         if origin in ("human", "agent_verified"):
             from . import agent_wakeups
 
@@ -230,8 +206,8 @@ def claim_task(task_id: int, *, actor: str, origin: str = "agent") -> dict:
     refuse_when_consultative("claim delegated tasks")
     _check_not_forbidden(actor)
     with db.transaction():
-        # The status read decides the claim write. Lock the existing task first,
-        # or two workers can both read todo and both log the same claim.
+        # Locked before the read: the status decides the claim, so two workers
+        # cannot both claim one task.
         task = db.query_one("SELECT * FROM tasks WHERE id = ? FOR UPDATE", (task_id,))
         if not task:
             raise scope.missing("tasks", task_id)
@@ -285,9 +261,7 @@ def report_progress(task_id: int, note: str, *, actor: str, origin: str = "agent
         raise ValueError("keep progress notes under 2000 characters")
     refuse_when_consultative("write to a worklog")
     _check_not_forbidden(actor)
-    # visibility and crew_id ride along on a SELECT that already runs: a
-    # worklog note is the task's text, and a workspace child under a scoped
-    # task publishes what the task was scoped to hide
+    # The note takes the task's tier, or it publishes what the task hides.
     task = db.query_one(
         "SELECT delegated_agent, sponsor, status, title, visibility, crew_id, created_by"
         " FROM tasks WHERE id = ?",
@@ -302,10 +276,8 @@ def report_progress(task_id: int, note: str, *, actor: str, origin: str = "agent
         raise ValueError(f"task #{task_id} is done - its worklog is history now")
     tier, cid = scope.inherit(task)
     now = db.now()
-    # A note is the task moving. Needs a call, the flow metrics, the Monday
-    # nudge, the digest and insights read updated_at as "last moved", so
-    # without this a delegate that reports daily is named stalled after a
-    # week. The note inherits the task's tier, so the bump reveals nothing.
+    # A note is the task moving: the stale-work rules read updated_at as "last
+    # moved".
     db.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now, task_id))
     wid = db.execute(
         "INSERT INTO task_worklog (task_id, author, note, origin, created_at,"
@@ -336,44 +308,38 @@ def list_worklog(
 
     A private task cannot carry a delegate at all (delegate_task refuses one),
     so this door opens onto crew and workspace rows only."""
-    # Clamped HERE, not at each door: every caller that forwards a
-    # model-supplied limit would otherwise have to remember, and the MCP twin
-    # (app/mcp_server.py) did not. A negative LIMIT is refused outright,
-    # so an unclamped value pulls every note on the task into a context window.
+    # Clamped here because callers forward a limit that a model chose, and
+    # PostgreSQL refuses a negative LIMIT.
     limit = max(1, min(int(limit or 50), 50))
-    # A party to the delegation reads it whatever the tier says - the write
-    # rule in report_progress, applied to the read. Resolved from the task's
-    # own columns, per task, so it can never widen into "agents read
-    # everything".
-    party = False
+    # A party to the delegation reads the log without the tier filter on the
+    # task, because report_progress lets the same two write it. Checked per
+    # task, so it opens no other task.
+    party = None
     if actor:
-        row = db.query_one("SELECT delegated_agent, sponsor FROM tasks WHERE id = ?", (task_id,))
-        party = row is not None and actor in (row["delegated_agent"], row["sponsor"])
-    # the existence check takes the same filter as the worklog below, so an
-    # unreadable task answers exactly like an absent one. Unfiltered, a
-    # private task returned 200 [] and an absent id returned 404 - which reads
-    # off which ids exist, for sequential integers (scope.Viewer.for_actor).
+        row = db.query_one(
+            "SELECT delegated_agent, sponsor, visibility, crew_id FROM tasks WHERE id = ?",
+            (task_id,),
+        )
+        party = row if row and actor in (row["delegated_agent"], row["sponsor"]) else None
+    # Filtered like the worklog below, so a hidden task answers the same as an
+    # absent one. Task ids are sequential.
     tfrag, tp = scope.visible_filter(viewer, "tasks")
     if not party and not db.query_one(
         f"SELECT id FROM tasks WHERE id = ? AND {tfrag}",  # noqa: S608 - scope.visible_filter emits only bound marks
         (task_id, *tp),
     ):
         raise scope.missing("tasks", task_id)
+    # Filtered on the note's own tier, which can be narrower than the task's.
+    frag, vp = scope.visible_filter(viewer, "task_worklog")
     if party:
-        # bounded by the task's current tier (comments.delegate_door): a note
-        # written while the task was a crew's stays the crew's after a share
-        task_row = db.query_one("SELECT visibility, crew_id FROM tasks WHERE id = ?", (task_id,))
+        # Bounded by the task's current tier: a note written while the task was
+        # a crew's stays the crew's after a share (comments.delegate_door).
+        # Added to the reader's own filter, never in its place, or a sponsor
+        # reads fewer notes than the rest of the crew.
         from .comments import delegate_door
 
-        door, door_params = delegate_door(task_row) if task_row else ("1 = 0", [])
-        return db.query(
-            f"SELECT * FROM task_worklog WHERE task_id = ? AND {door} ORDER BY id DESC LIMIT ?",  # noqa: S608 - bound marks
-            (task_id, *door_params, limit),
-        )
-    # the worklog is the task's own text, and its parent may be invisible to
-    # this reader - the child has to be filtered on its own tier, not the
-    # task's existence check above
-    frag, vp = scope.visible_filter(viewer, "task_worklog")
+        door, door_params = delegate_door(party)
+        frag, vp = f"({door} OR {frag})", [*door_params, *vp]
     return db.query(
         f"SELECT * FROM task_worklog WHERE task_id = ? AND {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
         " ORDER BY id DESC LIMIT ?",
@@ -407,23 +373,16 @@ def accept_completion(
     task = db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
     if not task:
         raise scope.missing("tasks", task_id)
-    # TerminalReject, never ValueError, for both conditions below: neither can
-    # become true again, and approve_change resets a plain ValueError to
-    # pending - so the proposal boomerangs on every future verdict and the
-    # queue can only be cleared by a hand rejection. work.py settles the
-    # sponsor's own direct close before it ever reaches here; what remains is
-    # the close that came some other way.
+    # TerminalReject, not ValueError: neither condition can clear, and
+    # approve_change returns a ValueError to pending, so the proposal would
+    # come back on every verdict.
     if task["status"] == "done":
         raise db.TerminalReject(f"task #{task_id} is already done")
-    # a reassignment between submit and verdict voids the proposal - the
-    # acceptance must be for work the proposer still owns
+    # The acceptance must be for work the proposer still holds.
     if actor and task["delegated_agent"] != actor:
         raise db.TerminalReject(f"task #{task_id} is no longer delegated to '{actor}'")
-    # completed_at, not just status: flow metrics filter on it. An accepted
-    # task_completion proposal closes here (the review registry; forge.py
-    # ignores a delegated close), so without it that delegated work counts zero
-    # in cycle time AND in throughput. The sponsor's direct close does not come
-    # here: work.update_task sets completed_at on its own path.
+    # completed_at too: the flow metrics filter on it, so without it delegated
+    # work counts as zero.
     event_actor = actor or "agent"
     event_origin = origin or "agent_verified"
     with db.transaction():
@@ -473,25 +432,18 @@ def submit_completion(task_id: int, summary: str, *, actor: str, requested_by: s
     labeled trust signal for this agent."""
     if not summary.strip():
         raise ValueError("say what was done - the sponsor reads this summary")
-    # guarded like the rest of the trio even though the outcome is already a
-    # proposal: this one pings the sponsor at `immediate` tier and takes the
-    # one-pending-proposal slot below, so a member asked for an opinion would
-    # interrupt a human mid-consultation over work nobody requested
+    # An agent asked only for an opinion must not interrupt the sponsor or take
+    # the one pending slot.
     refuse_when_consultative("submit work for acceptance")
     _check_not_forbidden(actor)
     from .review import propose_change
 
-    # ONE transaction for the proposal and its sponsor snapshot (db.transaction
-    # nests). Split, a lock timeout on the UPDATE leaves the proposal filed,
-    # the sponsor un-notified and the column unset - and the agent's retry hits
-    # the duplicate guard below, telling it to wait for a verdict nobody was
-    # asked for.
+    # One transaction: a proposal stored without its sponsor notice makes the
+    # agent's retry stop at the duplicate check below, waiting for a verdict
+    # nobody was asked for.
     with db.transaction():
-        # Hold the task: this files a proposal and pings the sponsor with a
-        # policy snapshot derived from the task's engagement, but writes no
-        # task row of its own - so without the hold a concurrent relink lands
-        # between the read and the notice, and the sponsor is told about a
-        # project the task no longer belongs to.
+        # Held first: the duplicate check and the sponsor's notice both depend
+        # on this read.
         from . import policy_context
 
         policy_context.hold_resource("task", task_id)
@@ -517,11 +469,7 @@ def submit_completion(task_id: int, summary: str, *, actor: str, requested_by: s
             "task_completion",
             "update",
             {"summary": summary.strip()},
-            # scope.detail, not an f-string: this summary is served by
-            # GET /api/review, by my_day's pending_reviews, and by rituals'
-            # week-close artifact on disk - so a crew task's title reached the
-            # roster three ways. This call passes notify_team=False, so the team
-            # notification is NOT one of them.
+            # scope.detail keeps a crew task's title out of this stored text.
             summary=scope.detail(
                 task["visibility"],
                 f"accept task #{task_id}",
@@ -533,10 +481,8 @@ def submit_completion(task_id: int, summary: str, *, actor: str, requested_by: s
             notify_team=False,
             requested_by=requested_by,
         )
-        # the sponsor AT SUBMISSION, in its own column and never in `payload` -
-        # that column is the apply argument list (pending_changes, 001_baseline.sql).
-        # Verdict authority stays with the CURRENT sponsor by design; this is
-        # what lets the review card say when those two differ.
+        # Lets the review card name a handover. Its own column, never
+        # `payload`: those keys are the apply's arguments.
         db.execute(
             "UPDATE pending_changes SET sponsor_at_submission = ? WHERE id = ?",
             (task["sponsor"] or "", p["id"]),
@@ -569,13 +515,11 @@ def set_authority(
 ) -> dict:
     agent = agent.strip()
     with db.transaction():
-        # Identity comes first because users.rename_user takes that lock before
-        # it moves authority rows. Reversed, this order forms a deadlock cycle
-        # with a concurrent rename.
+        # Identity first: users.rename_user takes this lock and then moves
+        # these rows.
         db.name_lock(db.LOCK_IDENTITY, fold(agent))
-        # The stale check and upsert must serialize on a pair that may not have a
-        # row yet. Otherwise an approval can overwrite a concurrent forbidden
-        # kill switch after it checked the old level.
+        # Then the pair, which can have no row to lock. Without it an approval
+        # can overwrite a `forbidden` set after its stale check.
         db.name_lock(db.LOCK_AUTHORITY, f"{len(agent)}:{agent}{entity}")
         return _set_authority_locked(agent, entity, level, expected_current, actor, origin)
 
@@ -592,16 +536,15 @@ def _set_authority_locked(
         raise ValueError("agent name is required")
     if level not in LEVELS:
         raise ValueError(f"level must be one of {LEVELS}")
-    # streak-filed proposals pin the from-level: a stale proposal must never
-    # override what a human set in the meantime - above all the kill switch
+    # A filed proposal names the level it changes from, so it cannot undo what
+    # a human set since.
     current = authority_level(agent, entity)
     if expected_current and current != expected_current:
         raise ValueError(
             f"{agent}/{entity} is now '{current}',"
             f" not '{expected_current}' - this proposal is stale. Re-run the review"
         )
-    # the kill switch must not be self-serviceable: an agent identity (e.g. a
-    # key issued to one) can never grant or lift authority - humans only
+    # An agent identity can hold an API key, so the actor's kind is checked.
     actor_row = db.query_one("SELECT kind FROM users WHERE name = ?", (actor,))
     if (actor_row and actor_row["kind"] == "agent") or actor == agent:
         raise ValueError("authority levels are set by humans, not by the agent itself")
@@ -612,31 +555,24 @@ def _set_authority_locked(
     known = set(_registry()) | {e for e, _action in AUTHORITY_ONLY}
     if entity not in known:
         raise ValueError(f"unknown entity - one of {sorted(known)}")
-    # routes/api.py hides these from the picker because no agent tool passes
-    # them to the gate. Validating there but not here let a direct POST store
-    # a grant the picker cannot produce and the gate never reads - a row on
-    # the authority card naming a power that does not exist.
+    # The picker hides these, but a direct POST reaches here.
     if entity in NO_AUTHORITY:
         raise ValueError(f"'{entity}' carries no authority level - no agent tool writes it")
-    # extensions/policy.py::CorePolicy sends these to review at every level
-    # short of forbidden, so storing autonomous or notify renders "acts alone"
-    # on a destructive row while every such write still waits for a human. Refuse the level rather
-    # than display a correction: an unrepresentable state cannot be displayed
-    # wrongly.
+    # extensions/policy.py::CorePolicy reviews these at every level short of
+    # forbidden, so a stored `autonomous` would show a power the agent does not
+    # have.
     if entity in ALWAYS_REVIEW and level in ("autonomous", "notify"):
         raise ValueError(f"'{entity}' always waits for a human - set it to 'review' or 'forbidden'")
-    # Authority can govern an existing specialist, service, or MCP agent.
-    # It must not change that agent's durable identity owner. A new name is a
-    # generic delegated agent and uses the strict reservation path.
+    # An existing specialist, service or MCP agent keeps its identity owner.
+    # Only a new name is reserved here.
     refuse_ambiguous_identity(agent)
     existing_agent = db.query_one("SELECT kind FROM users WHERE name = ?", (agent,))
     if existing_agent is None:
         ensure_agent_identity(agent)
     elif existing_agent["kind"] != "agent":
         raise ValueError(f"'{agent}' is already owned by a human identity")
-    # Elevated grants stop acting alone after this date. The configured level
-    # stays on the row for audit, while tools/_gate.py forces the expired grant
-    # through review until a human re-grants it.
+    # After this date tools/_gate.py sends the grant's writes to review until a
+    # human grants it again.
     review_by = None
     if level in ("autonomous", "notify"):
         from datetime import timedelta
@@ -717,9 +653,8 @@ def trust_blocked(remedy: bool = True) -> str:
     var - the second case's remedy stays, because "sign in before you
     approve" is the reviewer's own move."""
     if not config.AGENT_REVIEW:
-        # Expired elevated grants still wait for a verdict. Current grants take
-        # the direct path, so only those expired pairs can earn trust while the
-        # deployment-wide gate is off.
+        # With the gate off, only expired elevated grants still wait for a
+        # verdict.
         fix = " To collect verdicts, set SKEIN_AGENT_REVIEW=1." if remedy else ""
         if any(row["review_expired"] for row in authority_matrix()):
             return (
@@ -735,8 +670,7 @@ def trust_blocked(remedy: bool = True) -> str:
             "SELECT COUNT(*) AS n, COUNT(*) FILTER (WHERE reviewed_strong = 1 AND reviewed_override = 0) AS strong"
             " FROM pending_changes WHERE status != 'pending'"
         )
-        # an aggregate always returns one row, but query_one is typed Optional
-        # and a bare index here is what mypy refuses
+        # query_one is Optional to mypy. An aggregate always returns a row.
         or {}
     )
     total, strong = int(settled.get("n") or 0), int(settled.get("strong") or 0)
@@ -771,9 +705,7 @@ def trust_scores(pairs: set[tuple[str, str]] | None = None) -> list[dict]:
     leaderboards, ever). `GET /api/agents/trust` served exactly that while a
     caller-side filter made the surface look covered.
     """
-    # proposed, approved and rejected are HAND verdicts, so approval_rate is
-    # too. A routine's acceptances are counted apart (ROUTINE_JOIN), and a
-    # pair whose only verdicts came from routines still has its row.
+    # proposed, approved, rejected and approval_rate count hand verdicts only.
     rows = db.query(
         "SELECT p.proposed_by AS agent, p.entity,"  # noqa: S608 - ROUTINE_JOIN is a module constant
         " COUNT(*) FILTER (WHERE rt.routine_id IS NULL) AS proposed,"
@@ -790,25 +722,19 @@ def trust_scores(pairs: set[tuple[str, str]] | None = None) -> list[dict]:
     )
     if pairs is not None:
         rows = [r for r in rows if (r["agent"], r["entity"]) in pairs]
-    # ONE scan for the whole loop. The suggestion below asks
-    # promotion_blocked per row, and unprefetched that is a full scan of the
-    # authority proposals per pair.
+    # One scan for the whole loop, not one per row.
     judged = _judged_pairs(_authority_cutoff())
     from .lexicon import REVIEW_ONLY
 
     review_only = {entity for entity, _action in REVIEW_ONLY}
     for r in rows:
-        # promotion suggestions count only strong-identity verdicts - a
-        # spoofed X-User must not be able to walk an agent to autonomous.
-        # A review-only extension entity has no streak: set_authority refuses
-        # it, so a filed promotion wedges in the queue, and a personal MCP
-        # owner's approvals count while their rejections do not
-        # (review.reject_change), so its streak only climbs.
+        # Strong verdicts only, or a spoofed X-User could walk an agent to
+        # autonomous. A review-only extension entity has no streak:
+        # set_authority refuses it, so its promotion could never apply.
         recent = (
             []
             if r["entity"] in review_only
-            # no routine verdicts: five weekly acceptances of one sweep are one
-            # piece of work judged five times, not five judgments in a row
+            # Five acceptances of one weekly routine are not five judgments.
             else db.query(
                 f"SELECT p.status FROM pending_changes p {ROUTINE_JOIN}"  # noqa: S608 - ROUTINE_JOIN is a module constant
                 " WHERE p.proposed_by = ? AND p.entity = ?"
@@ -834,21 +760,14 @@ def trust_scores(pairs: set[tuple[str, str]] | None = None) -> list[dict]:
         r["rejection_streak"] = rejection_streak
         authority = authority_status(r["agent"], r["entity"])
         r["configured_level"] = authority["level"]
-        # Keep the existing field's configured-level meaning for API clients.
-        # Expiration is additive data, not a silent demotion in old clients.
+        # API clients read this as the configured level. The expiry shows in
+        # effective_level.
         r["current_level"] = authority["level"]
         r["effective_level"] = authority["effective_level"]
         r["review_by"] = authority["review_by"]
         r["review_expired"] = authority["review_expired"]
-        # The rung review_authority ACTUALLY files (one rung, to `notify`),
-        # and the same predicate it asks. Without promotion_blocked this offers
-        # a promotion on task_completion, which is in NO_AUTHORITY and can
-        # never be filed, and that is the entity a delegated agent proposes on
-        # most.
-        # promotion_blocked is LAST in the chain on purpose: it costs queries,
-        # and the two cheap tests before it are false for nearly every row, so
-        # `and` short-circuits it away. Reorder these and the agents page pays
-        # a query per pair for an answer it discards.
+        # Offers only the rung review_authority files, and only where it can
+        # file one.
         r["suggestion"] = (
             f"{streak} straight approvals - consider promoting to notify"
             if streak >= TRUST_STREAK
@@ -904,18 +823,14 @@ def promotion_blocked(
     from ..tools._gate import ALWAYS_REVIEW
     from .users import is_agent
 
-    # skipped when the caller already proved it. trust_scores JOINs
-    # `users u ON u.kind = 'agent'`, so asking again is a roster read per row
-    # for an answer that cannot be false.
+    # A caller that passes `judged` comes from trust_scores, whose query
+    # returns agents only.
     if judged is None and not is_agent(agent):
         return "authority levels apply to agent identities only"
     if entity in NO_AUTHORITY:
-        # set_authority refuses these outright, so a filed proposal would
-        # wedge in the queue rather than apply
+        # set_authority refuses these, so a filed proposal could never apply.
         return f"'{entity}' never carries an authority level"
     if entity in ALWAYS_REVIEW:
-        # extensions/policy.py::CorePolicy sends these to review at every
-        # level short of forbidden
         return f"'{entity}' always waits for a human"
     if level != "review":
         return "a promotion climbs one rung, from 'needs approval'"
@@ -942,30 +857,23 @@ def review_authority(*, actor: str = "scheduler", auth_mode: str = "") -> dict:
     streak; demotions to review fire on a strong-verdict rejection streak.
     The system only proposes - a human approves, and agents can never
     approve anything, so there is no self-promotion path."""
-    # Approving one takes an administrator (review.approve_change), and a
-    # filed proposal nobody can approve waits under a notice that says to
-    # approve it. The scheduled job passes the composed auth mode (main.py
-    # _job_specs); a direct caller gets the environment's.
+    # Only an administrator can approve one, so file nothing when none can
+    # exist. The scheduled job passes the composed auth mode
+    # (main.py::_job_specs).
     from ..routes.deps import administrator_possible
 
     if not administrator_possible(auth_mode or config.AUTH_MODE):
         return {"filed": 0, "proposals": []}
     filed = []
-    # don't refile what's pending, and don't nag weekly about what a human
-    # just declined - a rejection buys 28 days of silence for that pair
-    # the same set promotion_blocked consults, built once and handed down -
-    # two definitions of "recently judged" is how they drift apart
+    # Pairs with a pending proposal, or one that a human declined in the last
+    # 28 days.
     seen = _judged_pairs(_authority_cutoff())
-    # authority levels only mean something on entities the gate consults -
-    # the meta entities in NO_AUTHORITY would mint nonsense agent rows if
-    # proposed. `trust_scores` is agents-only in the service now, so no
-    # is_agent filter is needed here.
     from .users import is_person_agent
 
     for r in trust_scores():
-        # a person agent's streak is that person's judgment, and an authority
-        # proposal is workspace-visible to the whole team (get_agents_trust
-        # withholds it). Its level stays for an administrator to set by hand.
+        # A person agent's streak is that person's judgment, and an authority
+        # proposal is visible to the team. An administrator sets its level by
+        # hand.
         if is_person_agent(r["agent"]):
             continue
         target = None
@@ -1138,16 +1046,12 @@ def agent_inbox(
                 else policy_context.existing_scoped("question", int(question["id"]), viewer),
             )
         ]
-    # through _readable on the REST door for the same reason the two queries
-    # above take a filter: `summary` and `review_note` quote the target row's
-    # own text, and GET /api/agents/{agent}/inbox answers any CurrentUser with
-    # the agent name off the URL. The agent's own doors (viewer is None) read
-    # the workspace tier: an unattended turn nobody attends must not carry a
-    # proposal private to one person into rows the team reads.
+    # Filtered like the queries above: `summary` and `review_note` quote the
+    # target row.
     from .review import _readable
 
-    # Keep the rejected verdict for trust, but remove resolved completion rework
-    # from this action list. A later generic task update is not acceptance.
+    # A later approval resolves a rejected completion. A generic task update
+    # does not.
     rejected = db.query(
         "SELECT p.id, p.entity, p.entity_id, p.summary, p.review_note, p.reviewed_by,"
         " p.payload, p.result_id,"
@@ -1162,13 +1066,10 @@ def agent_inbox(
         " ORDER BY p.id DESC LIMIT 10",
         (agent,),
     )
-    # With no viewer (an unattended turn nobody attends), the workspace tier:
-    # skipped, a proposal private to one person reached the turn, whose
-    # raise_blocker and report_progress write where the team reads. One
-    # exception: a rejected completion of a task `tasks` above already lists
-    # shares that task's tier, and the turn reads the task unfiltered. Held to
-    # the workspace tier, a crew task sent back (review.reject_change) woke an
-    # agent that could not read the note it woke for. A private review stays out.
+    # An unattended turn reads the workspace tier, because its writes are
+    # visible to the team. One exception: a rejected completion of a task
+    # listed above, or review.reject_change wakes an agent that cannot read the
+    # note it woke for.
     if viewer is None:
         held = {int(task["id"]) for task in tasks}
         workspace = {int(r["id"]) for r in _readable(rejected, scope.NOBODY)}
@@ -1193,8 +1094,8 @@ def agent_inbox(
             allow_unclassified=allow_unclassified,
             viewer=viewer,
         )
-    # `notifications` carries no tier (scope.UNSCOPED) and its bodies quote
-    # scoped rows, so the REST door gets counts and the agent gets the text.
+    # Notifications carry no tier and quote scoped rows, so the REST door gets
+    # no text.
     notifications = db.query(
         "SELECT id, message, link, created_at, source_entity, source_id,"
         " source_policy_context FROM notifications"
@@ -1211,22 +1112,12 @@ def agent_inbox(
     )
     if viewer is not None:
         notifications = [{k: v for k, v in n.items() if k != "message"} for n in notifications]
-    # The agent's own last note per open task - the continuity an agent
-    # resuming on a later day has nowhere else to get. Its chat session does
-    # not carry it: the conversation manager drops the oldest messages and
-    # pin_first is inert across turns (agents/team_agent.py). Without this,
-    # day 3 restarts from the task title and repeats day 1's dead ends.
-    #
-    # Own notes only, and the REST door gets none: this is the agent's
-    # working memory, and GET /api/agents/{agent}/inbox takes the agent name
-    # off the URL and answers any CurrentUser - the same reason `message`
-    # is stripped from notifications above. read_worklog is the full record,
-    # filtered on its own tier.
+    # The agent's last note per open task: its chat session drops the oldest
+    # messages (agents/team_agent.py), so a later turn can start with no record
+    # of the work. The agent's own door only, because the REST door answers any
+    # user for any agent name.
     last_notes: list[dict] = []
     if viewer is None and tasks:
-        # DISTINCT ON picks the whole row that held the max id per task. A
-        # bare `note` beside MAX(id) is a grouping error, and an engine that
-        # accepts it is free to answer with any row in the group.
         last_notes = db.query(
             "SELECT DISTINCT ON (task_id) task_id, id, note, created_at"  # noqa: S608 - the interpolation below emits bound marks only
             " FROM task_worklog"
@@ -1234,9 +1125,7 @@ def agent_inbox(
             " ORDER BY task_id, id DESC",
             (agent, *[t["id"] for t in tasks]),
         )
-    # comments from others the agent has not answered, on the tasks listed
-    # above. The agent's own door only, for last_progress's reason: the REST
-    # door takes the agent name off the URL and answers any CurrentUser.
+    # The agent's own door only, like last_notes above.
     new_comments: list[dict] = []
     if viewer is None and tasks:
         from .comments import unanswered_for
