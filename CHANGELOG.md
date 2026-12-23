@@ -18,7 +18,7 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Contracts
 
-- Extension API 1.0.0 is unchanged, and a package needs no new `minimum_core`. The REST edit routes now refuse an unknown field (see Behavior), so a package or a script that calls them must send only the fields that a route declares.
+- Extension API 1.0.0 is unchanged, and a package needs no new `minimum_core`. The REST edit routes now refuse an unknown field (see Behavior), so a package or a script that calls them must send only the fields that a route declares. The backend now requires the `anthropic` package below version 2. A package that needs version 2 cannot be installed with this release.
 
 ### Behavior
 
@@ -43,6 +43,7 @@ keeps its existing `minimum_core` and needs no change.
 - An edited intake request is still found by its project class. Before, an edit removed the class from the search index until a full reindex.
 - A delete of a chat no longer leaves a model session or a flock trace behind when it meets a turn that starts or ends. Before, no delete, prune or erasure could find that session. A second delete of the same chat now answers 404, and a reply that arrives after the delete is dropped with no error in the server log, unless you started a chat with the same id again.
 - In the chat box, the caret stays where you type. Before, a list that loaded in the background as you typed could move it to the end, and the next letters went there. This happened mostly in the first seconds after the page opened.
+- OpenAI chat, Claude chat and OpenAI-compatible embeddings work with `openai` 3 and `anthropic` 1. Before, an installation that did not use the Skein lock file got those releases, and each call failed because they refuse the timeout object that Skein passed. The images use the lock file and did not have this fault.
 
 ### Operations
 

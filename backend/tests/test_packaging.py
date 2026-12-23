@@ -45,6 +45,9 @@ def test_runtime_dependencies_declare_the_supported_mcp_sdk(source):
     strands = requirements["strands-agents"]
     assert "1.63.0" in strands.specifier
     assert "1.62.0" not in strands.specifier
+    anthropic = requirements["anthropic"]
+    assert "1.99.0" in anthropic.specifier
+    assert "2.0.0" not in anthropic.specifier
     httpx2 = requirements["httpx2"]
     assert httpx2.marker is None
     assert "2.9.0" in httpx2.specifier

@@ -75,6 +75,18 @@ def test_every_provider_bounds_its_socket(monkeypatch, provider):
     assert timeout.connect == team_agent.CONNECT_TIMEOUT_S
 
 
+@pytest.mark.parametrize(
+    "provider, sdk",
+    [("openai", "openai"), ("openai_compatible", "openai"), ("anthropic", "anthropic")],
+)
+def test_a_provider_client_gets_the_timeout_class_of_its_own_sdk(monkeypatch, provider, sdk):
+    """openai 3 and anthropic 2 moved to httpx2 and refuse an httpx.Timeout,
+    openai only when it sends the first request."""
+    _configure(monkeypatch, provider, base_url="http://x/v1" if "compatible" in provider else "")
+    timeout = _socket_timeout(team_agent._model())
+    assert type(timeout) is importlib.import_module(sdk).Timeout
+
+
 def test_the_socket_timeout_setting_reaches_bedrock(monkeypatch, fresh_db):
     """Settings shows one socket timeout for every provider."""
     from app.services import tuning
@@ -554,7 +566,12 @@ def _request(model) -> dict:
     messages = [{"role": "user", "content": [{"text": "hi"}]}]
     if type(model).__name__ == "BedrockModel":
         return model.format_request(messages, system_prompt_content=[])
-    return model.format_request(messages)
+    request = model.format_request(messages)
+    if type(model).__name__ == "AnthropicModel":
+        # Under anthropic 1, Strands puts the sampling parameters in extra_body,
+        # and the client merges that into the body that it sends.
+        request |= request.pop("extra_body", {})
+    return request
 
 
 @pytest.mark.parametrize("provider", sorted(LEVEL_PARAMS))

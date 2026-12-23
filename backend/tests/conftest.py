@@ -58,6 +58,7 @@ import psycopg
 import pytest
 from psycopg import sql as pgsql
 from psycopg.conninfo import make_conninfo
+from strands.models.model import Model
 
 # one directory per process (each xdist worker and the controller), and
 # nothing else removes them: without this, every run leaves them in /tmp
@@ -587,11 +588,9 @@ def _ago(days: float) -> str:
     return (datetime.now(UTC) - timedelta(days=days)).isoformat(timespec="seconds")
 
 
-class _SpendingModel:
+class _SpendingModel(Model):
     """A strands model that answers `text` and reports the usage a real
     provider sends in its metadata event."""
-
-    stateful = False
 
     def __init__(self, model_id="fake", text="the answer", tokens=(900, 40)):
         self.config = {"model_id": model_id}
@@ -602,6 +601,9 @@ class _SpendingModel:
 
     def update_config(self, **kwargs):
         self.config.update(kwargs)
+
+    def structured_output(self, *_args, **_kwargs):
+        raise NotImplementedError
 
     async def stream(self, *_args, **_kwargs):
         yield {"messageStart": {"role": "assistant"}}
