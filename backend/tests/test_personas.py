@@ -278,3 +278,70 @@ def test_every_consulting_persona_ends_with_the_canonical_block():
         )
         checked += 1
     assert checked >= 10
+
+
+def test_the_masthead_shows_once_in_a_chat(client):
+    first = _read_chat(client, "/as growth-mentor hello")
+    second = _read_chat(client, "/as growth-mentor and then?")
+    assert '"type": "masthead"' in first and '"type": "masthead"' not in second
+
+
+def test_a_long_chat_id_keeps_the_persona_in_its_session_id(client, monkeypatch):
+    """Cut to the chat id's own limit, the persona would write into the
+    session of the Chief of Staff."""
+    from app.routes import chat as chat_route
+
+    sessions = []
+
+    class Says:
+        event_loop_metrics = None
+
+        async def stream_async(self, _message):
+            yield {"data": "ok"}
+
+    def build(thread_id, *_args, **_kwargs):
+        sessions.append(thread_id)
+        return Says()
+
+    monkeypatch.setattr(chat_route, "build_agent", build)
+    client.post("/api/chat", json={"thread_id": "t" * 64, "message": "/as growth-mentor hello"})
+    assert sessions == ["t" * 64 + ":growth-mentor"]
+
+
+def test_a_persona_that_cannot_be_registered_answers_in_the_chat(client, monkeypatch):
+    from app.services import users
+
+    real = users.ensure_user
+
+    def refuse(name, **kwargs):
+        if name == "growth-mentor":
+            raise ValueError("that name belongs to a teammate")
+        return real(name, **kwargs)
+
+    monkeypatch.setattr(users, "ensure_user", refuse)
+    out = _read_chat(client, "/as growth-mentor hello")
+    assert "that name belongs to a teammate" in out and '"type": "done"' in out
+
+
+def test_a_persona_reads_for_the_person_who_asked(client, monkeypatch):
+    """A persona is in no crew. Without the person's own viewer, its tools
+    read as the persona."""
+    from conftest import _strong
+
+    from app.agents.identity import requester_identity, requester_viewer
+    from app.routes import chat as chat_route
+
+    seen = []
+
+    class Reads:
+        event_loop_metrics = None
+
+        async def stream_async(self, _message):
+            seen.append((agent_identity(), requester_identity(), requester_viewer().name))
+            yield {"data": "ok"}
+
+    monkeypatch.setattr(chat_route, "build_agent", lambda *a, **k: Reads())
+    for message in ("/as growth-mentor hello", "hello"):
+        body = {"thread_id": "reads", "message": message}
+        client.post("/api/chat", json=body, headers=_strong(client, "ava"))
+    assert seen == [("growth-mentor", "ava", "ava"), ("agent", "ava", "ava")]

@@ -671,6 +671,76 @@ workflow:
     assert calls == []
 
 
+def test_a_reviewed_playbook_with_a_reviewed_step_needs_two_verdicts_not_three(
+    fresh_db, tmp_path, monkeypatch
+):
+    """After the playbook's own approval, the step waits for its verdict. If
+    that verdict resumes at the playbook, the step is queued again for ever."""
+    from app import config
+    from app.extensions import IdentityContribution
+    from app.services import users
+
+    overlay = tmp_path / "playbooks"
+    overlay.mkdir()
+    (overlay / "twice.yaml").write_text(
+        """\
+schema_version: 1
+name: Reviewed twice
+project_class: standard
+milestones:
+  - title: Prepare
+workflow:
+  - type: action
+    name: atlas.workplace.notify-manager
+    input:
+      target: delivery
+"""
+    )
+    monkeypatch.setattr(config, "PLAYBOOKS_OVERLAY", overlay)
+    calls: list[str] = []
+
+    def review_both(request: PolicyInput):
+        if request.action in ("playbook.create", "atlas.notification.send"):
+            return PolicyDecision(PolicyEffect.REVIEW, approver_capabilities=("approver",))
+        return None
+
+    def identity(name, _groups, _strong):
+        return {"capabilities": ("approver",) if name == "manager" else ()}
+
+    module = SkeinModule(
+        module_id="atlas.workplace",
+        version="1.0.0",
+        extension_api="1.0",
+        minimum_core="0.2.0",
+        maximum_core_exclusive="0.7.0",
+        workflow_actions=(_action(calls),),
+        policies=(PolicyContribution("atlas.workplace.review", review_both),),
+        identities=(IdentityContribution("atlas.workplace.identity", identity),),
+    )
+    users.ensure_user("requester")
+    users.ensure_user("manager")
+    with TestClient(create_app(modules=(module,))) as client:
+
+        def approve(review_id):
+            sent = client.post(
+                f"/api/review/{review_id}/approve",
+                headers={"X-User": "manager"},
+                json={"note": "Approved."},
+            )
+            assert sent.status_code == 200, sent.text
+            return sent.json()["result"]
+
+        queued = client.post(
+            "/api/playbooks/instantiate",
+            headers={"X-User": "requester"},
+            json={"playbook": "twice", "engagement_name": "Two verdicts"},
+        ).json()["workflow"]
+        step = approve(queued["review_id"])["workflow"]
+        assert step["status"] == "review_required" and calls == []
+        assert approve(step["review_id"])["workflow"]["status"] == "completed"
+    assert calls == ["delivery"]
+
+
 def test_inner_workflow_approval_consumes_the_current_policy_grant(fresh_db, tmp_path, monkeypatch):
     from app import config
     from app.extensions import IdentityContribution

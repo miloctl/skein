@@ -793,6 +793,17 @@ def test_a_shared_token_shaped_like_a_key_still_works(client, monkeypatch):
     assert ok.status_code == 200
 
 
+def test_a_non_ascii_authorization_header_is_not_the_shared_token(monkeypatch):
+    """compare_digest raises TypeError for a non-ASCII str, which turns one
+    0xFF byte into a 500. Called here because the test client cannot send it."""
+    from app import config
+    from app.routes.deps import is_shared_token
+
+    monkeypatch.setattr(config, "API_TOKEN", "sekrit")
+    assert is_shared_token("Bearer sekrit")
+    assert not is_shared_token(b"Bearer \xff".decode("latin-1"))
+
+
 def test_oidc_mode_sign_in_is_strong_identity(client, monkeypatch, fresh_db):
     _oidc(monkeypatch, {"good": {"preferred_username": "casey", "groups": ["eng"]}})
     hdr = {"Authorization": "Bearer good"}
@@ -923,6 +934,28 @@ def test_oidc_admin_group_grants_admin(client, monkeypatch, fresh_db):
     assert (
         client.get("/api/admin/keys", headers={"Authorization": "Bearer lead"}).status_code == 200
     )
+
+
+def test_an_admin_group_member_can_edit_a_crew_that_they_do_not_steward(
+    client, monkeypatch, fresh_db
+):
+    from app import config
+    from app.services import crews, users
+
+    users.ensure_human_identity("ava")
+    crew = crews.create_crew("platform", actor="ava")["id"]
+    _oidc(
+        monkeypatch,
+        {
+            "lead": {"preferred_username": "lead", "groups": ["skein-admins"]},
+            "dev": {"preferred_username": "dev", "groups": ["eng"]},
+        },
+    )
+    monkeypatch.setattr(config, "OIDC_ADMIN_GROUP", "skein-admins")
+    for token, status in (("dev", 403), ("lead", 200)):
+        headers = {"Authorization": f"Bearer {token}"}
+        body = {"summary": f"by {token}"}
+        assert client.patch(f"/api/crews/{crew}", json=body, headers=headers).status_code == status
 
 
 def test_every_door_stashes_the_group_claims(client, monkeypatch, fresh_db):

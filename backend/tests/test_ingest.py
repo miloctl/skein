@@ -52,6 +52,13 @@ def test_ingest_size_limits(client):
     assert r.status_code == 400
 
 
+def test_a_meeting_under_a_wrong_key_is_refused(client, fresh_db):
+    """Ignored, every line is filed without its meeting and nobody is told."""
+    r = client.post("/api/ingest", json={"text": "todo: ship it", "meeting_id": 1})
+    assert r.status_code == 422
+    assert fresh_db.query("SELECT id FROM pending_changes") == []
+
+
 def test_batch_approve_applies_and_reports(client, fresh_db):
     client.post("/api/ingest", json={"text": NOTES}, headers={"X-User": "manager"})
     ids = [p["id"] for p in fresh_db.query("SELECT id FROM pending_changes")]

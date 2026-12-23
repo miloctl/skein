@@ -361,3 +361,10 @@ def test_weekly_summary_agrees_with_its_own_count(fresh_db):
     )["summary"]
     assert "1 task (" in summary, summary
     assert "1 tasks" not in summary
+
+
+def test_a_second_click_on_a_ritual_tells_nobody_again(client, fresh_db):
+    ran = client.post("/api/rituals/week-open").json()
+    again = client.post("/api/rituals/week-open").json()
+    assert "skipped" not in ran and "already ran" in again["skipped"]
+    assert "skipped" not in client.post("/api/rituals/week-open?force=true").json()

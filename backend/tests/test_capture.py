@@ -104,6 +104,22 @@ def test_q_capture_assigns_known_user(client):
     assert q["question"] == "where do the traces land?"
 
 
+def test_a_question_to_a_teammate_is_not_made_public_against_the_writers_choice(client):
+    """With no tier sent, the question goes to the roster, because the
+    teammate must read it. A tier that was sent is refused, not changed."""
+    from conftest import _strong
+
+    client.post("/api/users/growth-interests", json={"interests": "x"}, headers={"X-User": "mira"})
+    headers, text = _strong(client), "q: mira - where do the traces land?"
+    sent = client.post(
+        "/api/capture", json={"text": text, "visibility": "private"}, headers=headers
+    )
+    assert sent.status_code == 400
+    assert client.get("/api/questions", headers=headers).json() == []
+    assert client.post("/api/capture", json={"text": text}, headers=headers).status_code == 200
+    assert client.get("/api/questions", headers=headers).json()[0]["visibility"] == "workspace"
+
+
 def test_q_capture_unknown_name_stays_text(client):
     r = client.post("/api/capture", json={"text": "q: zorblatt - is this a person?"})
     assert r.status_code == 200

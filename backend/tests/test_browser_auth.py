@@ -481,3 +481,45 @@ def test_explicit_cors_origin_allows_credentialed_requests(fresh_db):
         assert response.status_code == 200
         assert response.headers["access-control-allow-origin"] == ORIGIN
         assert response.headers["access-control-allow-credentials"] == "true"
+
+
+def test_the_api_address_is_an_origin_and_a_forwarded_header_is_not(browser, monkeypatch):
+    monkeypatch.setattr(config, "CORS_ORIGINS", [])
+    body = {"key": _key()}
+    url = "/api/auth/session/key"
+    assert browser.post(url, json=body, headers={"Origin": "https://api.test"}).status_code == 200
+    forged = {
+        "Origin": "https://evil.test",
+        "X-Forwarded-Host": "evil.test",
+        "X-Forwarded-Proto": "https",
+    }
+    assert browser.post(url, json=body, headers=forged).status_code == 403
+
+
+def test_a_wildcard_origin_turns_browser_sign_in_off(browser, monkeypatch):
+    monkeypatch.setattr(config, "CORS_ORIGINS", ["*", ORIGIN])
+    sent = browser.post("/api/auth/session/key", json={"key": _key()})
+    assert sent.status_code == 503
+    assert "without a wildcard" in sent.json()["detail"]
+
+
+def test_sign_out_works_while_the_auth_configuration_is_broken(browser, monkeypatch):
+    info, _ = _login(browser)
+    monkeypatch.setattr(config, "AUTH_ERROR", "SKEIN_AUTH_MODE is not valid.")
+    sent = browser.delete("/api/auth/session", headers={"X-Skein-CSRF": info["csrf_token"]})
+    assert sent.status_code == 200, sent.text
+    monkeypatch.setattr(config, "AUTH_ERROR", "")
+    assert browser.get("/api/auth/session").json()["authenticated"] is False
+
+
+def test_a_key_that_rest_refuses_cannot_start_a_browser_session(browser):
+    """The perimeter does not run on the sign-in routes, so routes/deps.py is
+    the only check there."""
+    users.ensure_user("scout", kind="agent")
+    agent = api_keys.create_key("scout", "agent")["key"]
+    revoked = api_keys.create_key("ava", "old")
+    api_keys.revoke_key(revoked["id"], "ava")
+    for key, status in ((agent, 403), (revoked["key"], 401)):
+        response = browser.post("/api/auth/session/key", json={"key": key})
+        assert response.status_code == status, response.text
+        assert "set-cookie" not in response.headers

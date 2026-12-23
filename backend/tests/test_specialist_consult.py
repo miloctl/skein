@@ -670,7 +670,10 @@ def test_a_consulted_answer_reaches_the_user_under_one_heading(client, monkeypat
     # the saved transcript must say what the stream said - chat.py builds it
     # separately, so the two can drift
     saved = client.get("/api/chats/cs-1/messages", headers={"X-User": "tester"}).json()[-1]
-    assert card["name"] in saved["content"] and "Ship the migration." in saved["content"]
+    assert card["name"] in saved["content"]
+    # the rule closes the section: without it, the Chief of Staff's own words
+    # read as the specialist's
+    assert "Ship the migration.\n\n---\n\nThat is their read." in saved["content"]
 
 
 def test_a_specialist_that_answered_is_not_reported_unreached(client, monkeypatch):
@@ -735,6 +738,16 @@ def test_the_budget_counts_the_specialists_the_user_named(client):
     # a bench slug counts BEFORE it has a users row - names_in could not see
     # one, and the first consult of a specialist is exactly that case
     assert _consult_budget("@code-reviewer @backend-architect @growth-mentor") == 3
+
+
+def test_a_bench_that_will_not_load_does_not_end_the_turn(client, monkeypatch):
+    from app.routes import chat as chat_route
+
+    def broken():
+        raise OSError("the persona directory is gone")
+
+    monkeypatch.setattr(chat_route.personas, "bench_slugs", broken)
+    assert '"type": "done"' in _read_chat(client, "hello", "cs-broken-bench")
 
 
 class _Metered:

@@ -450,13 +450,20 @@ def test_a_rule_that_denies_private_documents_holds_in_any_letter_case(fresh_db)
         policies=(PolicyContribution("acme.workplace.no-private-documents", deny_private),),
     )
     users.ensure_user("mira")
-    with TestClient(create_app(modules=(module,)), headers={"X-User": "mira"}) as client:
+    with TestClient(create_app(modules=(module,)), headers=_strong(name="mira")) as client:
         made = client.post(
             "/api/documents",
             json={"title": "Draft", "content": "text", "visibility": " PRIVATE"},
         )
-    assert made.status_code == 403, made.text
+    assert made.status_code == 403 and made.json()["code"] == "POLICY_DENIED"
     assert db.query_one("SELECT 1 FROM artifacts WHERE kind = 'document'") is None
+
+
+def test_a_new_document_refuses_an_engagement(client, fresh_db):
+    """Ignored, the writer believes that the document is filed there."""
+    body = {"title": "Runbook", "content": "text", "engagement_id": 1}
+    sent = client.post("/api/documents", json=body, headers=_strong(client, "mira"))
+    assert sent.status_code == 422
 
 
 def test_a_new_document_without_a_tier_starts_with_the_writers_default(client, fresh_db):

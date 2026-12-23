@@ -329,6 +329,8 @@ def test_brief_pulls_are_bounded(client, fresh_db, monkeypatch):
     for _ in range(2):
         assert client.get("/api/private/brief/dana", headers=headers).status_code == 200
     assert client.get("/api/private/brief/dana", headers=headers).status_code == 429
+    pulls = fresh_db.query("SELECT action FROM private.audit WHERE author = 'manager'")
+    assert [row["action"] for row in pulls] == ["brief:dana"] * 2
     # the note budget is a different bucket
     note = {"person": "dana", "body": "prep"}
     assert client.post("/api/private/notes", json=note, headers=headers).status_code == 200

@@ -403,6 +403,29 @@ def test_the_same_file_twice_costs_one_copy(client, monkeypatch):
     assert sum("document" in b for b in blocks) == 1
 
 
+def test_the_model_of_the_turn_decides_what_it_can_read(client, monkeypatch):
+    """Not the deployment's model: a person's /model pick can read an image
+    that the default refuses, and the other way round is a provider 400."""
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_ID", "glm-5.2:cloud")
+    monkeypatch.setattr(config, "MODELS", {"llava:13b": {"attachments": ("image",)}})
+    aid = _upload(client, "avatar.png", _PNG)
+    blocks, _ = _attachment_prompt("what is this?", [aid], "tester", "llava:13b")
+    assert "image" in blocks[0]
+
+
+def test_the_files_reach_the_model_in_the_order_they_were_attached(client):
+    first, second = _upload(client, "a.txt", b"one"), _upload(client, "b.txt", b"two")
+    assert _attachment_prompt("compare", [second, first], "tester")[1] == ["b.txt", "a.txt"]
+
+
+def test_a_turn_takes_at_most_five_files(client):
+    ids = [_upload(client, f"{n}.txt", b"x") for n in range(6)]
+    body = {"thread_id": "many", "message": "read these"}
+    assert client.post("/api/chat", json={**body, "attachments": ids}).status_code == 422
+    assert client.post("/api/chat", json={**body, "attachments": ids[:5]}).status_code == 200
+
+
 def test_no_attachment_leaves_the_prompt_a_plain_string(client):
     prompt, titles = _attachment_prompt("hello", [], "tester")
     assert prompt == "hello"

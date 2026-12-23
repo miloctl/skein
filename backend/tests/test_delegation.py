@@ -304,6 +304,20 @@ def test_the_sponsors_own_close_settles_the_acceptance_proposal(client, fresh_db
     assert not db.query("SELECT id FROM pending_changes WHERE status = 'pending'")
 
 
+def test_a_direct_close_under_a_typed_name_is_recorded_as_weak(client, fresh_db):
+    from app.services import delegation
+
+    tid = _delegated_task(fresh_db)
+    delegation.claim_task(tid, actor="scout")
+    delegation.submit_completion(tid, "shipped it", actor="scout")
+    done = client.patch(f"/api/tasks/{tid}", json={"status": "done"}, headers={"X-User": "mira"})
+    assert done.status_code == 200, done.text
+    row = fresh_db.query_one(
+        "SELECT reviewed_strong FROM pending_changes WHERE entity = 'task_completion'"
+    )
+    assert row["reviewed_strong"] == 0
+
+
 def test_a_direct_close_records_how_well_the_sponsor_was_identified(client, fresh_db):
     """The settle stands in for a verdict, so it must record the verdict's
     STRENGTH rather than assume the weaker one.
@@ -857,3 +871,19 @@ def test_a_new_agent_name_must_be_a_slug(fresh_db):
         delegation.delegate_task(tid, "Bo Sun!", "ava", actor="ava", mint_authorized=True)
     assert fresh_db.query_one("SELECT 1 FROM users WHERE name = 'Bo Sun!'") is None
     assert delegation.set_authority("field-agent", "task", "review", actor="ava")
+
+
+def test_a_typed_name_cannot_create_an_agent_identity(client, fresh_db):
+    """Every door refuses the name of an agent, so a weak caller could take a
+    teammate's name before they join."""
+    from app.services import users, work
+
+    users.ensure_user("scout", kind="agent")
+    task = work.create_task("t", actor="mira")["id"]
+    url, weak = f"/api/tasks/{task}/delegate", {"X-User": "mira"}
+    sent = client.post(url, json={"agent": "newhire", "sponsor": "mira"}, headers=weak)
+    assert sent.status_code == 403, sent.text
+    assert fresh_db.query_one("SELECT 1 FROM users WHERE name = 'newhire'") is None
+    users.ensure_user("mira")
+    known = client.post(url, json={"agent": "scout", "sponsor": "mira"}, headers=weak)
+    assert known.status_code == 200, known.text

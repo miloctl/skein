@@ -99,6 +99,22 @@ def test_a_list_of_deactivated_administrators_names_nobody(client, fresh_db, mon
     assert api_keys.request_key("ava")["to_team"] is True
 
 
+def test_an_admin_list_of_people_who_left_gives_no_administrator(fresh_db, monkeypatch):
+    """With SKEIN_ADMINS set, _is_admin refuses every other key holder, so a
+    review that needs an administrator waits forever."""
+    from app import config
+    from app.routes.deps import administrator_possible
+    from app.services import users
+
+    users.ensure_user("boss")
+    monkeypatch.setattr(config, "ADMINS", frozenset({"boss"}))
+    assert administrator_possible("trusted-header")
+    users.set_active("boss", False, actor="ops")
+    assert not administrator_possible("trusted-header")
+    monkeypatch.setattr(config, "ADMINS", frozenset())
+    assert administrator_possible("trusted-header")
+
+
 def test_a_renamed_only_administrator_names_nobody(client, fresh_db, monkeypatch):
     """A rename frees the old name, and nobody can claim it again. If a name
     in SKEIN_ADMINS still counts as an administrator who can sign in, authority
@@ -849,7 +865,7 @@ def test_entities_with_no_authority_are_refused_everywhere(client, fresh_db):
 
     served = client.get("/api/agents/entities").json()
     for entity in delegation.NO_AUTHORITY:
-        assert entity not in served["entities"]
+        assert entity not in {row["entity"] for row in served["entities"]}
         with pytest.raises(ValueError, match="carries no authority level"):
             delegation.set_authority("planner-agent", entity, "autonomous", actor="mgr")
 

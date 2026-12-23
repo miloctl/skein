@@ -757,3 +757,14 @@ def test_the_prompt_leads_with_what_the_message_recalls_and_dates_each_line(fres
     lines = prompt.split("\n")[3:]
     assert lines[0] == f"- the vendor contract renews in March ({db.now()[:10]})"
     assert len(lines) == 9 and all(line.endswith(")") for line in lines)
+
+
+def test_the_memories_page_lists_a_memory_that_is_linked_to_an_engagement(client, fresh_db):
+    """It steers the chats about that work, so a person must see it to delete
+    it."""
+    from app.services import engagements, memory
+
+    engagement = engagements.create_engagement("Atlas", actor="tester")["id"]
+    memory.remember("the vendor signs on Fridays", engagement_id=engagement, actor="tester")
+    listed = client.get("/api/memories").json()
+    assert [row["content"] for row in listed] == ["the vendor signs on Fridays"]

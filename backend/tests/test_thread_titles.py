@@ -1,5 +1,7 @@
 """Thread titles: a model summary never overwrites a name a person chose."""
 
+import time
+
 import pytest
 
 from app.services import chat_threads
@@ -171,6 +173,30 @@ def test_title_provider_failure_logs_only_the_exception_class(client, monkeypatc
 
     assert canary not in caplog.text
     assert "RuntimeError" in caplog.text
+
+
+def test_a_title_that_never_comes_does_not_hold_the_answer(client, monkeypatch):
+    """The call runs before the done frame. A provider that read the input and
+    then stalled still charges for it."""
+    import asyncio
+
+    from app.routes import chat as chat_route
+
+    class Stalls:
+        async def stream_async(self, _message):
+            await asyncio.sleep(20)
+            yield {"data": "too late"}
+
+    spent = []
+    monkeypatch.setattr(chat_route, "build_titler", Stalls)
+    monkeypatch.setattr(chat_route, "_TITLE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(chat_route, "_usage_row", lambda _agent, thread, **k: {"thread": thread})
+    monkeypatch.setattr(chat_route, "record_chat_usage", lambda **row: spent.append(row))
+    started = time.monotonic()
+    out = _read_chat(client, "keep my first line", thread="tt-stall")
+    assert '"type": "done"' in out and time.monotonic() - started < 15
+    assert _title(client, "tt-stall") == "keep my first line"
+    assert spent == [{"thread": "tt-stall"}]
 
 
 def test_a_later_turn_builds_no_titler_at_all(client, monkeypatch):

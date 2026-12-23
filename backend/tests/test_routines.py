@@ -576,3 +576,26 @@ def test_a_week_count_must_be_a_number(client, people):
         "/api/routines", json={**WEEKLY, "every_weeks": True}, headers=_strong(name="mira")
     )
     assert sent.status_code == 422
+
+
+def test_a_typed_name_is_not_offered_an_edit(client, people, fresh_db):
+    """The edit routes need a proven identity, and a weak viewer has no name
+    to compare with the owner."""
+    from conftest import _strong
+
+    rid = _routine()["id"]
+
+    def flags(headers):
+        rows = client.get("/api/routines", headers=headers).json()["routines"]
+        return next((r["can_edit"], r["can_delete"]) for r in rows if r["id"] == rid)
+
+    assert flags({"X-User": "mira"}) == (False, False)
+    assert flags(_strong(name="mira")) == (True, True)
+
+
+@pytest.mark.parametrize("field", ["every_weeks", "due_days"])
+def test_a_routine_does_not_read_true_as_one(client, people, field):
+    from conftest import _strong
+
+    sent = client.post("/api/routines", json={**WEEKLY, field: True}, headers=_strong(name="mira"))
+    assert sent.status_code == 422

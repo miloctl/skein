@@ -74,3 +74,14 @@ def test_a_given_promise_keeps_the_date_it_names(client, fresh_db):
     bad = client.post("/api/capture", json={"text": "promised: the deck by 2026-02-30"})
     assert bad.status_code == 400
     assert "real date" in bad.json()["detail"]
+
+
+def test_a_status_change_refuses_a_new_link(client, fresh_db):
+    """The workplace rule reads engagement_id in the body as a new link, and
+    the route ignores it."""
+    from app.services import promises
+
+    pid = promises.add_promise("ship it", "Dana", actor="tester")["id"]
+    url = f"/api/promises/{pid}/status"
+    assert client.post(url, json={"status": "kept", "engagement_id": 1}).status_code == 422
+    assert client.post(url, json={"status": "kept"}).status_code == 200

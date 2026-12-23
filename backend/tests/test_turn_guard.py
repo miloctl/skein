@@ -104,6 +104,27 @@ def test_the_guard_fires_in_the_stream_when_the_turn_writes_nothing(client, monk
     assert "quick capture" in body
 
 
+def test_a_capture_that_filed_nothing_gets_one_note_not_two(client, monkeypatch):
+    """The mention note tells the author to start with a capture prefix, and
+    here the author did."""
+    from app.services import users
+
+    class Silent:
+        async def stream_async(self, message):
+            yield {"data": "Noted."}
+
+    users.ensure_human_identity("mira")
+    monkeypatch.setattr("app.routes.chat.build_agent", lambda *a, **k: Silent())
+
+    def kinds(message):
+        body = {"thread_id": "t-both", "message": message}
+        out = client.post("/api/chat", json=body).text
+        return [kind for kind in ("nothing", "unnotified") if f'"kind": "{kind}"' in out]
+
+    assert kinds("todo: ask @mira to check the roof") == ["nothing"]
+    assert kinds("I spoke with @mira") == ["unnotified"]
+
+
 def test_a_capture_prefixed_chat_write_ties_the_knot(client):
     from app.services import fieldguide
 
