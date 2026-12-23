@@ -48,6 +48,7 @@ keeps its existing `minimum_core` and needs no change.
 
 - Only `SKEIN_AGENT_REVIEW=0` turns the agent review gate off. Before, every value except `1` and a blank one turned it off, so a deployment that set `true`, `yes` or `on` applied agent writes with no review and showed no message. If your deployment sets such a value, the writes of an agent at the `review` authority level now wait in Approvals. An agent with a `notify` or `autonomous` grant still writes directly. Check the writes that agents made while it was set.
 - `SKEIN_REVIEW_SEPARATION`, `SKEIN_TURN_GUARD`, `SKEIN_EMBEDDINGS`, `SKEIN_CONTEXT_PROACTIVE` and `SKEIN_SCHEDULER` accept `1`, `true`, `yes` and `on`, or `0`, `false`, `no` and `off`. Before, every value except `1` turned them off with no message. A blank value now means the default, and an unknown value keeps the default and writes a warning to the server log. If your deployment sets one of them to `true`, `yes` or `on`, or sets `SKEIN_SCHEDULER` to a blank value, that feature starts after this upgrade. Set `0` to keep it off.
+- This release closes dependency advisories. Rebuild and redeploy both images. The backend moves to OpenTelemetry 1.45.3 and Soup Sieve 4.1.5. The frontend moves to DOMPurify 3.5.1, es-toolkit 1.54.0 and semver 7.8.6. Declared minimums are unchanged.
 
 ## 0.6.19 - 2026-11-11
 
