@@ -65,6 +65,11 @@ def test_update_requires_a_row_and_keeps_created_at(fresh_db):
     again = repo.read_message("s1", "default", 0)
     assert again.message["content"] == [{"text": "edited"}]
     assert again.created_at == born
+    agent = repo.read_agent("s1", "default")
+    agent_born = agent.created_at
+    agent.created_at = "2099-01-01T00:00:00+00:00"
+    repo.update_agent("s1", agent)
+    assert repo.read_agent("s1", "default").created_at == agent_born
     with pytest.raises(SessionException):
         repo.update_message("s1", "default", _msg(99))
     with pytest.raises(SessionException):
@@ -167,3 +172,52 @@ def test_create_agent_twice_keeps_the_thread_history(fresh_db):
 
     msgs = repo.list_messages("s1", "default")
     assert len(msgs) == 3, "re-creating the agent destroyed the history"
+
+
+def test_two_first_turns_can_create_one_session(fresh_db):
+    """The SDK reads first and creates on absence, so two first turns of one
+    chat both create."""
+    repo = DatabaseSessionRepository()
+    _seed_session(repo)
+    _seed_session(repo)
+    assert repo.read_session("s1") is not None
+
+
+def test_a_turn_stores_its_messages_off_the_event_loop_and_under_the_lock(fresh_db, monkeypatch):
+    """The loop carries every open chat stream, so one slow write there stops
+    all of them. The lock is the one that session_log._append_exchange takes."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from strands.hooks import AfterInvocationEvent, HookRegistry, MessageAddedEvent
+
+    from app.agents import session_store
+
+    manager = session_store.session_manager("t-loop")
+    steps: list[tuple[str, int]] = []
+    real_lock = db.name_lock
+
+    def note(step):
+        return lambda *_args: steps.append((step, threading.get_ident()))
+
+    def lock(namespace, name):
+        if namespace == db.LOCK_SESSION:
+            steps.append((f"lock {name}", threading.get_ident()))
+        real_lock(namespace, name)
+
+    monkeypatch.setattr(db, "name_lock", lock)
+    monkeypatch.setattr(manager, "append_message", note("append"))
+    monkeypatch.setattr(manager, "sync_agent", note("sync"))
+    registry = HookRegistry()
+    manager.register_hooks(registry)
+    agent = SimpleNamespace()
+
+    async def turn() -> int:
+        message = {"role": "user", "content": [{"text": "hi"}]}
+        await registry.invoke_callbacks_async(MessageAddedEvent(agent=agent, message=message))
+        await registry.invoke_callbacks_async(AfterInvocationEvent(agent=agent))
+        return threading.get_ident()
+
+    loop_thread = asyncio.run(turn())
+    assert [step for step, _ in steps] == ["lock t-loop", "append", "sync", "sync"]
+    assert loop_thread not in {thread for _, thread in steps}

@@ -547,3 +547,36 @@ def test_a_review_stores_the_state_a_real_agent_loop_passes(fresh_db):
     stored = fresh_db.query_one("SELECT invocation FROM extension_review_invocations")
     assert '"request_state": {"k": 1}' in stored["invocation"]
     assert "ZZCHATZZ" not in stored["invocation"] and "ZZPROMPTZZ" not in stored["invocation"]
+
+
+def test_a_stale_approval_runs_nothing(fresh_db):
+    """The approval names one fingerprint of the call and its policy facts."""
+    delegate = _Delegate("report_progress")
+    wrapper = GovernedCoreTool(delegate, effect="write", risk="high")
+
+    async def go():
+        return [
+            event
+            async for event in wrapper._stream(
+                {"toolUseId": "t1", "input": {"note": "n"}},
+                {},
+                PolicySubject("mira", strong=True),
+                "scout",
+                "the fingerprint of another call",
+                PolicyDecision(PolicyEffect.PERMIT),
+            )
+        ]
+
+    assert asyncio.run(go())[-1]["completionStatus"] == "approval_stale"
+    assert not delegate.called
+
+
+def test_state_that_json_refuses_is_dropped_from_a_review(fresh_db):
+    """request_state is the caller's own mapping. Raised, the review is never
+    filed, and the person has nothing to approve."""
+    from app.agents.core_tools import portable_state
+
+    assert portable_state({"request_state": {"handle": object()}}) == {}
+    assert portable_state({"request_state": {"ticket": "42"}}) == {
+        "request_state": {"ticket": "42"}
+    }

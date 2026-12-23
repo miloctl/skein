@@ -10,7 +10,7 @@ import re
 
 import pytest
 
-from app import db
+from app import config, db
 from app.services import retention, users, work
 
 
@@ -932,3 +932,34 @@ def test_a_name_is_locked_before_the_read_that_decides_it(fresh_db, monkeypatch,
         with pytest.raises(ValueError, match="requires an agent row"):
             users.claim_content_identity("bard")
         assert steps[:2] == ["lock:bard", "read"], steps
+
+
+def test_a_strategy_change_locks_the_session_before_it_reads_it(fresh_db, monkeypatch):
+    """A message that a command bridge writes between the read and the update
+    makes the stored replay offset wrong."""
+    from app.agents import session_log, team_agent
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "anthropic")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    chat_threads.claim_thread("t", "tester")
+    session_log.log_exchange("t", "tester", "/briefing", "3 tasks")
+    monkeypatch.setattr(config, "CONTEXT_STRATEGY", "summarize")
+    manager = team_agent._conversation_manager()
+    steps = _locks_and_reads(monkeypatch, {db.LOCK_SESSION: "session"}, "session_agents")
+    team_agent._reconcile_session_strategy("t", manager)
+    assert steps == ["session:t", "session_agents"], steps
+
+
+def test_a_command_bridge_holds_its_chat(fresh_db, monkeypatch):
+    """Unheld, a delete of the chat commits between the check and the write,
+    and the session of a deleted chat stays in the database."""
+    from app.agents import session_log
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "anthropic")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    chat_threads.claim_thread("t", "tester")
+    taken = _row_locks(monkeypatch)
+    session_log.log_exchange("t", "tester", "/briefing", "3 tasks")
+    assert ("chat_threads", "t") in taken, taken

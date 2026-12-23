@@ -91,6 +91,9 @@ def test_fb_line_never_bridged(monkeypatch):
     _live(monkeypatch, "t7")
     session_log.log_exchange("t7", "tester", "/remember fb: dana - private thing", "refused")
     session_log.log_exchange("t7", "tester", "fb: dana - private thing", "refused")
+    session_log.log_exchange(
+        "t7", "tester", "/search the vendor contract for May\nfb: dana - private thing", "refused"
+    )
     assert _nothing_stored()
 
 
@@ -134,3 +137,34 @@ def test_stranded_user_turn_is_folded(monkeypatch):
     assert [m.message["role"] for m in restored] == ["user", "assistant"]
     assert restored[0].message["content"] == [{"text": "?"}, {"text": "/briefing"}]
     assert restored[1].message["content"] == [{"text": "briefing text"}]
+
+
+def test_a_command_beside_a_running_turn_writes_nothing(monkeypatch):
+    """The SDK takes the next message id from memory. A row written during the
+    turn has the id the turn uses next, and one of the two is lost."""
+    from app.services import chat_threads
+
+    _live(monkeypatch, "t10")
+    turn = chat_threads.start_model_turn("t10", "tester", [])
+    assert turn
+    session_log.log_exchange("t10", "tester", "/briefing", "briefing text")
+    assert _nothing_stored()
+
+
+def test_a_command_after_a_redacted_message_is_not_lost(monkeypatch):
+    """The model reads redact_message in place of the message when a guardrail
+    set one (SessionMessage.to_message), so the text must go there."""
+    from strands.types.session import SessionMessage
+
+    _live(monkeypatch, "t11")
+    session_log.log_exchange("t11", "tester", "/briefing", "briefing text")
+    repo = DatabaseSessionRepository()
+    blocked = SessionMessage.from_message({"role": "user", "content": [{"text": "blocked"}]}, 2)
+    blocked.redact_message = {"role": "user", "content": [{"text": "[redacted]"}]}
+    repo.create_message("t11", "default", blocked)
+
+    session_log.log_exchange("t11", "tester", "/search vendor", "1 match")
+    assert _messages("t11")[2].to_message()["content"] == [
+        {"text": "[redacted]"},
+        {"text": "/search vendor"},
+    ]

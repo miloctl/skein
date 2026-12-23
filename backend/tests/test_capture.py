@@ -207,3 +207,34 @@ def test_a_long_run_of_separators_does_not_hold_the_server(split):
     started = time.perf_counter()
     assert getattr(capture, split)("a" + ", " * 8000 + "x")[0] == ""
     assert time.perf_counter() - started < 0.5
+
+
+def test_a_question_typed_to_the_mock_agent_is_asked_by_the_person(client, fresh_db, monkeypatch):
+    """The gate decides on the agent. The words are the person's, so the
+    proposal and the notice that follows it must not name the agent. The write
+    runs off the event loop, which carries every open chat stream."""
+    import json
+    import threading
+
+    from app import config
+    from app.agents import mock_agent
+
+    threads: dict[str, int] = {}
+    real_gate, real_dispatch = mock_agent.gated_write, mock_agent.commands.dispatch
+
+    def gate(*args, **kwargs):
+        threads["gate"] = threading.get_ident()
+        return real_gate(*args, **kwargs)
+
+    def dispatch(*args, **kwargs):
+        threads["loop"] = threading.get_ident()
+        return real_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(config, "AGENT_REVIEW", True)
+    monkeypatch.setattr(mock_agent, "gated_write", gate)
+    monkeypatch.setattr(mock_agent.commands, "dispatch", dispatch)
+    client.post("/api/chat", json={"thread_id": "t", "message": "q: is staging up?"})
+    row = fresh_db.query_one("SELECT payload, proposed_by FROM pending_changes")
+    assert json.loads(row["payload"])["asked_by"] == "tester"
+    assert row["proposed_by"] == "agent"
+    assert threads["gate"] != threads["loop"]

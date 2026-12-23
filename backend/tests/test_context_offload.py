@@ -41,6 +41,16 @@ def test_offload_storage_scopes_by_session(fresh_db):
     assert _run(a.read("offloader/t1_0")) is None
 
 
+def test_an_offload_prefix_is_text_not_a_pattern(fresh_db):
+    """An underscore matches any character in LIKE, and tool use ids carry one."""
+    _session(session_store.DatabaseSessionRepository(), "s-like")
+    store = session_store.DbOffloadStorage("s-like")
+    for key in ("offloader/t_1", "offloader/tx1", "offloader/t%1"):
+        _run(store.write(key, b"x"))
+    assert _run(store.list("offloader/t_")) == ["offloader/t_1"]
+    assert _run(store.list("offloader/t%")) == ["offloader/t%1"]
+
+
 def test_offload_rows_die_with_their_session(fresh_db):
     repo = session_store.DatabaseSessionRepository()
     _session(repo, "s-gone")
@@ -95,6 +105,17 @@ def test_a_persona_allowlist_stays_literally_exact(fresh_db, tmp_path, monkeypat
 
     agent = team_agent.build_agent("t-lens", persona="lens")
     assert sorted(agent.tool_names) == ["ask_question", "save_note"]
+
+
+def test_a_preview_as_large_as_the_limit_does_not_stop_the_chat(fresh_db, monkeypatch):
+    """The plugin refuses this pair with a ValueError."""
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    monkeypatch.setattr(config, "OFFLOAD_RESULT_TOKENS", 500)
+    monkeypatch.setattr(config, "OFFLOAD_PREVIEW_TOKENS", 500)
+    monkeypatch.setattr(team_agent, "_model", lambda **_: _FakeModel())
+    agent = team_agent.build_agent("t-offload-pair", user="mira")
+    assert "retrieve_offloaded_content" in agent.tool_names
 
 
 def test_bulky_tool_results_shrink_at_persistence(fresh_db):

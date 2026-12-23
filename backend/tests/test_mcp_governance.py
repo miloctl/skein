@@ -18,6 +18,8 @@ from app import config
 from app.agents import identity
 from app.agents.mcp_tools import GovernedMCPTool, MCPToolMetadata
 from app.extensions.policy import (
+    PolicyDecision,
+    PolicyEffect,
     PolicyEngine,
     PolicySubject,
     reset_policy_engine,
@@ -279,3 +281,58 @@ def test_the_documented_env_entry_loads_its_tool():
     remote = _Remote()
     remote.tool_name = "lookup"
     assert mcp_tools._metadata(entry, remote) is not None
+
+
+def test_a_scoped_read_inside_a_tool_call_reaches_the_rest_of_the_turn():
+    """Strands runs each tool call in a COPIED context. A flag that the read
+    sets there is lost, and the next write takes private text to the team."""
+    import contextvars
+
+    viewer = identity.set_requester_viewer(scope.Viewer("ava", True))
+    try:
+        contextvars.copy_context().run(identity.note_scoped_read)
+        assert identity.read_scoped_this_turn()
+    finally:
+        identity.reset_requester_viewer(viewer)
+
+
+def test_a_failed_audit_insert_leaves_the_callers_transaction_usable(fresh_db, monkeypatch):
+    """An approval runs the remote call inside its own transaction. PostgreSQL
+    aborts that transaction on any failed statement, and the verdict is lost
+    after the remote write ran."""
+    from app import db
+    from app.agents import mcp_tools
+    from app.services import tool_audit
+
+    monkeypatch.setattr(tool_audit, "record_tool_execution", lambda **_: db.query("SELECT 1/0"))
+    with db.transaction():
+        mcp_tools._audit_mcp("scout", "lookup", "completed")
+        assert db.query_one("SELECT 1 AS alive")["alive"] == 1
+
+
+def test_a_stale_approval_runs_nothing(fresh_db):
+    """The approval names one fingerprint of the call and its policy facts."""
+    remote = _Remote()
+    tool = GovernedMCPTool(
+        remote,
+        MCPToolMetadata(
+            "1", "write", "low", "lookup.write", (), (), {}, 1, (), "required", "service"
+        ),
+        "lookup-server",
+    )
+
+    async def go():
+        return [
+            event
+            async for event in tool._stream(
+                {"toolUseId": "t1", "name": "lookup", "input": {}},
+                {},
+                PolicySubject("ava", strong=True),
+                "scout",
+                "the fingerprint of another call",
+                PolicyDecision(PolicyEffect.PERMIT),
+            )
+        ]
+
+    assert asyncio.run(go())[-1]["completionStatus"] == "approval_stale"
+    assert not remote.called

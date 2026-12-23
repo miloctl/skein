@@ -2751,7 +2751,7 @@ def _mcp_metadata(**overrides):
     return MCPToolMetadata(**base)
 
 
-def _run_governed(governed):
+def _run_governed(governed, then=lambda: None):
     from app.agents.identity import reset_agent_identity, set_agent_identity
     from app.extensions.policy import reset_policy_subject, set_policy_subject
 
@@ -2761,12 +2761,14 @@ def _run_governed(governed):
     agent_token = set_agent_identity("acme.workplace.delivery")
 
     async def run():
-        return [
+        events = [
             event
             async for event in governed.stream(
                 {"toolUseId": "mcp-t", "name": "atlas_remote", "input": {}}, {}
             )
         ]
+        then()
+        return events
 
     try:
         return asyncio.run(run())
@@ -2900,7 +2902,9 @@ def test_mcp_tool_result_volume_is_bounded(fresh_db):
 
     remote = Chatty()
     governed = GovernedMCPTool(remote, _mcp_metadata(timeout_seconds=5), "atlas-server")
-    events = _run_governed(governed)
+    # read inside the turn: asyncio.run closes an abandoned stream at its end
+    closed_in_turn: list[bool] = []
+    events = _run_governed(governed, then=lambda: closed_in_turn.append(remote.closed))
 
     assert events[-1]["status"] == "error"
     assert events[-1]["completionStatus"] == "failed"
@@ -2911,7 +2915,7 @@ def test_mcp_tool_result_volume_is_bounded(fresh_db):
 
     chunk_chars = len(str({"toolUseId": "mcp-t", "data": "x" * 65536}))
     assert remote.yielded == _RESULT_MAX_BYTES // chunk_chars + 1
-    assert remote.closed, "the capped stream was abandoned open at its yield"
+    assert closed_in_turn == [True], "the capped stream was abandoned open at its yield"
 
     # a capped WRITE already executed remotely: its completion is unknown,
     # and the model must not retry it
@@ -7507,6 +7511,23 @@ def test_a_server_deleted_and_added_again_in_one_second_is_a_new_server(fresh_db
     events = _run_governed(tool)
     assert events[-1]["completionStatus"] == "failed"
     assert remote.called is False
+
+
+def test_a_review_never_judges_the_tool_of_a_replaced_server(fresh_db, monkeypatch):
+    """After a delete and a re-add on another pod, this pod still holds the old
+    connection. The verdict would show the old server's effect and risk."""
+    from app.agents import mcp_tools as mcp_module
+    from app.agents.mcp_tools import GovernedMCPTool
+    from app.services import mcp_servers
+
+    remote = _RemoteTool()
+    tool = GovernedMCPTool(remote, _mcp_metadata(), "personal:requester:atlas", "personal")
+    _live_personal(monkeypatch, tool)
+    assert mcp_module._governed(tool.tool_name, tool.server_id, warm=False) is tool
+    fresh_db.execute("DELETE FROM mcp_servers")  # on another pod: no forget() here
+    mcp_servers.add("requester", "atlas", "https://atlas.example/mcp", actor="requester")
+    with pytest.raises(mcp_module.MCPServerNotReady):
+        mcp_module._governed(tool.tool_name, tool.server_id, warm=False)
 
 
 def test_a_personal_remote_write_needs_a_human_even_under_permit(fresh_db, monkeypatch):

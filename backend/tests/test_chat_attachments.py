@@ -604,3 +604,47 @@ def test_an_upload_with_no_file_name_gets_a_plain_refusal(client):
     r = client.post("/api/files", files={"file": ("", b"bytes", "text/plain")})
     assert r.status_code == 422
     assert r.json()["detail"] == "The upload has no file name. Attach a file with a name."
+
+
+def _replayed(role: str, text: str, owner: str = "tester") -> str:
+    """A stored message the way the next turn of its chat reads it."""
+    from app.agents.session_store import _with_attached_text
+
+    payload = {"message": {"role": role, "content": [{"text": text}]}}
+    return _with_attached_text(payload, owner)["message"]["content"][0]["text"]
+
+
+def test_only_the_persons_own_message_brings_a_file_back(client):
+    """A model can repeat the pointer. Filled in there, the text of the file
+    becomes something the assistant said."""
+    from app.agents.session_store import file_pointer
+
+    aid = _upload(client, "notes.md", b"the roof leaks")
+    pointer = file_pointer(aid, "notes.md")["text"]
+    assert "the roof leaks" in _replayed("user", pointer)
+    assert _replayed("assistant", pointer) == pointer
+
+
+def test_a_file_that_cannot_be_read_does_not_stop_the_chat(client):
+    """Every later turn of the chat replays this message. A deleted file keeps
+    its name and loses its number: the agent has nothing left to open."""
+    from app.agents.session_store import file_pointer
+
+    aid = _upload(client, "notes.md", b"the roof leaks")
+    pointer = file_pointer(aid, "notes.md")["text"]
+    path = Path(db.query_one("SELECT path FROM artifacts WHERE id = ?", (aid,))["path"])
+    path.unlink()
+    assert _replayed("user", pointer) == pointer
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+    assert _replayed("user", pointer) == "[attached file: notes.md]"
+
+
+def test_a_message_that_quotes_our_file_tag_is_stored_whole():
+    """Only the block that Skein wrote ends with the note. A person can paste
+    the first line of one."""
+    from app.agents.session_store import _stored_block, attached_file_block
+
+    pasted = '<attached-file id="7" name="a.md">\nWhy does this tag show in my export?'
+    assert _stored_block({"text": pasted}) is None
+    ours = attached_file_block(7, "a.md", b"text")
+    assert _stored_block(ours) == {"text": "[attached file #7: a.md]"}
