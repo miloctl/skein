@@ -1,9 +1,8 @@
 """Shared review gate for ALL mutating agent tools, now authority-aware.
 
 Per (agent, entity) the authority matrix grants: autonomous (direct write),
-notify (direct write + team notification), review (proposal when
-SKEIN_AGENT_REVIEW=1, direct otherwise - the pre-matrix behavior), or
-forbidden (always refused). An expired elevated grant always returns to review.
+notify (direct write + team notification), review (proposal, or a direct write
+when SKEIN_AGENT_REVIEW=0), or forbidden (always refused). An expired elevated grant always returns to review.
 Default is review - agents earn autonomy through approved proposals, they don't
 start with it.
 
