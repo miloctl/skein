@@ -300,6 +300,22 @@ def test_a_comment_passes_the_policy_of_the_record_it_is_on(client):
     assert [row["body"] for row in rows] == ["on garden"]
 
 
+def test_a_workplace_rule_hides_a_comment_on_a_record_you_cannot_read(client):
+    """The rule cannot judge a parent that this person cannot read, so the
+    comment stays out and the page still answers."""
+    from app.services import comments, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    mine = work.create_task("mine", actor="ava", visibility="private")["id"]
+    theirs = work.create_task("theirs", actor="bo", visibility="private")["id"]
+    for body in ("kept", "moved"):
+        comments.add_comment(body, task_id=mine, actor="ava")
+    # Direct SQL, because no writer creates a comment on a hidden record now.
+    db.execute("UPDATE comments SET task_id = ? WHERE body = 'moved'", (theirs,))
+    assert [r["label"] for r in my_data.list_private("comments", "ava", _policy("ava"))] == ["kept"]
+
+
 def test_a_private_record_stays_yours_when_you_leave_the_crew_above_it(client):
     """The hidden parent hid the person's own private rows too: the count said
     1, the list was empty, and nothing showed the id to delete it by."""
