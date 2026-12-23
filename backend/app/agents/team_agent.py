@@ -511,12 +511,13 @@ def _planner_tools(allowlist: list[str] | None) -> list:
 
 
 class _PlainSummaries(SummarizingConversationManager):
-    """The SDK summarizer with two changes. It returns the summary as a USER
-    message with every block the model sent, and Anthropic and Bedrock refuse
-    a reasoning block there - the summary is stored in the session, so every
-    later turn of that chat fails. And it summarizes with the chat's own
-    model, so a reasoning level would pay for reasoning nobody reads:
-    `summary_model` builds the model without the level."""
+    """The SDK summarizer with three changes. The SDK summarizes with the
+    chat's own model, so a reasoning level would pay for reasoning nobody
+    reads: `summary_model` builds the model without the level. The SDK leaves
+    the tokens of a summary out of the turn: this class counts them. The SDK
+    restores a stored summary as it is, and one that an older release wrote
+    can hold a reasoning block, which Anthropic and Bedrock refuse in a user
+    message."""
 
     def __init__(self, summary_model=None, **kwargs):
         super().__init__(**kwargs)
@@ -565,10 +566,7 @@ class _PlainSummaries(SummarizingConversationManager):
             for usage in spent:
                 with contextlib.suppress(Exception):
                     agent.event_loop_metrics.update_usage(usage)
-        content = [b for b in summary["content"] if "reasoningContent" not in b]
-        if not content:
-            raise RuntimeError("the summary carried reasoning only")
-        return {**summary, "content": content}
+        return summary
 
     def restore_from_session(self, state):
         # a stored summary replays on every turn, and one an older release
