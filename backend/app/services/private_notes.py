@@ -339,12 +339,15 @@ def one_on_one_brief(
 
 # A bare '-' separates only between spaces, so mary-jane stays one name.
 #
-# fb: in the first five words: a command, a mention, a bullet, a record label or
-# an invisible mark from a paste can come before it. Chat, the session bridge,
-# ingest and capture must ask this ONE predicate: a narrower one files private
-# text for the team, and the capture route skips policy here.
-FB_GUARD = re.compile(r"^\s*(?:\S+\s+){0,4}\S*\bfb:", re.I)
-_FB = re.compile(r"^\s*fb:\s*(?P<person>.+?)\s*(?:\u2014|:|\s-\s)\s*(?P<body>.+)$", re.I | re.S)
+# fb: in the first five words: a command, a label or an invisible mark from a
+# paste can come before it. Chat, the session bridge, ingest and capture must ask
+# this ONE predicate: a narrower one files private text for the team, and the
+# capture route skips policy here. Not \b, which is ASCII only in JavaScript: the
+# capture preview then says "private" for a line that this files for the team.
+FB_GUARD = re.compile(r"^\s*(?:\S+\s+){0,4}(?:\S*[^\sA-Za-z0-9_])?fb:", re.I)
+_FB = re.compile(
+    r"^[\s\ufeff]*fb:\s*(?P<person>.+?)\s*(?:\u2014|:|\s-\s)\s*(?P<body>.+)$", re.I | re.S
+)
 
 
 def parse_feedback(text: str) -> tuple[str, str]:

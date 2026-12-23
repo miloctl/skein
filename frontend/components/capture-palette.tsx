@@ -55,7 +55,7 @@ function readyToCapture(text: string): boolean {
 }
 
 // services/private_notes.py FB_GUARD (backend/tests/test_frontend_mirrors.py).
-const FB_GUARD = /^\s*(?:\S+\s+){0,4}\S*\bfb:/i;
+const FB_GUARD = /^\s*(?:\S+\s+){0,4}(?:\S*[^\sA-Za-z0-9_])?fb:/i;
 
 function previewKind(text: string): string {
   const lines = text.split("\n");

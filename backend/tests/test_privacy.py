@@ -107,14 +107,27 @@ def test_fb_capture_routes_private_and_requires_strong_identity(client, fresh_db
     r = client.post("/api/capture", json={"text": f"fb: dana - {CANARY} two"}, headers=headers)
     assert r.status_code == 200
     assert r.json()["kind"] == "feedback"
+    # The preview calls a pasted line with the invisible mark private too.
+    r = client.post("/api/capture", json={"text": f"\ufefffb: dana - {CANARY}"}, headers=headers)
+    assert r.json()["kind"] == "feedback"
     assert fresh_db.query("SELECT * FROM notes") == []
 
 
 def test_a_labelled_fb_line_is_refused_and_not_filed_for_the_team(client, fresh_db):
     """capture_body removes the label, so the private line became a team note."""
     headers = _write_private(client, fresh_db)
-    # \ufeff is the invisible mark that a paste can carry.
-    for prefix in ("note: ", "todo: ", "- ", "1. ", "blocked ", "\ufeff", "note: \ufeff", "("):
+    # \ufeff is the invisible mark that a paste can carry. The last one is a
+    # word with no space after it, as Chinese is written.
+    for prefix in (
+        "note: ",
+        "todo: ",
+        "- ",
+        "1. ",
+        "blocked ",
+        "note: \ufeff",
+        "(",
+        "\u4f1a\u8bae",
+    ):
         text = f"{prefix}fb: dana - {CANARY}"
         r = client.post("/api/capture", json={"text": text}, headers=headers)
         assert r.status_code == 400
