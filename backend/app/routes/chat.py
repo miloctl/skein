@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1337,7 +1338,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             yield _sse({"type": "text", "text": text})
             yield _sse({"type": "done"})
 
-        return StreamingResponse(refusal_stream(), media_type="text/event-stream")
+        return _event_stream(refusal_stream())
 
     if stripped.lower().split(maxsplit=1)[:1] == ["/as"]:
         parts = stripped.split(maxsplit=2)
@@ -1531,7 +1532,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         # path built to never need one. The refusal streams above (a usage
         # string, a slug clash, an fb: guard) are untitled for the same
         # reason - they log the message and run nothing.
-        return StreamingResponse(command_stream(), media_type="text/event-stream")
+        return _event_stream(command_stream())
 
     if flock_def:
         # Charged HERE, and on the `chat` bucket rather than a bucket of its
@@ -1558,7 +1559,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         # the turn guard is skipped on purpose: it re-prompts ONE agent to file
         # what a filing-shaped message asked for, and a flock turn has N heads
         # and no write path of its own (docs/FLOCKS.md)
-        return StreamingResponse(
+        return _event_stream(
             _flock_stream(
                 flock_def,
                 ui_thread,
@@ -1570,7 +1571,6 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                 subject,
                 team_model,
             ),
-            media_type="text/event-stream",
         )
     thread_id = ui_thread
     if persona:
@@ -1678,7 +1678,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             yield _sse({"type": "error", "message": message})
             yield _sse({"type": "done"})
 
-        return StreamingResponse(error_stream(), media_type="text/event-stream")
+        return _event_stream(error_stream())
 
     async def stream():
         try:
@@ -1932,17 +1932,25 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             with contextlib.suppress(Exception):
                 chat_threads.finish_model_turn(thread_id, turn_key)
 
-    # X-Accel-Buffering: an nginx-style edge buffers text/event-stream unless
-    # told not to, and delivers the whole reply at once when the turn ends
-    # background: a client that leaves while the agent is built never starts
-    # the generator, so no finally in it runs. Starlette still runs this after
-    # the disconnect, and a lock left held answered every resend with a 503
-    # until its lease ran out.
-    return StreamingResponse(
+    # When a client leaves while the agent is built, the generator never starts,
+    # and no finally in it runs. A lock that stays held answers every resend
+    # with a 503 until its lease ends.
+    return _event_stream(
         stream(),
+        background=BackgroundTask(chat_threads.finish_model_turn, thread_id, turn_key),
+    )
+
+
+def _event_stream(
+    frames: AsyncIterator[str], background: BackgroundTask | None = None
+) -> StreamingResponse:
+    # X-Accel-Buffering: without it, an nginx-style edge holds the whole reply
+    # back until the turn ends.
+    return StreamingResponse(
+        frames,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        background=BackgroundTask(chat_threads.finish_model_turn, thread_id, turn_key),
+        background=background,
     )
 
 
@@ -1966,7 +1974,7 @@ def _feedback_refusal() -> StreamingResponse:
         yield _sse({"type": "text", "text": wording.private_feedback_agent_refusal()})
         yield _sse({"type": "done"})
 
-    return StreamingResponse(fb_stream(), media_type="text/event-stream")
+    return _event_stream(fb_stream())
 
 
 def _sse(payload: dict) -> str:
