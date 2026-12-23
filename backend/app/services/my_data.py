@@ -150,20 +150,18 @@ _LINKS = {
 }
 
 
-def _without_hidden_links(rows: list[dict], viewer: scope.Viewer) -> list[dict]:
+def _without_hidden_links(rows: list[dict], policy: ProjectionPolicy) -> list[dict]:
     for column, target in _LINKS.items():
         ids = sorted({row[column] for row in rows if row.get(column)})
         if not ids:
             continue
-        frag, params = scope.visible_filter(viewer, target)
+        frag, params = scope.visible_filter(policy.viewer, target)
         marks = ",".join("?" * len(ids))
-        readable = {
-            row["id"]
-            for row in db.query(
-                f"SELECT id FROM {target} WHERE id IN ({marks}) AND {frag}",  # noqa: S608 - names from _LINKS
-                (*ids, *params),
-            )
-        }
+        linked = db.query(
+            f"SELECT id FROM {target} WHERE id IN ({marks}) AND {frag}",  # noqa: S608 - names from _LINKS
+            (*ids, *params),
+        )
+        readable = {row["id"] for row in _permitted(target, linked, policy)}
         for row in rows:
             if row.get(column) and row[column] not in readable:
                 row[column] = None
@@ -242,7 +240,7 @@ def export(person: str, policy: ProjectionPolicy) -> dict:
         records[table] = (
             work.redact_task_relationships(rows, policy.viewer, policy.permits)
             if table == "tasks"
-            else _without_hidden_links(rows, policy.viewer)
+            else _without_hidden_links(rows, policy)
         )
     for row in records["artifacts"]:
         # A server path maps the data volume.

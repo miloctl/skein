@@ -300,6 +300,31 @@ def test_a_comment_passes_the_policy_of_the_record_it_is_on(client):
     assert [row["body"] for row in rows] == ["on garden"]
 
 
+def test_the_export_does_not_name_a_project_that_a_workplace_rule_denies(client):
+    """The person can read the project, and the rule judges the project alone."""
+    ava = _strong(client, "ava")
+    for name in ("Atlas", "Garden"):
+        client.post("/api/engagements", json={"name": name}, headers=ava)
+        client.post(
+            "/api/milestones",
+            json={"title": f"in {name}", "project": name, "visibility": "private"},
+            headers=ava,
+        )
+    atlas = db.query_row("SELECT id FROM engagements WHERE name = 'Atlas'")["id"]
+    garden = db.query_row("SELECT id FROM engagements WHERE name = 'Garden'")["id"]
+
+    class _DenyAtlas(_DenyRegulated):
+        def permits(self, entity, entity_id, attributes):
+            return (entity, entity_id) != ("engagement", atlas)
+
+    policy = _DenyAtlas(None, None, "skein.rest.get.my-data", "rest", scope.Viewer("ava", True))
+    rows = my_data.export("ava", policy)["records"]["milestones"]
+    assert [(r["title"], r["engagement_id"], r["project"]) for r in rows] == [
+        ("in Atlas", None, ""),
+        ("in Garden", garden, "Garden"),
+    ]
+
+
 def test_a_workplace_rule_hides_a_comment_on_a_record_you_cannot_read(client):
     """The rule cannot judge a parent that this person cannot read, so the
     comment stays out and the page still answers."""
