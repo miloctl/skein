@@ -17,9 +17,8 @@ a heuristic.
 from .. import config
 from ..services import capture
 
-# What the agent is told when the re-prompt is on. Framed as a question about
-# intent, not an instruction to write: the user may have been talking ABOUT a
-# task rather than asking for one, and the model is better placed to know.
+# A question about intent, never an instruction to write: the person can have
+# talked ABOUT a task.
 OBJECTION = (
     "The message you just answered starts with a capture prefix, and this turn"
     " wrote nothing. If the user asked you to file something, file it now with"
@@ -64,27 +63,18 @@ def unnotified(
 
     people, agents = mentions.names_in(message, actor=actor)
     skip = invoked.lower()
-    # A specialist the turn CONSULTED already answered in this chat, which is
-    # the most direct delivery there is. Reporting it unreached would tell the
-    # reader nothing arrived while its answer sits above the receipt.
+    # a specialist that the turn consulted has answered above this receipt
     spoke = {s.lower() for s in consulted}
     named = [n for n in [*people, *agents] if n.lower() != skip and n.lower() not in spoke]
     if not named:
         return None
-    # capped: uncapped, a pasted standup with twenty handles writes a receipt
-    # longer than the answer, into the SSE frame and the saved transcript both
+    # capped, or a pasted standup with twenty names is longer than the answer
     shown = ", ".join(named[:3])
     rest = len(named) - 3
-    # A filed row reaches an agent as well as a person (services/mentions.py::
-    # scan notifies agents on purpose, and tools/portfolio.py::my_agent_inbox
-    # reads them), so the capture prefix is not wrong for a specialist - it is
-    # incomplete. Without this line, "ask @growth-mentor about tomorrow" is
-    # answered with instructions for filing a task, which is not what the
-    # reader asked for.
     detail = "This turn filed nothing, so there is nothing to open."
     detail += " To reach them, start the message with a capture prefix such as `todo:`."
-    # last, and "instead": placed before the sentence above, its "them" bound
-    # to the specialist rather than to the names the receipt is about
+    # Last, and "instead": before the sentence above, its "them" would mean the
+    # specialist.
     if any(a.lower() != skip and a.lower() not in spoke for a in agents):
         detail += " To ask a specialist instead, start the message with `@` and its name."
     return {
@@ -110,9 +100,9 @@ def unfiled(message: str, wrote: bool) -> dict | None:
     return {
         "kind": "nothing",
         "entity": kind,
-        # names the action, never the key: this reaches the reader through
-        # chat's markdown renderer, which does not pass components/shortcut.tsx,
-        # so a ⌘K token here ships raw and is the wrong key on most keyboards
+        # The action, never the key: chat renders this as markdown, without
+        # components/shortcut.tsx, so a key shows raw and is wrong on most
+        # keyboards.
         "detail": f"To file it as a {kind}, use quick capture with the same text.",
         "ref": 0,
     }

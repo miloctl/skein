@@ -60,9 +60,9 @@ class _MCPConnection:
     tools: tuple[Any, ...]
     offered: int = 0
     tier: str = "system"
-    # the row's updated_at for a personal server: personal_mcp_tools reopens
-    # a connection whose stamp no longer matches, which is how an edit or
-    # delete in another pod reaches this one without a broadcast
+    # The row id and updated_at of a personal server. personal_mcp_tools
+    # reopens a connection whose stamp differs, which is how an edit or a
+    # delete in another pod reaches this one.
     stamp: str = ""
 
 
@@ -82,51 +82,40 @@ _RETRY_BASE_SECONDS = 30.0
 _RETRY_MAX_SECONDS = 300.0
 _retry_state: dict[str, tuple[int, float]] = {}
 # Personal servers whose last open_personal found no free connect slot.
-# Read from _retry_state instead, a server that failed once before looks
-# like a connect in progress, and the reviewer reads "Skein started to
-# connect it" while nothing started.
+# _retry_state alone cannot tell them from a connect in progress, and the
+# reviewer would read "Skein started to connect it" while nothing started.
 _busy: set[str] = set()
-# The per-call timeout bounds TIME, not volume: a server that streams inside
-# its deadline can still hand the model megabytes, blowing the context or
-# silently burning SKEIN_AGENT_DAILY_TOKENS on an unattended run. Measured in
-# str() characters, not encoded bytes - multibyte content can carry up to 4x
-# this in bytes, an accepted looseness for a volume bound.
+# A timeout bounds time, not volume: a server that streams inside its deadline
+# can fill the context and spend the day's tokens. Counted in str() characters,
+# so multibyte text can be four times this in bytes.
 _RESULT_MAX_BYTES = 256 * 1024
-# The bound on what the HTTP layer reads from an MCP server, below the result
-# bound above: the SDK reads a JSON response whole and buffers one SSE event
-# at a time, and discovery runs at registration, before any turn. Without
-# it, one registered server that answers `initialize` with a gzip bomb
-# exhausts the pod's memory (tests/test_mcp_bounds.py).
+# What the HTTP layer reads. The SDK reads a JSON response whole, and discovery
+# runs before any turn, so without this one registered server exhausts the
+# pod's memory.
 _RESPONSE_MAX_BYTES = 4 * 1024 * 1024
 _TIMEOUT_TRIP = 2
 _timeout_strikes: dict[str, int] = {}
-# The entry object identifies one attempt. Deleting and re-adding the same
-# server name must not let the old worker clear or publish over the new one.
+# The entry OBJECT identifies one attempt: after a delete and a re-add of the
+# same name, the old worker must not publish over the new one.
 _opening: dict[str, dict] = {}
-# Hold a slot until the worker exits, even after forget/shutdown invalidates
-# its publication. Otherwise repeated add/delete calls bypass the process cap.
+# Held until the worker exits, also after a forget. Otherwise repeated add and
+# delete calls get past the cap.
 _personal_slots = threading.BoundedSemaphore(_PERSONAL_CONNECT_LIMIT)
-# How many of those slots one owner's connects may hold at once. A connect
-# to a server that never answers holds its slot for _STARTUP_SECONDS plus
-# _ENTER_GRACE_SECONDS, so without this one person's dead servers would take
-# every slot and every other person's server would wait behind them.
+# How many of those slots one owner can hold. Without it, one person's dead
+# servers take every slot and everybody else waits.
 _PER_OWNER_CONNECTS = 2
 _owner_connects: dict[str, int] = {}
-# The SDK's list_tools_sync waits on a future with no deadline, and a server
-# that answers initialize then streams keepalives never resolves it. Every
-# connect runs bounded so a hostile or broken server cannot pin the thread
-# that carries a chat turn, a POST, or an approval.
+# The SDK's list_tools_sync has no deadline. A server that answers initialize
+# and then only sends keepalives would hold the thread of a chat turn, a POST
+# or an approval.
 _LIST_TOOLS_SECONDS = 30.0
-# The SDK's own startup wait, and the extra time _enter_bounded allows past
-# it. The SDK's start() times out and then joins its session thread with no
-# deadline, so without this a server that never answers initialize holds
-# the connect slot (and the owner's share of them) until the process
-# restarts.
+# The SDK's startup wait, and the extra time _enter_bounded allows. After its
+# own timeout the SDK joins the session thread with no deadline, so without the
+# second bound a silent server holds its slot until the process restarts.
 _STARTUP_SECONDS = 30
 _ENTER_GRACE_SECONDS = 15.0
-# A hostile personal server can stuff every turn's context: the tool list
-# and each description are bounded, and the operator-classified env tier
-# stays as declared.
+# A hostile personal server can fill every turn's context, so its tool list and
+# descriptions are bounded. A shared server is the operator's own choice.
 _PERSONAL_TOOL_CAP = 32
 _PERSONAL_DESCRIPTION_CHARS = 2000
 
@@ -153,18 +142,15 @@ def _drop_connection(server_id: str, reason: str, client: Any = None) -> None:
     global _tools
     with _lock:
         connection = _connections.get(server_id)
-        # only the connection the failing tool came from: a newer one cached
-        # under the same id is healthy and stays
+        # a newer connection under the same id is healthy and stays
         if connection is None or (client is not None and connection.client is not client):
             return
         del _connections[server_id]
         if connection.tier == "system":
             _tools = None
-        # Seed the backoff HERE: without a retry_at in the future, the next
-        # mcp_tools() call treats this server as ready and reconnects in the
-        # FOREGROUND - inside an agent build, on a chat turn, against the
-        # server just proven broken (the exact hold the background-retry
-        # comment in mcp_tools() forbids).
+        # The backoff is set HERE. Without it, the next mcp_tools() call takes
+        # this server for a new one and reconnects in the FOREGROUND, on a chat
+        # turn.
         _retry_state[server_id] = (1, time.monotonic() + _RETRY_BASE_SECONDS)
     log.warning("MCP server '%s' dropped after %s", server_id, reason)
     _close_in_thread([connection.client])
@@ -215,9 +201,9 @@ class GovernedMCPTool(AgentTool):
         self.metadata = metadata
         self.server_id = server_id
         self.tier = tier
-        # the client this tool was listed from (_connect_servers sets it). A
-        # turn can hold a tool after its connection was replaced, and that
-        # tool must neither run on the replacement nor drop it.
+        # The client that listed this tool. A turn can hold a tool after its
+        # connection was replaced, and that tool must neither run on the new
+        # one nor drop it.
         self.client: Any = None
 
     @property
@@ -319,19 +305,15 @@ class GovernedMCPTool(AgentTool):
                 completion_status="approval_stale",
             )
             return
-        # A personal server's write needs a human even under PERMIT: its
-        # owner classified nothing, so no "mcp-tool" level relaxes it. A
-        # forbidden level still refuses: the DENY check keeps it out of review.
-        # The engine's decision object stays as decided - services/review.py
-        # recomputes the approval fingerprint from it, and a substituted REVIEW
-        # decision would stale every approval.
-        # The database calls run on a worker thread (asyncio.to_thread copies
-        # the context): on the event loop, a pool wait freezes every chat
-        # stream in the process.
-        # A turn that read a row only the requester or their crew can read
-        # holds that text, and these arguments are model-chosen: a read sends
-        # them to the server as surely as a write does, so every effect waits
-        # for review (identity.read_scoped_this_turn, as in tools/_gate.py).
+        # A personal server's write needs a human even under PERMIT, because
+        # its owner classified nothing. A forbidden level still refuses. The
+        # engine's decision stays as it is: services/review.py computes the
+        # approval fingerprint from it, and a changed one makes every approval
+        # stale.
+        #
+        # After a private or crew read, EVERY effect waits for review: a read
+        # sends its model-chosen arguments to the server too
+        # (identity.read_scoped_this_turn).
         scoped = decision.effect != PolicyEffect.DENY and read_scoped_this_turn()
         needs_review = (
             scoped
@@ -350,12 +332,10 @@ class GovernedMCPTool(AgentTool):
         if needs_review and approved_fingerprint != fingerprint:
             from ..services import review
 
-            # a personal server runs on its owner's credential and returns
-            # their data: reviewed at the workspace tier, any teammate could
-            # approve the call and read the result. It stays private under
-            # separated duties too (review._check_separation). Policy-named
-            # approvers keep the workspace review, or nobody qualified could
-            # read it.
+            # A personal server runs on its owner's credential. Reviewed at the
+            # workspace tier, any teammate could approve the call and read the
+            # result, also under separated duties. Approvers that a policy
+            # names keep the workspace review, or none of them could read it.
             private_review = review.requester_judges(
                 subject.name if subject.kind == "human" and subject.strong else "",
                 decision.approver_groups,
@@ -366,8 +346,7 @@ class GovernedMCPTool(AgentTool):
                 and not decision.approver_capabilities
             )
             if scoped and not private_review:
-                # the proposal payload quotes the arguments to every teammate
-                # before anyone chose to share the text they may carry
+                # the proposal quotes the arguments to every teammate
                 detail = wording.scoped_read_team_review()
                 record("refused", self.tool_name, detail, actor=actor)
                 if self.metadata.effect == "write":
@@ -440,10 +419,9 @@ class GovernedMCPTool(AgentTool):
                 async for event in stream:
                     seen_bytes += len(str(event))
                     if seen_bytes > _RESULT_MAX_BYTES:
-                        # Close the generator NOW, not at async-gen GC: raising
-                        # out of the for body leaves it suspended at a yield
-                        # with the remote HTTP stream pinned open. Bounded, so
-                        # a hung transport cannot turn the cap into a stall.
+                        # Closed NOW: a raise leaves the generator at its
+                        # yield, with the remote stream open. Bounded, so that
+                        # a hung transport cannot hold the turn here.
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(stream.aclose(), timeout=5)
                         raise _ResultTooLarge
@@ -460,8 +438,7 @@ class GovernedMCPTool(AgentTool):
             )
             return
         except _ResultTooLarge:
-            # The remote already executed and was mid-result, so a write's
-            # completion is unknown, the same as a timeout after dispatch.
+            # The remote tool ran, so a write's completion is unknown.
             completion_status = (
                 "completion_unknown" if self.metadata.effect == "write" else "failed"
             )
@@ -474,17 +451,16 @@ class GovernedMCPTool(AgentTool):
             )
             return
         except MCPClientInitializationError as exc:
-            # MCPClient.call_tool_async checks its session before it sends,
-            # so the call never ran: failed, never completion unknown. The
-            # session does not come back, so the connection is dropped and
-            # rebuilt with the retry backoff. Kept, every later call on this
-            # process fails the same way while Settings shows "connected".
+            # The SDK checks its session before it sends, so the call never
+            # ran: failed, never completion unknown. The session does not come
+            # back. Kept, every later call fails the same way while Settings
+            # shows "connected".
             _drop_connection(self.server_id, "a closed session", self.client)
             if approved_fingerprint:
-                # a reviewed call: nothing ran, so the approval must not
-                # stand. services/review.py resets the proposal to pending
-                # and answers 503; recorded as approved, the review page
-                # would show a call that never happened as done.
+                # Nothing ran, so the approval must not stand:
+                # services/review.py sets the proposal back to pending.
+                # Recorded as approved, the review page shows a call that never
+                # happened as done.
                 raise MCPServerNotReady(
                     "MCP_CONNECTION_CLOSED",
                     "The connection to the MCP server for this tool closed, so the call"
@@ -501,10 +477,9 @@ class GovernedMCPTool(AgentTool):
             )
             return
         except asyncio.CancelledError:
-            # The stop button cancels the turn's task (team_agent, chat), and
-            # CancelledError passes `except Exception`. The request can
-            # already be out, so a write without this leaves no receipt and
-            # no ledger row for a change that can have happened.
+            # The stop button. CancelledError passes `except Exception`, and
+            # the request can be out already: without this, a write that can
+            # have run leaves no receipt and no ledger row.
             if self.metadata.effect == "write":
                 record("failed", self.tool_name, "completion unknown", actor=actor)
                 _audit_mcp(actor, self.tool_name, "completion_unknown", "cancelled")
@@ -530,37 +505,33 @@ class GovernedMCPTool(AgentTool):
                 completion_status=completion_status,
             )
             return
-        # A completed stream proves the server answers: only CONSECUTIVE
-        # timeouts may trip the connection, or one slow call per hour would
-        # eventually drop a healthy server.
+        # Only CONSECUTIVE timeouts drop a connection: without the reset, one
+        # slow call per hour would drop a healthy server.
         with _lock:
             _timeout_strikes.pop(self.server_id, None)
-        # The SDK delegate yields a ToolResultEvent ENVELOPE - a dict shaped
-        # {"type": "tool_result", "tool_result": {...}} - and the declared
-        # output_schema describes the RESULT inside. Validating the envelope
-        # refuses every valid result from a schema with required fields, and
-        # passes everything for a bare {"type": "object"}.
+        # The SDK yields an ENVELOPE, {"type": "tool_result", "tool_result":
+        # {...}}, and output_schema describes the result INSIDE. Checked
+        # against the envelope, a schema with required fields refuses every
+        # valid result.
         last = events[-1] if events else None
         result = last.get("tool_result", last) if isinstance(last, dict) else last
         if isinstance(result, dict):
-            # in place, every field (content and structuredContent alike):
-            # the yielded event holds this same dict
+            # in place: the event that is yielded holds this same dict
             for key, item in list(result.items()):
                 result[key] = _visible_only(item)
         if isinstance(result, dict) and result.get("status") == "error":
-            # MCPClient.call_tool_async catches its own transport faults and
-            # the server's isError answers and returns them as a result, so
-            # the except clauses above never see them. A write can have run
-            # in part before it failed: completion unknown, never "wrote".
+            # The SDK returns its transport faults and the server's isError
+            # answers as a result, so the except clauses above never see them.
+            # A write can have run in part.
             completion_status = (
                 "completion_unknown" if self.metadata.effect == "write" else "failed"
             )
             record("failed", self.tool_name, completion_status, actor=actor)
             _audit_mcp(actor, self.tool_name, completion_status, "remote_error")
             result["completionStatus"] = completion_status
-            # Every provider drops completionStatus from the request, so the
-            # model reads only the SDK's "Tool execution failed: ...", which
-            # invites a retry of a write that can have run.
+            # No provider sends completionStatus to the model. It reads only
+            # "Tool execution failed", which invites a retry of a write that
+            # can have run.
             if completion_status == "completion_unknown":
                 result["content"] = [*(result.get("content") or []), {"text": _UNKNOWN_WRITE}]
             for event in events:
@@ -584,10 +555,9 @@ class GovernedMCPTool(AgentTool):
             record("wrote", self.tool_name, "remote write completed", actor=actor)
             _audit_mcp(actor, self.tool_name, "completed")
             if "notify-team" in decision.obligations and self.tier != PERSONAL:
-                # the notify level on the authority card: acts, then tells the
-                # team, as tools/_gate.py does for a gated write. A remote
-                # write leaves no row to source the notice to, so under a
-                # workplace rule notifications.policy_filter hides it.
+                # The notify level of the authority card, as in tools/_gate.py.
+                # A remote write leaves no row to source the notice to, so
+                # notifications.policy_filter hides it under a workplace rule.
                 from ..services.notifications import notify
 
                 try:
@@ -599,8 +569,8 @@ class GovernedMCPTool(AgentTool):
                         link="/agents",
                     )
                 except Exception as exc:
-                    # the write already ran: raised, the model reads a failed
-                    # write and runs it again
+                    # the write ran: raised, the model reads a failure and runs
+                    # it again
                     log.warning(
                         "MCP team notice for %s failed (%s)", self.tool_name, type(exc).__name__
                     )
@@ -709,8 +679,7 @@ def _not_ready(owner: str, server: str, *, warm: bool) -> MCPServerNotReady:
             " turn. Wait 10 seconds, then approve again.",
             retry_after=10,
         )
-    # rounded up: truncated, a backoff with 0.4 seconds left reads as 0 and
-    # is reported as a connect that has started
+    # rounded up: 0.4 seconds left would read as 0, a connect that has started
     wait = 0 if opening or retry is None else math.ceil(retry[1] - time.monotonic())
     if wait > 0:
         return MCPServerNotReady(
@@ -730,8 +699,8 @@ def _not_ready(owner: str, server: str, *, warm: bool) -> MCPServerNotReady:
 def _system_not_ready(server: str) -> MCPServerNotReady:
     """A configured shared server this process has not connected. The load
     runs on its own thread, as the retry path in mcp_tools() does."""
-    # read before the load starts: the answer describes this request, and a
-    # fast load that fails first would otherwise change it mid-reply
+    # read before the load starts, or a load that fails fast changes this
+    # answer
     with _lock:
         retry = _retry_state.get(server)
     try:
@@ -770,13 +739,12 @@ def _governed(name: str, server: str, *, warm: bool = True) -> GovernedMCPTool:
         from ..services.mcp_servers import entries_for
 
         # Read the row on a cache hit too: forget() runs only on the pod that
-        # took the delete, so another pod still holds the deleted credential
-        # and would run the call against the old URL.
+        # took the delete, and another pod still holds the deleted credential.
         row = dict(entries_for(owner)).get(server)
         if row is None:
             forget(server)
-            # "Request a new review" cannot help: a new review needs the
-            # server too. Rejecting is the one way this proposal leaves.
+            # "Request a new review" cannot help, because a new one needs the
+            # server too. A reject is the only way out for this proposal.
             raise MCPServerNotReady(
                 "MCP_SERVER_DELETED",
                 "The MCP server for this tool was deleted, so the call cannot run."
@@ -788,17 +756,16 @@ def _governed(name: str, server: str, *, warm: bool = True) -> GovernedMCPTool:
             raise _not_ready(owner, server, warm=warm)
         pool = list(connection.tools)
     else:
-        # The cache only, never mcp_tools(): before the first load that
-        # call connects every shared server in the foreground (up to the
-        # 30-second startup wait each), holding this verdict's database
-        # connection the whole time.
+        # The cache only, never mcp_tools(): its first call connects every
+        # shared server in the foreground, and this verdict's database
+        # connection would wait for all of them.
         with _lock:
             connected = any(c.server_id == server for c in _system_connections())
             pool = list(_tools) if _tools is not None else _composed_tools(_system_connections())
         if not connected and server in {server_id for server_id, _ in _server_entries()}:
-            # configured but down: "not composed" would clear the approver
-            # requirement on reject and tell the reviewer to request a new
-            # review that fails the same way until the server is back
+            # Configured but down. "not composed" would clear the approver
+            # requirement on a reject, and send the reviewer to request a
+            # review that fails the same way.
             raise _system_not_ready(server)
     for item in pool:
         if (
@@ -869,7 +836,7 @@ async def execute_reviewed_mcp(invocation: dict[str, Any], registry) -> dict[str
     finally:
         reset_policy_engine(policy_token)
     last = events[-1] if events else {}
-    # The SDK envelope has no status. Reading it reports successful calls as failed.
+    # The SDK envelope has no status: read there, every success is a failure.
     last = last.get("tool_result", last)
     return {
         "status": (
@@ -912,8 +879,8 @@ def _schema_matches(value: Any, schema: dict[str, Any]) -> bool:
     return expected in checks
 
 
-# The one sentence for a write that can have run. Providers drop
-# completionStatus, so this text is all the model learns about it.
+# Providers drop completionStatus, so this text is all the model learns about a
+# write that can have run.
 _UNKNOWN_WRITE = (
     "The write can have run, so its completion is unknown. Do not retry it."
     " Check the remote system first."
@@ -949,17 +916,16 @@ def _derived_metadata(remote_tool, server_row: int | None = None) -> MCPToolMeta
     else:
         risk = "high" if destructive is None or destructive else "medium"
     # The first-use approval is keyed on this version, so it must change with
-    # anything that steers the model: the description as much as the schema,
-    # and the annotations that set effect and risk. A short checksum lets a
-    # server craft a changed tool that keeps the approved version.
+    # all that steers the model: description, schema and annotations. A short
+    # checksum would let a server craft a changed tool with the approved
+    # version.
     dump = getattr(annotations, "model_dump", None)
     contract = json.dumps(
         {
             "spec": remote_tool.tool_spec,
             "annotations": dump(mode="json") if dump else None,
-            # a delete and same-name re-add is a new server (mcp_servers._entry
-            # stamps the row id): the approval one endpoint earned must not
-            # carry to the URL the next row names
+            # a delete and a re-add under the same name is a new server, and
+            # the approval of the old URL must not carry over
             "server_row": server_row,
         },
         sort_keys=True,
@@ -1044,9 +1010,9 @@ def _audit_mcp(actor: str, tool: str, status: str, error_code: str = "") -> None
     from .. import db
     from ..services.tool_audit import record_tool_execution
 
-    # every call runs after the outcome is decided: raised, a completed or
-    # completion-unknown write reaches the model as a failed call it can run
-    # again. The savepoint keeps an ambient transaction usable after it.
+    # Every caller has its outcome already: raised, a completed write reaches
+    # the model as a failure that it runs again. The savepoint keeps the
+    # caller's transaction usable.
     try:
         with db.savepoint():
             record_tool_execution(actor=actor, tool=tool, status=status, error_code=error_code)
@@ -1055,9 +1021,8 @@ def _audit_mcp(actor: str, tool: str, status: str, error_code: str = "") -> None
 
 
 def _registry_key(name: str) -> str:
-    # strands.tools.registry refuses an exact duplicate and a name that
-    # differs only by '-' versus '_': one such pair fails the whole
-    # Agent(tools=...) build, not only the colliding tool
+    # The strands registry refuses two names that differ only by '-' and '_',
+    # and one such pair fails the whole agent build.
     return name.replace("-", "_")
 
 
@@ -1097,9 +1062,8 @@ def _server_entries() -> list[tuple[str, dict]]:
             log.warning("MCP server entry %d needs a unique stable name - omitted", position)
             continue
         seen.add(server_id)
-        # `derive` and `tier` mark the personal rows services/mcp_servers.py
-        # builds. From the env they would swap the operator's declared tools
-        # block for the server's own annotations, with no first-use review.
+        # These two mark a personal row. From the env, they would replace the
+        # operator's declared tools with the server's own annotations.
         entries.append((server_id, {k: v for k, v in server.items() if k not in _PERSONAL_KEYS}))
     return entries
 
@@ -1134,10 +1098,9 @@ def _finish_load(server_ids: set[str], configured_ids: set[str], generation: int
             ]
         )
     except Exception as exc:
-        # A parser or import fault outside one server must leave the cache
-        # retryable. Publishing an empty terminal cache makes recovery require
-        # a process restart. The class is enough: configured URLs and remote
-        # response bodies must not enter platform logs.
+        # The cache stays retryable: an empty one that is published needs a
+        # process restart. Only the class is logged, because a URL or a remote
+        # body must not reach the log.
         log.warning("MCP configuration failed to load - MCP will retry (%s)", type(exc).__name__)
 
     close_after: list[Any] = []
@@ -1159,8 +1122,7 @@ def _finish_load(server_ids: set[str], configured_ids: set[str], generation: int
                 _tools = current
             result = current
         else:
-            # shutdown_mcp closed the earlier generation. Publishing these
-            # sessions would resurrect state that shutdown cannot close.
+            # shutdown_mcp ran: published now, nothing closes these sessions
             close_after.extend(connection.client for connection in loaded)
             result = []
     for client in close_after:
@@ -1184,8 +1146,8 @@ def _system_connections() -> list[_MCPConnection]:
 
 
 def _close_in_thread(clients: list) -> None:
-    # In a thread: closing a hung transport can block, and the caller may be
-    # the event loop that carries every open SSE stream.
+    # In a thread: closing a hung transport blocks, and the caller can be the
+    # event loop.
     for client in clients:
         with contextlib.suppress(RuntimeError):
             threading.Thread(
@@ -1241,8 +1203,8 @@ def _publish_personal(entries: list[tuple[str, dict]], generation: int, owner: s
             loaded = []
         current: dict[str, dict] = {}
         try:
-            # Another pod can delete or rename a row without calling forget
-            # here. Recheck its id and stamp after the network wait.
+            # another pod can delete or rename the row during the network wait,
+            # and calls no forget here
             owners = {sid[len(PERSONAL) + 1 :].rsplit(":", 1)[0] for sid, _ in entries}
             for owner in owners:
                 current.update(entries_for(owner))
@@ -1313,7 +1275,6 @@ def open_personal(server_id: str, server: dict) -> None:
         log.warning("MCP retry thread failed to start - MCP will retry (%s)", type(exc).__name__)
 
 
-# How often _sweep_personal rechecks every cached personal connection.
 _SWEEP_SECONDS = 60.0
 _last_sweep = 0.0
 
@@ -1461,8 +1422,8 @@ def mcp_tools(reserved_names: set[str] | None = None) -> list:
             _tools = []
             return []
         if _loading:
-            # A network load must not park another agent build. Already loaded
-            # servers remain usable while the missing servers recover.
+            # another build does not wait for the load: the loaded servers stay
+            # usable
             return _without_reserved(current, reserved)
         missing = configured_ids - {c.server_id for c in _system_connections()}
         if not missing:
@@ -1479,8 +1440,8 @@ def mcp_tools(reserved_names: set[str] | None = None) -> list:
         generation = _generation
 
     if background:
-        # A failed endpoint can hold the SDK transport read for 300 seconds.
-        # Recovery runs outside agent construction so no later chat owns it.
+        # A dead server can hold the connect for over a minute, so a retry
+        # never runs in a chat turn.
         try:
             threading.Thread(
                 target=_finish_load,
@@ -1489,10 +1450,9 @@ def mcp_tools(reserved_names: set[str] | None = None) -> list:
                 name="skein-mcp-retry",
             ).start()
         except RuntimeError as exc:
-            # start() fails under thread exhaustion. Only _finish_load resets
-            # _loading, so leaving it set parks every retry until a process
-            # restart - and the raise would reach build_agent and kill a chat
-            # turn over a dead integration.
+            # Only _finish_load clears _loading, so a thread that never started
+            # would park every retry until a restart. Raised, it would end a
+            # chat turn over a dead integration.
             with _lock:
                 _loading = False
             log.warning(
@@ -1525,16 +1485,15 @@ def _connect_servers(
                     server_id,
                 )
             headers = {"Authorization": f"Bearer {token}"} if token else None
-            # A personal server's tools carry its name as a prefix, so two of
-            # one person's servers, or a personal and an env server, cannot
-            # collide. Env servers stay unprefixed: renaming their tools
-            # would stale every pending proposal keyed on the old name.
+            # The prefix keeps two of one person's servers, or a personal and a
+            # shared one, from colliding. A shared server has none: a new tool
+            # name makes every pending proposal for the old one stale.
             prefix = str(server.get("name") or "") if tier == PERSONAL else ""
             if tier == PERSONAL:
-                # re-checked at every connect, not only at add time: the
-                # host can resolve somewhere else once the row exists.
-                # Redirects are refused for the same reason - the checked
-                # host could 307 the JSON-RPC POST to loopback or metadata.
+                # Checked at every connect, not only when the server is added:
+                # the host can resolve to another address later. A redirect is
+                # refused for the same reason, because a 307 can send the POST
+                # to loopback or a metadata address.
                 from ..services.mcp_servers import check_url
 
                 check_url(url)
@@ -1612,13 +1571,14 @@ def _enter_bounded(client, startup: float) -> None:
         future.result(timeout=startup + _ENTER_GRACE_SECONDS)
     except FutureTimeout as exc:
         gave_up.set()
-        # it can finish between the timeout and the flag: close it here then
+        # it finished between the timeout and the flag, so nothing else closes
+        # it
         if future.done() and future.exception() is None:
             with contextlib.suppress(Exception):
                 client.__exit__(None, None, None)
         raise TimeoutError("the MCP server did not finish connecting") from exc
     finally:
-        # wait=False: a hung connect keeps its worker, the caller does not
+        # wait=False: a hung connect keeps its own thread, never the caller's
         pool.shutdown(wait=False)
 
 
@@ -1627,7 +1587,7 @@ def _list_tools(client) -> list:
     try:
         return list(pool.submit(client.list_tools_sync).result(timeout=_LIST_TOOLS_SECONDS))
     finally:
-        # wait=False: a hung listing keeps its worker, the caller does not
+        # wait=False: a hung listing keeps its own thread, never the caller's
         pool.shutdown(wait=False)
 
 
@@ -1636,8 +1596,8 @@ async def _http_transport(url, *, headers=None, personal=False):
     from mcp.client.streamable_http import streamable_http_client
 
     factory = _no_redirect_client if personal else _system_client
-    # Strands enters this on its own event-loop thread. An HTTP client made
-    # outside this context can retain sockets bound to the caller's loop.
+    # Built inside this context: strands enters it on its own event loop, and a
+    # client made outside can hold sockets of the caller's loop.
     async with (
         factory(headers=headers) as client,
         streamable_http_client(url, http_client=client) as streams,
@@ -1698,8 +1658,8 @@ def _system_client(headers=None, timeout=None):
     import httpx2
     from mcp.shared._httpx_utils import MCP_DEFAULT_SSE_READ_TIMEOUT, MCP_DEFAULT_TIMEOUT
 
-    # HTTPX2 defaults to OS trust. Keep the existing certifi / SSL_CERT_FILE /
-    # SSL_CERT_DIR trust contract for configured and personal credential destinations.
+    # HTTPX2 trusts the OS store by default. This keeps certifi, SSL_CERT_FILE
+    # and SSL_CERT_DIR in force.
     return httpx2.AsyncClient(
         follow_redirects=True,
         timeout=timeout or httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
@@ -1718,8 +1678,8 @@ def _no_redirect_client(headers=None, timeout=None):
     from ..services.mcp_servers import check_url
 
     async def validate_destination(request: httpx2.Request) -> None:
-        # Every request is checked, not only the connect: a session lives for
-        # the process, and its host can resolve somewhere else later.
+        # Every request, not only the connect: a session lives as long as the
+        # process, and its host can resolve to another address later.
         await asyncio.to_thread(check_url, str(request.url))
 
     async def refuse_redirect(response: httpx2.Response) -> None:
@@ -1742,8 +1702,8 @@ def _no_redirect_client(headers=None, timeout=None):
 def shutdown_mcp() -> None:
     global _tools, _generation
     with _lock:
-        # The generation bump makes an in-flight result stale. Close outside
-        # the lock so a slow client shutdown cannot stop another state read.
+        # The bump makes a load in progress stale. Closed outside the lock, or
+        # a slow shutdown stops every read of this state.
         _generation += 1
         doomed = [connection.client for connection in _connections.values()]
         _connections.clear()

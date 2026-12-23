@@ -28,10 +28,9 @@ log = logging.getLogger(__name__)
 
 # name -> (module under strands_tools, attribute)
 ALLOWED = {
-    # keyless; verified side-effect-free (batch can only call tools already in
-    # the registry - still gated). calculator's sandbox needs 0.8.7 or later:
-    # before it, symbols("...", cls=N) ran the string with full builtins, and
-    # the pyproject.toml floor is what keeps a workplace resolve off it.
+    # No side effects: batch calls only tools already in the registry, which
+    # stay gated. calculator needs 0.8.7 or later (the pyproject.toml floor):
+    # before it, symbols("...", cls=N) runs the string with full builtins.
     "calculator": ("calculator", "calculator"),
     "current_time": ("current_time", "current_time"),
     "batch": ("batch", "batch"),
@@ -53,8 +52,8 @@ def extra_tools() -> tuple:
         try:
             module = __import__(f"strands_tools.{module_name}", fromlist=[attr])
             obj = getattr(module, attr)
-            # legacy TOOL_SPEC-style tools (e.g. batch) register as the module;
-            # @tool-decorated ones (everything else) register as the function
+            # a TOOL_SPEC tool (batch) registers as its module, an @tool
+            # function as itself
             if hasattr(module, "TOOL_SPEC") and not hasattr(obj, "tool_spec"):
                 obj = module
             tools.append(obj)

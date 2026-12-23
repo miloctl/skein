@@ -15,7 +15,7 @@ import logging
 from .. import config, db
 from ..services.private_notes import FB_GUARD
 
-# strands' _DEFAULT_AGENT_ID; build_agent never overrides it
+# strands' _DEFAULT_AGENT_ID, which build_agent never overrides
 SESSION_AGENT_ID = "default"
 
 
@@ -24,8 +24,7 @@ def log_exchange(thread_id: str, owner: str, user_text: str, assistant_text: str
         return  # no session to keep in sync
     if not assistant_text.strip():
         return
-    # defense-in-depth behind the chat route's gate: fb: is private, and
-    # session history is replayed to the model provider on the next turn
+    # behind the chat route's own check: the model provider reads this history
     if any(FB_GUARD.match(ln) for ln in user_text.splitlines()):
         return
     try:
@@ -44,30 +43,22 @@ def _append_exchange(thread_id: str, owner: str, user_text: str, assistant_text:
     from .team_agent import _conversation_manager
 
     repo = DatabaseSessionRepository()
-    # everything below reads the session, derives next_id from it, and
-    # writes back. The LOCK is what makes that atomic across threads and
-    # processes - the transaction alone is not, because the read that
-    # derives next_id takes no lock of its own. Unserialized, concurrent
-    # commands read the same last id and write over each other: measured
-    # at 36 of 60 messages surviving without this lock.
-    # Keyed on the THREAD, so two different chats never wait on each other.
+    # next_id comes from a read, and only the LOCK makes that safe: without it,
+    # two commands derive the same id and one overwrites the other.
     with db.transaction():
         db.name_lock(db.LOCK_SESSION, thread_id)
-        # chat_threads.start_model_turn takes this lock before publishing its acquisition.
-        # A bridge already inside it finishes before that model restores history.
+        # start_model_turn publishes its lease under this lock, so a bridge
+        # that is already inside finishes before the turn restores the history.
         if db.query_one(
             "SELECT 1 FROM job_runs WHERE job = ?"
             " AND NULLIF(lease_until, '')::timestamptz > clock_timestamp() LIMIT 1",
             (f"chat-turn:{thread_id}",),
         ):
             return
-        # A command or /flock turn holds no turn lease, so DELETE /api/chats/{id}
-        # can land while its stream is open. Without the row the bridge wrote a
-        # session no thread owns: delete, retention and erasure all reach
-        # sessions through chat_threads, and the next claim of the id replayed
-        # it. FOR SHARE makes a concurrent delete wait for this commit, and
-        # its session delete then removes the rows written here.
-        # The owner too: another person can claim the id after the delete.
+        # A command holds no lease, so a delete can land while it streams.
+        # Without the row, this writes a session that no delete or erasure
+        # finds, and FOR SHARE makes a concurrent delete wait. The owner too:
+        # another person can claim the id after the delete.
         if not db.query_one(
             "SELECT 1 FROM chat_threads WHERE id = ? AND owner = ? AND kind = 'solo' FOR SHARE",
             (thread_id, owner),
@@ -75,18 +66,12 @@ def _append_exchange(thread_id: str, owner: str, user_text: str, assistant_text:
             return
         messages: list = []
         if repo.read_agent(thread_id, SESSION_AGENT_ID) is None:
-            # a command-first thread must not lose its opening exchange
             repo.create_session(Session(session_id=thread_id, session_type=SessionType.AGENT))
             repo.create_agent(
                 thread_id,
                 SessionAgent(
                     agent_id=SESSION_AGENT_ID,
                     state={},
-                    # the CONFIGURED manager's own state, not a hand-rolled
-                    # dict and not a hardcoded class: restore_from_session
-                    # validates the class name on the next turn, so seeding
-                    # sliding state on a summarize deployment would kill a
-                    # command-first thread the moment the agent first replies
                     conversation_manager_state=_conversation_manager().get_state(),
                 ),
             )
@@ -94,9 +79,8 @@ def _append_exchange(thread_id: str, owner: str, user_text: str, assistant_text:
             messages = repo.list_messages(thread_id, SESSION_AGENT_ID)
         next_id = messages[-1].message_id + 1 if messages else 0
         if messages and messages[-1].to_message()["role"] == "user":
-            # a failed model call strands its user turn, and bedrock's
-            # Converse rejects non-alternating roles - fold into the
-            # stranded turn instead of stacking a second user message
+            # A failed model call leaves its user turn with no answer, and
+            # Bedrock refuses two user messages in a row.
             last = messages[-1]
             target = last.redact_message if last.redact_message is not None else last.message
             target["content"].append({"text": user_text})
