@@ -214,9 +214,10 @@ def main() -> None:
     # state. Without a trace the e2e walk scans the empty branch and the
     # component - its aria-label, its text nodes, its strokes in dark - is
     # never seen by axe at all.
-    from app.services import flocks
+    from app.services import chat_threads, flocks
 
     eng = flocks.get_flock("engineering")
+    chat_threads.claim_thread("seed-flock", "mario")
     flocks.record_trace(
         "seed-flock",
         "mario",

@@ -413,3 +413,6 @@ def test_seed_builds_its_demo_team_on_a_fresh_database(fresh_db, capsys):
     seed.main()
     assert "Seeded:" in capsys.readouterr().out
     assert fresh_db.query_row("SELECT COUNT(*) AS n FROM tasks")["n"] > 0
+    # Without it /agents draws its empty state, and the browser tests check no
+    # flock diagram.
+    assert fresh_db.query_row("SELECT COUNT(*) AS n FROM flock_traces")["n"] == 1
