@@ -1301,8 +1301,13 @@ def post_shared_message(
         raise ValueError("agent is not available in this shared chat")
     if agents and set(_leading_agent_mentions(content, set(agents))) != set(agents):
         raise ValueError("agent calls must match the leading @mentions in the message")
-    from . import mentions
+    from . import capture, mentions
 
+    if capture.is_private_feedback(content):
+        raise ValueError(
+            "Feedback notes are private, and each member can read this chat."
+            " Use Quick capture or the People page."
+        )
     people, mentioned_agents = mentions.names_in(content, actor=person)
     identity_names = {person, *people, *mentioned_agents, *agents}
     with db.transaction():

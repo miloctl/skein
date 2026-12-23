@@ -233,11 +233,14 @@ def test_a_slash_prefix_does_not_carry_feedback_into_the_queue(client, fresh_db)
     assert fresh_db.query("SELECT 1 FROM pending_changes") == []
 
 
-@pytest.mark.parametrize("label", ["note: ", "todo:", "decided: ", "waiting for: "])
+@pytest.mark.parametrize(
+    "label",
+    ["note: ", "todo:", "decided: ", "waiting for: ", "blocked ", "/as bosun ", "/remember note: "],
+)
 def test_a_label_does_not_carry_feedback_into_the_queue(client, fresh_db, label):
-    """The label names a record type, so the rest of the line was proposed to
-    the whole team."""
-    body = client.post("/api/ingest", json={"text": f"{label}fb: sam - talks over people"}).json()
+    """The first words name a command or a record type, so the rest of the
+    line was proposed to the whole team."""
+    body = client.post("/api/ingest", json={"text": f"{label}fb: sam - blocked by them?"}).json()
     assert body["skipped_private"] == 1
     assert body["proposals"] == [] and body["unclassified"] == []
     assert fresh_db.query("SELECT 1 FROM pending_changes") == []

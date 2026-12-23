@@ -1406,10 +1406,9 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
 
     # fb: is private and chat is a sink (session rows, the model provider,
     # OTEL traces) - reject BEFORE the message reaches the agent.
-    # Checked AFTER /as extraction so "/as x fb: ..." can't smuggle it past;
     # FB_GUARD also catches the command-wrapped shape ("/remember fb: ..."),
     # which would otherwise transit the transcript and the session bridge.
-    if any(FB_GUARD.match(ln) for ln in message.splitlines()):
+    if _carries_feedback(message):
         return _feedback_refusal()
 
     # Every path below takes this id: the command dispatcher's session bridge,
@@ -1953,14 +1952,8 @@ def _log_turn(thread_id: str, owner: str, role: str, text: str) -> None:
         logging.getLogger("skein.chat").exception("transcript log failed")
 
 
-# FB_GUARD allows one command token or one label before fb:. A refused /as or
-# /flock still carries its slug, so without this "/as nosuch fb: ..." passes
-# FB_GUARD and is logged.
-_WRAPPED_FEEDBACK = re.compile(r"^\s*/(?:as|flock)\s+\S+\s+fb:", re.I)
-
-
 def _carries_feedback(text: str) -> bool:
-    return any(FB_GUARD.match(ln) or _WRAPPED_FEEDBACK.match(ln) for ln in text.splitlines())
+    return any(FB_GUARD.match(ln) for ln in text.splitlines())
 
 
 def _feedback_refusal() -> StreamingResponse:
