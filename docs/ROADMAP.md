@@ -941,3 +941,12 @@ were repaired in the same pass. What follows was found and not repaired.
   feedback", and the line becomes a note for the selected audience. Do not add
   `\ufeff` to the first blank run of the pattern: `\S` matches it too, and 8,000
   marks then hold the server for one second.
+
+## Held back by a dependency (2026-12-23)
+
+- **Move Claude to API version 2026-10-21** - `backend/pyproject.toml` caps
+  `anthropic` below 2, because version 2 sends that API version and it refuses
+  `temperature`, `top_p` and `top_k` for each model. A persona manifest, a
+  model entry and `SKEIN_MODEL_PARAMS` can set them. Claude 4.7 and later
+  accept only the defaults already, so the loss is on 4.6 and earlier. Decide
+  what a stored temperature does then, and remove the cap.

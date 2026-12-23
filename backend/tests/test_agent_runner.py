@@ -7,6 +7,7 @@ feature is a turn no human is watching."""
 from typing import ClassVar
 
 import pytest
+from conftest import _SpendingModel
 
 from app import config, db
 from app.services import agent_runner, delegation, usage, work
@@ -297,27 +298,22 @@ def test_pause_during_agent_registration_does_not_start_or_consume_the_run(fresh
         settings.set_agent_automation(True, actor="admin")
 
 
-def test_pause_sets_the_real_strands_cancel_signal():
+def test_pause_cancels_a_real_strands_turn():
+    """The pause lands while the model answers: Strands ignores a cancel of an
+    agent that is not running."""
     from strands import Agent
 
-    class Model:
-        stateful = False
+    class PausedModel(_SpendingModel):
+        async def stream(self, *args, **kwargs):
+            agent_runner.automation_paused()
+            async for event in super().stream(*args, **kwargs):
+                yield event
 
-        def __init__(self):
-            self.config = {"model_id": "cancel-test"}
-
-        def get_config(self):
-            return self.config
-
-        def update_config(self, **kwargs):
-            self.config.update(kwargs)
-
-    built = Agent(model=Model())
+    built = Agent(model=PausedModel(), callback_handler=None)
     with agent_runner._active_lock:
         agent_runner._active_agents[id(built)] = built
     try:
-        agent_runner.automation_paused()
-        assert built._cancel_signal.is_set()
+        assert built("go").stop_reason == "cancelled"
     finally:
         agent_runner._untrack_active(built)
         agent_runner.automation_resumed()

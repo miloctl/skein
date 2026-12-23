@@ -23,7 +23,7 @@ if TYPE_CHECKING:  # the SDK's own content type, for describe_image below
     from strands.types.content import ContentBlock
 
 # An infinity guard on provider sockets, NOT a latency budget. The DEFAULT
-# for the read_timeout_s knob; _client_timeout below reads the administrator's
+# for the read_timeout_s knob; _read_timeout below reads the administrator's
 # override. Deliberately above routes/chat.py::MEMBER_TIMEOUT_S: that deadline
 # governs a flock member's whole turn AND a consulted specialist's
 # (services/tuning.py::member_deadline reads it for both) and must be the one
@@ -48,10 +48,10 @@ READ_TIMEOUT_S = 300.0
 CONNECT_TIMEOUT_S = 10.0
 
 
-def _client_timeout() -> Any:
-    """The socket timeout every real provider client gets. Local import:
-    httpx arrives with the provider SDK extras, and the mock provider returns
-    before _model() is ever reached.
+def _read_timeout() -> float:
+    """The socket read timeout every real provider client gets, in seconds.
+    Each client wraps it in the Timeout class of its own SDK: openai 3 and
+    anthropic 2 refuse an httpx.Timeout.
 
     Reads the administrator's override per build, never the constant alone.
     services/tuning.py::_check_pairs refuses to let this value cross
@@ -60,8 +60,6 @@ def _client_timeout() -> Any:
     path ignores is worse than no knob, because the UI then reports a bound
     the deployment does not have.
     """
-    import httpx
-
     read = READ_TIMEOUT_S
     try:
         from ..services.tuning import override_of
@@ -73,7 +71,7 @@ def _client_timeout() -> Any:
         # a settings read must never stop an agent from being built: the
         # constant is a correct bound, just not the operator's chosen one
         pass
-    return httpx.Timeout(read, connect=CONNECT_TIMEOUT_S)
+    return read
 
 
 def _picked_model() -> str:
@@ -187,6 +185,7 @@ def _model(model_id: str = "", temperature: float | None = None, reasoning: str 
     }
 
     if provider in ("openai", "openai_compatible"):
+        from openai import Timeout
         from strands.models.openai import OpenAIModel
 
         client_args: dict[str, Any] = {}
@@ -197,7 +196,7 @@ def _model(model_id: str = "", temperature: float | None = None, reasoning: str 
         elif provider == "openai_compatible":
             # local servers ignore it, but the openai client demands one
             client_args["api_key"] = "not-needed"
-        client_args["timeout"] = _client_timeout()
+        client_args["timeout"] = Timeout(_read_timeout(), connect=CONNECT_TIMEOUT_S)
         # the SDK default is 2, and each retry re-waits the whole read
         # timeout on a provider that accepts and never answers: 300s became
         # 15 minutes of a turn nothing could interrupt. One retry keeps a
@@ -215,12 +214,13 @@ def _model(model_id: str = "", temperature: float | None = None, reasoning: str 
         )
 
     if provider == "ollama":
+        import httpx
         from strands.models.ollama import OllamaModel
 
         client_args = {"headers": {"Authorization": f"Bearer {key}"}} if key else {}
         # ollama is the one SDK whose own default is None (infinite), so this
         # is the only bound its socket will ever have
-        client_args["timeout"] = _client_timeout()
+        client_args["timeout"] = httpx.Timeout(_read_timeout(), connect=CONNECT_TIMEOUT_S)
         return OllamaModel(
             host=config.OLLAMA_HOST,
             ollama_client_args=client_args,
@@ -239,11 +239,10 @@ def _model(model_id: str = "", temperature: float | None = None, reasoning: str 
 
         # With no config of ours, strands reads for 120s, below the member
         # deadline, and the Settings knob does nothing on this provider.
-        timeout = _client_timeout()
         return BedrockModel(
             boto_client_config=BotocoreConfig(
-                read_timeout=timeout.read,
-                connect_timeout=timeout.connect,
+                read_timeout=_read_timeout(),
+                connect_timeout=CONNECT_TIMEOUT_S,
                 # one retry, same reason as the openai branch: botocore's
                 # default is four, and each one waits the whole read timeout
                 retries={"total_max_attempts": 2},
@@ -252,10 +251,11 @@ def _model(model_id: str = "", temperature: float | None = None, reasoning: str 
         )
 
     if provider == "anthropic":
+        import anthropic
         from strands.models.anthropic import AnthropicModel
 
         client_args = {"api_key": key} if key else {}
-        client_args["timeout"] = _client_timeout()
+        client_args["timeout"] = anthropic.Timeout(_read_timeout(), connect=CONNECT_TIMEOUT_S)
         client_args["max_retries"] = 1  # same reason as the openai branch
         return AnthropicModel(
             client_args=client_args,

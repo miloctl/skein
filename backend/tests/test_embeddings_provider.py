@@ -5,6 +5,7 @@ model switch invalidates instead of poisoning. No network, no keys."""
 import importlib
 import sys
 
+import openai
 import pytest
 
 from app import config, db
@@ -202,7 +203,9 @@ def test_client_gets_base_url_and_placeholder_key(monkeypatch):
     assert calls[0]["base_url"] == "http://x:11434/v1"
     assert calls[0]["api_key"] == "not-needed"
     # bounded, or a hung endpoint costs 30 minutes per service write
-    assert calls[0]["timeout"] is not None
+    assert calls[0]["timeout"].read == 5.0
+    # openai 3 refuses an httpx.Timeout when it sends the first request
+    assert type(calls[0]["timeout"]) is openai.Timeout
     assert calls[0]["max_retries"] == 0
     assert calls[1]["model"] == "test-embed"
 

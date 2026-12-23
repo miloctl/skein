@@ -11,6 +11,9 @@ requires-python = ">=3.12"
 dependencies = [
     # Older Strands releases require MCP 1.x, which lacks our server/client API.
     "strands-agents[anthropic,openai,ollama]>=1.63.0",
+    # anthropic 2 sends API version 2026-10-21, which refuses temperature,
+    # top_p and top_k: a persona that sets a temperature then fails on Claude.
+    "anthropic<2",
     "mcp>=2.2.0,<2.4",
     # The MCP transport imports HTTPX2 directly.
     "httpx2>=2.9",
