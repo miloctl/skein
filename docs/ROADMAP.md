@@ -944,6 +944,11 @@ were repaired in the same pass. What follows was found and not repaired.
 
 ## Held back by a dependency (2026-12-23)
 
+- **Move to the fixed Pillow and drop the accepted advisory** [S] -
+  `scripts/audit-deps.sh` accepts CVE-2026-137940 (`ImageMath` in Pillow
+  13.0.0), which had no fixed release on 2026-12-23. Trigger: a Pillow release
+  that names the fix. Then raise the floor in `backend/pyproject.toml`, move
+  the three locks, and remove the acceptance with its test.
 - **Move Claude to API version 2026-10-21** - `backend/pyproject.toml` caps
   `anthropic` below 2, because version 2 sends that API version and it refuses
   `temperature`, `top_p` and `top_k` for each model. A persona manifest, a
