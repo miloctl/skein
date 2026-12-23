@@ -520,6 +520,16 @@ def test_a_milestone_delivered_early_is_not_slip(client):
     assert not [s for s in diff["slipped"] if s["title"] == mil["title"]], diff["slipped"]
 
 
+def test_a_private_task_promises_no_lesson(client):
+    """The close drafts from what the whole team can read. The panel shows the
+    reader their own private task, and read the promise off that."""
+    eid = _born()["engagement"]["id"]
+    work.create_task("mine alone", engagement_id=eid, actor="ava", visibility="private")
+    diff = playbooks.close_out_diff(eid, scope.Viewer("ava", True))
+    assert diff["added_tasks"] == ["mine alone"]
+    assert diff["drafts_lesson"] is False
+
+
 def test_the_panel_does_not_promise_a_lesson_it_will_not_file(client):
     """The close-out control says "closing drafts a lesson from this". With
     the flag gated on tier alone it said that for a diff with no fixable

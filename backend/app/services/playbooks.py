@@ -689,14 +689,14 @@ def close_out_diff(
         "skipped_rituals": skipped_rituals,
     }
     # The conditions of engagements._playbook_lesson, or the close panel
-    # promises a lesson that nobody files. The name does not change whether a
-    # lesson exists.
-    diff["drafts_lesson"] = (
-        eng_tier == scope.WORKSPACE
-        and not eng["closed_at"]
-        and bool(_variance_lesson(diff, "x")[0])
-        and not lesson_waits(engagement_id)
-    )
+    # promises a lesson that nobody files. It drafts from what NOBODY reads, so
+    # a task that only this reader sees is no reason for one. The name does not
+    # change whether a lesson exists.
+    diff["drafts_lesson"] = False
+    if eng_tier == scope.WORKSPACE and not eng["closed_at"] and not lesson_waits(engagement_id):
+        nobodys = viewer == scope.NOBODY and resource_filter is None
+        shared = diff if nobodys else close_out_diff(engagement_id)
+        diff["drafts_lesson"] = bool(shared and _variance_lesson(shared, "x")[0])
     return diff
 
 
