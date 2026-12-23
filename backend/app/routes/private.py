@@ -29,17 +29,15 @@ def get_notes(user: StrongUser, person: str = ""):
 
 @router.post("/notes")
 def post_note(body: NoteIn, user: StrongUser):
-    # its own bucket (app/ratelimit.py): rows here are excluded from portable
-    # export, FTS, and every agent surface, so a flood is invisible to every
-    # other guard - and sharing the `write` budget would let a busy planning
-    # session lock a person out of their own 1:1 notes
+    # Its own cap (app/ratelimit.py): on the `write` cap, a busy planning
+    # session locks a person out of their own 1:1 notes.
     ratelimit.check("private", user)
     return private_notes.add_note(user, body.person, body.body, kind=body.kind)
 
 
 @router.delete("/notes/{note_id}")
 def delete_note(note_id: int, user: StrongUser):
-    # a delete here writes a tombstone AND an audit row, so it grows the store
+    # a delete writes a tombstone and an audit row, so it grows the store too
     ratelimit.check("private", user)
     return private_notes.delete_note(user, note_id)
 
@@ -87,20 +85,17 @@ def get_brief(
     request: Request,
     subject: PolicySubjectDep,
     person: str = PathParam(max_length=64),
-    # a negative window puts `since` in the future and answers an empty
-    # brief as if nothing happened. Past a year is a product cap, not a clock
-    # limit: a 1:1 brief covers recent work.
+    # A negative window answers an empty brief, as if nothing happened. The
+    # upper limit is a product choice: a 1:1 brief covers recent work.
     days: int = Query(14, ge=1, le=366),
 ):
-    # a read that writes: every pull files a private audit row, and stamps
-    # the pull the subject sees (pairings.record_brief refuses without an
-    # accepted pairing)
+    # This read writes: each pull files a private audit row and the row that
+    # the subject sees. record_brief refuses without an accepted pairing.
     ratelimit.check("brief", user)
     pairings.record_brief(user, person)
     private_notes.audit_brief(user, person)
-    # the generic gate judges the literal `private` on an empty resource; the
-    # brief's task, blocker and promise rows are judged per row here, as
-    # GET /api/tasks, /api/blockers and /api/promises judge them
+    # PolicyAPIRoute judges only the literal `private` here, so the brief
+    # judges its task, blocker and promise rows one by one.
     policy = projection_policy.ProjectionPolicy(
         request.app.state.skein_registry.policy_engine,
         subject,

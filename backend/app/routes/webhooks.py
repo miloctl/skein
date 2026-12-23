@@ -21,18 +21,16 @@ from .deps import (
 
 router = APIRouter()
 
-# the raw body is read into memory to verify the HMAC, so it is bounded here.
-# Gitea's biggest payload is a push with many commits; 256 KiB clears it.
+# The body is read into memory to verify the HMAC, so it is bounded here.
 MAX_FORGE_BODY = 262_144
-# a forge delivers in one burst. Without this an unsigned caller holds a
-# connection slot open forever by dribbling bytes - uvicorn applies no body
-# timeout, and this route sits outside the perimeter.
+# Without a deadline, an unsigned caller holds a connection open by sending one
+# byte at a time: uvicorn has no body timeout, and this route is outside the
+# perimeter.
 FORGE_READ_TIMEOUT = 10
 
 
 class CIEventIn(BaseModel):
-    # repo and run_url are concatenated into a blocker title/detail, whose
-    # create models cap at 200/4000
+    # both go into a blocker's title and detail, which cap at 200 and 4000
     repo: str = Field("", max_length=200)
     branch: str = Field("", max_length=200)
     status: str = Field("", max_length=20)
@@ -51,19 +49,17 @@ def ci_webhook(
 ):
     # a new run_url files a new blocker, so the caller sets the growth rate
     ratelimit.check("write", user)
-    # Resolve the repository the write will actually target BEFORE policy: a
-    # GitHub Actions payload carries `repository.full_name` beside the generic
-    # `repo` field, and authorizing one while mutating the other lets a caller
-    # pass policy under an allowed name and file against a denied one.
+    # The repository that the write targets, resolved before the policy. A
+    # GitHub Actions payload also has `repository.full_name`, and a caller
+    # could pass the policy under one name and file against the other.
     mapped = None
     if body.workflow_run is not None:
         raw = ci.parse_github_actions(body.model_dump())
         if raw is None:
             return {"ignored": "not a completed pass/fail workflow_run"}
-        # Re-validate through the same model: `repository` is an unschema'd
-        # dict, so full_name arrives as anything - a nested dict raises
-        # inside the first policy rule that calls .lower() on it, and an
-        # unbounded string is CPU spent before authorization.
+        # Validated again: `repository` is a dict without a schema, so
+        # full_name can be a nested dict, and a policy rule that calls .lower()
+        # on it raises.
         mapped = CIEventIn(**raw).model_dump(exclude={"workflow_run", "repository"})
     repository = mapped["repo"] if mapped is not None else body.repo
     enforce_decision(
@@ -95,8 +91,7 @@ async def _read_bounded(request: Request) -> bytes:
 
 
 async def _read_body(request: Request) -> bytes:
-    # Content-Length is a hint a caller can lie about, so the stream is
-    # counted too; the timeout bounds a caller who dribbles bytes instead.
+    # A caller can lie in Content-Length, so the stream is counted too.
     declared = request.headers.get("content-length") or "0"
     if not declared.isdecimal() or int(declared) > MAX_FORGE_BODY:
         raise HTTPException(400, "the webhook payload is too large")
@@ -108,17 +103,15 @@ async def _read_body(request: Request) -> bytes:
 
 
 def _parse_object(body: bytes) -> dict:
-    # RecursionError, not just ValueError: deeply nested JSON raises it, and
-    # these routes hand-roll the parse instead of taking a pydantic model, so
-    # main.py's RequestValidationError handler never sees the payload
+    # Deeply nested JSON raises RecursionError, and main.py's
+    # RequestValidationError handler never sees a body that is parsed here.
     try:
         payload = json.loads(
             body, object_pairs_hook=config._json_object, parse_constant=config._json_constant
         )
     except (ValueError, RecursionError) as exc:
         raise HTTPException(400, "the webhook payload is not valid JSON") from exc
-    # a JSON array parses fine and then dies inside a parser with
-    # AttributeError - a caller's input must never reach a 500
+    # a JSON array parses, and a parser then fails with AttributeError, a 500
     if not isinstance(payload, dict):
         raise HTTPException(400, "the webhook payload must be a JSON object")
     return payload
@@ -142,21 +135,15 @@ async def forge_webhook(
     x_github_event: str = Header(""),
 ) -> dict:
     """Gitea authenticates with the raw-body HMAC, not a user key."""
-    # BEFORE the read, because this path sits outside the perimeter: a
-    # deployment that never turned the webhook on must not buffer a byte for
-    # an unsigned caller.
+    # Before the read: this path is outside the perimeter, and a server with
+    # the webhook off must not buffer a body for an unsigned caller.
     if not config.FORGE_WEBHOOK_SECRET:
         raise forge_webhook_off()
-    # by address, BEFORE the read and the HMAC: an unsigned caller has no name
-    # to key on, and everything after this point costs real work
+    # by address, because an unsigned caller has no name
     await run_in_threadpool(ratelimit.check, "forge_addr", ratelimit.client_addr(request))
     body = await _read_body(request)
-    # threadpooled: an HMAC over a body up to MAX_FORGE_BODY is real CPU, this
-    # route sits outside the perimeter middleware, and the forge_addr cap
-    # admits 600 of these a minute - inline, a busy monorepo's push traffic
-    # runs on the loop that carries every open chat stream
-    # HMAC authenticates bytes, not headers. Ambiguous provider routing or
-    # duplicate headers must not choose a different parser for those bytes.
+    # The HMAC covers the body and not the headers. With a duplicate header, a
+    # caller selects a different parser for the signed bytes.
     _refuse_ambiguous(
         request,
         (
@@ -169,8 +156,9 @@ async def forge_webhook(
             "x-github-hook-id",
         ),
     )
-    # Matching GitHub aliases are emitted by Gitea too. Only its native event
-    # header selects processing, so native GitHub deliveries remain unsupported.
+    # Gitea also sends GitHub's header names, so equal aliases pass. Only its
+    # own event header selects the parser, and a native GitHub delivery is
+    # refused.
     if (
         (x_github_event and x_github_event != x_gitea_event)
         or (x_github_delivery and x_github_delivery != x_gitea_delivery)
@@ -188,8 +176,10 @@ async def forge_webhook(
         raise HTTPException(
             400, "The webhook event header is not valid. Send the original event header."
         )
-    # Every supplied SHA-256 signature must verify. Taking the first one
-    # would accept a contradictory alias and hide a broken secret rollout.
+    # Every signature sent must verify. With the first one only, a second one
+    # that contradicts it passes, and a broken secret change stays hidden. In
+    # the threadpool, because the HMAC of a large body blocks every open chat
+    # stream.
     signatures = tuple(value for value in (x_gitea_signature, x_hub_signature_256) if value)
     for signature in signatures or ("",):
         await run_in_threadpool(verify_forge_signature, body, signature)
@@ -206,8 +196,8 @@ async def forge_webhook(
     )
 
 
-# The header names the event, and the payload's object_kind must agree with
-# it. Every other GitLab event is acknowledged unread (docs/intent/gitlab-forge.md, D1).
+# Every other GitLab event is acknowledged and not read
+# (docs/intent/gitlab-forge.md, D1).
 _GITLAB_EVENTS = {
     "Push Hook": "push",
     "Merge Request Hook": "merge_request",
@@ -227,15 +217,15 @@ async def gitlab_webhook(
     the token is checked before a byte of the body is read."""
     if not config.GITLAB_WEBHOOK_TOKEN:
         raise gitlab_webhook_off()
-    # before the token check as well: it bounds how fast a caller can guess it
+    # before the token check too: this limits how fast a caller can guess it
     await run_in_threadpool(ratelimit.check, "forge_addr", ratelimit.client_addr(request))
     _refuse_ambiguous(
         request, ("x-gitlab-token", "x-gitlab-event", "x-gitlab-event-uuid", "idempotency-key")
     )
     verify_gitlab_token(x_gitlab_token)
     if x_gitlab_event == "System Hook":
-        # a system hook carries every project on the instance, other teams'
-        # branch names included (D3)
+        # a system hook carries every project on the instance, with other
+        # teams' branch names (docs/intent/gitlab-forge.md, D3)
         raise HTTPException(
             400, "System hooks are not supported. Add a project webhook to each team repository."
         )
@@ -248,8 +238,8 @@ async def gitlab_webhook(
         raise HTTPException(
             400, "The webhook event header does not match the payload. Send the original delivery."
         )
-    # BEFORE the bucket: GitLab sends several pipeline events per push, and
-    # if they spend it, the merge after them answers 429 and is lost
+    # Before the rate cap: GitLab sends several pipeline events per push. If
+    # they use up the cap, the merge after them gets a 429 and is lost.
     if forge.parse_gitlab(kind, payload) is None:
         return {"ignored": forge.GITLAB_IGNORED}
     await run_in_threadpool(ratelimit.check, "forge", "forge")
@@ -266,8 +256,8 @@ async def gitlab_webhook(
     except PublicError as exc:
         if exc.code not in ("POLICY_DENIED", "POLICY_REVIEW_UNSUPPORTED"):
             raise
-        # 200, not 403: GitLab disables a project hook after repeated failed
-        # deliveries, so a 403 for one refused event stops every push and
-        # merge of the project. The refusal rolled back with no receipt, so a
-        # resend after the rule changes still applies.
+        # 200, not 403: GitLab disables a project hook after repeated failures,
+        # so one refused event stops every push and merge of the project. The
+        # refusal stored no receipt, so a resend applies after the rule
+        # changes.
         return {"ignored": "Workplace policy refused this event. Nothing changed."}

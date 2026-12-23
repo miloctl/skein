@@ -10,11 +10,9 @@ from ..services.adoption import record_use
 from ..services.api_keys import PREFIX, verify_key
 from ..services.users import ensure_human_identity, is_agent, is_content_identity
 
-# One condition, one wording: main.py's perimeter middleware refuses the same
-# conditions before a route dependency ever runs, so it imports these strings
-# instead of drafting near-duplicates.
-# These refusals also serve automation clients. Browser code holds a session,
-# not the key, so recovery instructions must not ask it to delete a saved key.
+# main.py's perimeter refuses the same conditions before a route runs, and
+# imports these strings. Automation clients read them too. A browser holds a
+# session and not the key, so the text must not say to delete a saved key.
 INVALID_KEY = (
     "The API key is invalid or revoked. Sign in again in Settings, or get"
     " a new key from whoever runs the server."
@@ -27,12 +25,12 @@ NEED_LOGIN = (
     "SKEIN_AUTH_MODE=oidc: sign in through the browser, or send a sign-in"
     " token or personal API key with Authorization: Bearer."
 )
-# names no name on purpose: this refuses caller-supplied identity in
-# trusted-header mode, and an error never echoes the rejected value back
+# No name in it: in trusted-header mode the caller typed the name, and an error
+# never repeats a rejected value.
 INACTIVE = "This roster entry is not active. Ask whoever runs the server to reactivate it."
 
 
-# one @mention token, the charset services/mentions.py tokenizes
+# one @mention token (services/mentions.py)
 _NAME_SHAPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
 
 
@@ -142,16 +140,16 @@ def browser_identity(request: Request | None, authorization: str = ""):
     if authorization:
         if not is_shared_token(authorization, request):
             return None
-        # A real personal key can also be configured as the shared token. It
-        # still wins over a cookie, just as it wins over a name-picker header.
+        # A real personal key can also be set as the shared token. It still
+        # wins over a cookie, as it wins over X-User.
         if authorization.startswith(f"Bearer {PREFIX}") and verify_key(authorization[7:]):
             return None
     cached = _cached(request, "auth_browser_identity")
     if cached is not None:
         return cached
     require_browser_origin(request, required=request.method not in ("GET", "HEAD", "OPTIONS"))
-    # Bind reads too: otherwise an old tab can fetch a newly signed-in user's
-    # private rows while its UI still names the previous person.
+    # Reads need the binding too: without it, an old tab fetches the private
+    # rows of the person who signed in after it.
     if not cookie:
         raise browser_sessions.SessionInvalid()
     if not browser_sessions.validate_binding(cookie, binding):
@@ -207,27 +205,21 @@ def _resolve(
         return identity.user, True, list(identity.groups)
     if authorization.startswith("Bearer ") and authorization[7:].startswith(PREFIX):
         owner = _cached(request, "auth_key_owner") or verify_key(authorization[7:])
-        # A SKEIN_API_TOKEN that begins with sk-skein- reaches this door and is
-        # not a key, so refusing every unverified prefix locks the operator out
-        # of their own deployment. Checked AFTER verify_key, never before: an
-        # operator who set the token TO a real personal key would otherwise
-        # have that key silently demoted from strong identity to a weak shared
-        # door. The token proves membership in the deployment, never identity,
-        # so it falls through to the name-picker door below.
+        # A SKEIN_API_TOKEN can begin with sk-skein- and is not a key: it goes
+        # on to the name picker below. Checked after verify_key, because a
+        # token that is also a real personal key must keep its strong identity.
         if not owner and not is_shared_token(authorization, request):
             raise HTTPException(status_code=401, detail=INVALID_KEY)
         if owner:
-            # two write paths, one service layer: humans use REST, agents use
-            # the gated tools/MCP. An agent-owned key on REST would reach every
-            # ungated human surface with origin=human - refuse the door entirely
+            # An agent's key on REST reaches every human route without a
+            # review, with origin=human.
             if is_agent(owner):
                 raise HTTPException(status_code=403, detail=agent_on_rest(owner))
             _refuse_ambiguous(owner)
-            # the key door never calls ensure_user, so a row that predates the
-            # reserved-name wall (or was renamed into one) would keep writing as
-            # a system actor and leak every row to every viewer. Refuse the
-            # CREDENTIAL, so a broken identity fails at the door rather than
-            # half-working.
+            # This door never calls ensure_user. A row from before the
+            # reserved-name wall, or one renamed into it, writes as a system
+            # actor, and the activity feed shows a system actor's rows to every
+            # reader.
             _refuse_reserved(owner)
             _refuse_inactive(owner)
             return owner, True, []
@@ -245,9 +237,8 @@ def _resolve(
             except oidc.OIDCProviderError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
             except oidc.OIDCUnavailable as exc:
-                # 503, not 401: the token was never judged. Answering 401 tells
-                # a whole team of signed-in people to sign in again, at an
-                # identity provider that is the very thing that is down.
+                # 503, not 401: the token was never judged. A 401 sends the
+                # whole team to sign in again at the provider that is down.
                 raise HTTPException(
                     status_code=503,
                     detail=str(exc),
@@ -269,9 +260,8 @@ def _resolve(
                 ) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
-            # The OIDC subject stays bound to this roster row, but new content
-            # can claim its name after that bind. Apply the same ambiguity wall
-            # as every other credential door before the stable identity enters.
+            # New content can take the name of this bound roster row after the
+            # bind.
             _refuse_ambiguous(name)
             if is_agent(name):
                 if is_content_identity(name):
@@ -280,8 +270,8 @@ def _resolve(
                         detail=content_on_signin(),
                     )
                 raise HTTPException(status_code=403, detail=agent_on_signin(name))
-            # Apply the same walls to the stable bound identity for direct
-            # dependency calls that do not pass through the perimeter middleware.
+            # The perimeter's walls again, for a direct dependency call, which
+            # does not pass through it.
             _refuse_reserved(name)
             _refuse_inactive(name)
             return name, True, groups
@@ -289,10 +279,8 @@ def _resolve(
     if auth_mode == "api-key":
         raise HTTPException(status_code=401, detail=NEED_KEY)
     supplied_name = (x_user or "").strip()[:64]
-    # The header is a free string, and a weak write makes a roster row of
-    # whatever it carries ("../etc", "a b", "x;drop"). A roster name must be
-    # one @mention token (services/mentions.py::_MENTION), so the same
-    # charset is the wall here. The value is never echoed.
+    # A weak write makes a roster row of whatever the header holds ("../etc",
+    # "a b"). A roster name must be one @mention token.
     if supplied_name and not _NAME_SHAPE.fullmatch(supplied_name):
         raise HTTPException(
             status_code=400,
@@ -300,8 +288,7 @@ def _resolve(
             " letters, digits, dots, dashes and underscores. Pick another name.",
         )
     name = supplied_name or "anonymous"
-    # Weak reads do not reserve a roster row. Apply the stable reserved,
-    # inactive, and agent walls before that early return.
+    # before the return for a read below, which makes no roster row
     if supplied_name:
         _refuse_reserved(name)
     _refuse_inactive(name)
@@ -316,8 +303,8 @@ def _resolve(
     if method in ("GET", "HEAD", "OPTIONS"):
         return name, False, []
     if not supplied_name:
-        # Preserve the historic unnamed weak write identity. It is synthetic,
-        # cannot become strong, and never owns a private surface.
+        # The unnamed weak identity is synthetic. It cannot become strong, and
+        # it owns no private record.
         from ..services.users import ensure_user
 
         return ensure_user("anonymous")["name"], False, []
@@ -353,10 +340,9 @@ def verify_forge_signature(body: bytes, signature: str) -> None:
     if not config.FORGE_WEBHOOK_SECRET:
         raise forge_webhook_off()
     expected = hmac.new(config.FORGE_WEBHOOK_SECRET.encode(), body, sha256).hexdigest()
-    # Gitea sends the bare hex digest, and also GitHub's "sha256=" form.
-    # Compare BYTES: starlette decodes headers as latin-1, and compare_digest
-    # raises TypeError on a non-ASCII str - an unsigned caller must not be
-    # able to turn one 0xFF byte into a 500.
+    # Gitea sends the bare hex digest and GitHub's "sha256=" form. Compared as
+    # bytes, as in is_shared_token: on a str, one 0xFF byte from an unsigned
+    # caller is a 500.
     sent = signature.strip().removeprefix("sha256=").encode("utf-8", "replace")
     if not hmac.compare_digest(expected.encode(), sent):
         raise HTTPException(status_code=401, detail="the webhook signature does not match")
@@ -424,15 +410,14 @@ def administrator_possible(auth_mode: str) -> bool:
     authority change only an administrator can approve would wait forever."""
     from ..services.users import is_claimable
 
-    # a deactivated name is refused at every door, and a name a rename freed
-    # is refused to everyone, so a list of them names nobody. A name with no
-    # roster row yet can still sign in.
+    # A deactivated name, or a name that a rename freed, is refused at every
+    # door. A name with no roster row yet can still sign in.
     if any(is_claimable(name) for name in config.ADMINS):
         return True
     if config.OIDC_ADMIN_GROUP:
         return auth_mode == "oidc"
-    # any SKEIN_ADMINS value, even one naming only deactivated people,
-    # closes the trusted-header fallback in _is_admin
+    # any SKEIN_ADMINS value closes the trusted-header fallback in _is_admin,
+    # also one that names only deactivated people
     return auth_mode == "trusted-header" and not config.ADMINS
 
 
@@ -462,9 +447,8 @@ def is_named_admin(user: str, groups: list[str]) -> bool:
     return bool(config.OIDC_ADMIN_GROUP and config.OIDC_ADMIN_GROUP in groups)
 
 
-# Methods that read. adoption.record_use takes counts=False for these, so a
-# page load registers the person without inflating the action tally - see the
-# docstring there for what that protects.
+# A read registers the person without raising the action tally
+# (adoption.record_use).
 _READS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
@@ -520,18 +504,9 @@ def _stash(
     request.state.strong_auth = strong
     request.state.auth_groups = groups
     request.state.auth_source = source
-    # The viewer every scoped read filters on. Built HERE and nowhere else
-    # (services/scope.py::Viewer) so the strong-identity bar is a property of
-    # the door rather than a rule every scoped read has to remember.
-    # It resolves crew membership once, so a page that fans out to dozens of
-    # scoped reads pays for one lookup.
-    #
-    # Built on EVERY request, including routes that read nothing scoped. It
-    # costs a crews_of query only for a STRONG caller - Viewer.__init__ blanks
-    # a weak name and then skips the lookup, so in the default trusted-header
-    # mode it costs nothing at all. Kept in the single door either way: making
-    # it lazy moves construction out of the one place that builds a Viewer,
-    # which is the whole reason the strong-identity bar cannot be forgotten.
+    # The one Viewer that a route's scoped reads filter on, so no read has to
+    # remember the strong-identity bar (services/scope.py::Viewer). It reads
+    # the crews once per request, and a weak name costs no query.
     request.state.viewer = scope.Viewer(user, strong)
 
 

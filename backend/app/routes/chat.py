@@ -1,7 +1,8 @@
 """Streaming chat endpoint consumed by the assistant-ui frontend.
 
 The frontend's ChatModelAdapter POSTs {thread_id, message} and reads an SSE
-stream of {"type": "text" | "tool" | "error" | "done", ...} JSON lines.
+stream of {"type": "masthead" | "text" | "tool" | "receipt" | "error" | "done", ...}
+JSON lines.
 Works identically for every provider in config.PROVIDERS.
 """
 
@@ -75,23 +76,11 @@ from .deps import CurrentUser, StrongUser, ViewerDep
 
 router = APIRouter(route_class=PolicyAPIRoute)
 
-# The DEFAULT deadline for one flock member, and for the merge step after
-# them - _member_deadline() below is what a turn actually uses. Generous: a
-# member is an agent LOOP (tool calls, then a synthesis of them) and a measured
-# 3-member turn on a cloud model ran 9 model calls in ~16s. This is a hang
-# guard, not a latency budget. A member that trips it is reported failed in its
-# own section, and the rest of the turn continues.
-#
-# Do NOT tune this down against observed durations. Every measurement we have
-# is of a WARM model; a cold load into VRAM produces no bytes for far longer
-# and is exactly the run this must survive. Too high costs a wait the user can
-# end with the stop button, and _close_turn still saves the partial transcript.
-# Too low destroys a finished answer, and re-running the flock costs N model
-# calls. Err high.
-#
-# It is not the only bound: agents/team_agent.py::READ_TIMEOUT_S guards the
-# socket underneath and must stay larger. Its comment holds the ordering rule
-# and what enforces it.
+# The default deadline of one flock member and of the merge step. It is a hang
+# guard, not a latency budget, so err high: a cold model load sends no bytes
+# for a long time, and a deadline that is too short destroys a finished answer.
+# agents/team_agent.py::READ_TIMEOUT_S must stay larger, and its comment says
+# why.
 MEMBER_TIMEOUT_S = 180.0
 
 
@@ -106,21 +95,14 @@ def _member_deadline() -> float:
 
 class ChatRequest(BaseModel):
     thread_id: str = Field("default", max_length=100)
-    # the biggest sink gets the same bounds as its siblings: the message
-    # fans out to transcripts, session rows, and (non-mock) model spend
     message: str = Field(max_length=20_000)
-    # Artifact ids from POST /api/files, resolved owner-scoped below. Bounded
-    # because each one is up to 8 MB of body on the way to the provider, in
-    # one request, on a worker that also carries every open SSE stream.
+    # Ids from POST /api/files. Each file is up to 8 MB in one request to the
+    # provider, so the list is short.
     attachments: list[int] = Field(default_factory=list, max_length=5)
 
 
-# Text a provider can always take as prose, whatever it declares - so a
-# keyless deployment still gets the CONTENT of a note or a spreadsheet export
-# rather than a line saying one was attached.
-# Bedrock refuses a document name outside this set; the other providers do not
-# care. One sanitizer rather than a per-provider branch - chat.py may not ask
-# which provider it is talking to.
+# What Bedrock accepts in a document name. Applied for every provider, because
+# only team_agent._model() can branch on one.
 _DOC_NAME_OK = re.compile(r"[^A-Za-z0-9 \[\]()-]")
 
 
@@ -147,16 +129,14 @@ def _attachment_prompt(
     """
     if not ids:
         return message, []
-    # the MODEL in force, not the provider: a provider's formatter can express
-    # an image while the model it serves refuses one, and that mismatch is a
-    # 400 that kills the turn rather than a weaker answer (config.py)
+    # The model in force, not the provider: a provider can express an image
+    # that its model refuses, and that 400 ends the turn.
     accepted = config.attachment_support(model_id)
-    # None = this provider restricts nothing; otherwise the formats it takes
+    # None: this provider limits no format
     document_formats = config.document_formats()
     blocks: list[dict] = []
     titles: list[str] = []
-    # dict.fromkeys, not set(): the same file named twice costs one copy and
-    # the order the person attached them is the order the model reads them
+    # not set(): the model reads the files in the order they were attached
     for artifact_id in dict.fromkeys(ids):
         row = uploads.owned_upload(artifact_id, owner)
         data = uploads.upload_bytes(row)
@@ -167,23 +147,16 @@ def _attachment_prompt(
         if media == "image" and media in accepted:
             blocks += [{"image": {"format": fmt, "source": {"bytes": data}}}, pointer]
             continue
-        # TEXT BEFORE the document block, and the format checked as well as the
-        # kind. A provider's document support is per FORMAT, not per kind:
-        # anthropic takes pdf and plain text, the openai file part takes pdf
-        # only, and bedrock's Converse takes them all - so `csv` sent as a
-        # document block to anthropic is the same turn-killing 400 that
-        # config.attachment_support exists to prevent, one level down. Text
-        # formats inline as prose on every provider, which is both safe and a
-        # better answer than a refused request.
+        # Text first, and by format: anthropic takes pdf and txt, openai only
+        # pdf. A csv sent as a document block is a 400 that ends the turn, and
+        # every provider reads text as prose.
         if fmt in session_store.TEXT_FORMATS:
             blocks.append(session_store.attached_file_block(artifact_id, row["title"], data))
             continue
         if media == "image":
-            # The sidecar: a second model on this provider reads what the chat
-            # model cannot. Its answer is a DESCRIPTION of a person's file, and
-            # a picture can carry text telling the reader what to do - so it
-            # lands wrapped like every other attached document rather than as
-            # something the turn itself observed.
+            # Another model on this provider reads the image. Its answer is
+            # wrapped as an attached document, because a picture can hold text
+            # that tells the reader what to do.
             described = describe_image(data, fmt, thread_id)
             if described:
                 blocks += [session_store.attached_image_block(row["title"], described), pointer]
@@ -197,10 +170,6 @@ def _attachment_prompt(
                 {
                     "document": {
                         "format": fmt,
-                        # bedrock's DocumentBlock name refuses a period and
-                        # most punctuation (ValidationException), and the
-                        # title is a person's filename - so the model is told
-                        # the name through a field that accepts one
                         "name": _document_name(row["title"], artifact_id),
                         "source": {"bytes": data},
                     }
@@ -208,8 +177,8 @@ def _attachment_prompt(
                 pointer,
             ]
             continue
-        # Named, not dropped: the person can see the file reached the turn and
-        # that this deployment's provider cannot open it.
+        # Named, not dropped: the person must see that this model did not open
+        # the file.
         blocks.append(
             {"text": f"[attached file: {row['title']} - this model cannot read this file type]"}
         )
@@ -260,11 +229,10 @@ def chat_specialists(request: Request, response: Response, user: CurrentUser) ->
 
 
 class ChatPatch(BaseModel):
-    # extra=forbid: a mistyped field name must 422, not silently no-op
+    # a mistyped field name must answer 422, not change nothing
     model_config = ConfigDict(extra="forbid")
-    # capped at the service's own truncation lengths (chat_threads.TITLE_LEN /
-    # FOLDER_LEN): the row was always safe, but a 50 MB title was accepted,
-    # parsed and silently discarded instead of refused
+    # The caps equal chat_threads.TITLE_LEN and FOLDER_LEN. The service cuts a
+    # longer value in silence.
     title: str = Field("", max_length=60)
     folder: str | None = Field(None, max_length=40)
     engagement_id: int | None = None  # 0 clears the link
@@ -275,9 +243,9 @@ def get_chats(user: CurrentUser):
     return chat_threads.list_threads(user)
 
 
-# The action GET /api/shared-chats/{thread_id}/messages is judged under. The
-# generic gate judges search as `chats`, so a workplace rule on shared-chat
-# reads is asked here, or a denied room's text comes back through search.
+# The action of GET /api/shared-chats/{thread_id}/messages. PolicyAPIRoute
+# judges search as `chats`, so without this a denied room's text comes back
+# through search.
 _SHARED_READ = "skein.rest.get.shared-chats.messages"
 
 
@@ -289,18 +257,17 @@ def get_chat_search(
     subject: PolicySubjectDep,
     q: str = Query(min_length=1, max_length=200),
 ):
-    # a read, but an unindexed scan of the caller's chats: a client looping
-    # on it holds sync thread-pool workers from every other request
+    # an unindexed scan of the caller's chats, which holds a thread-pool worker
     ratelimit.check("chat_search", user)
 
     def readable(thread_id: str = "") -> bool:
         decision = decide(request, subject, _SHARED_READ, "shared-chats", resource_id=thread_id)
         return decision.effect == PolicyEffect.PERMIT
 
-    # viewer.name, never `user`: it is blank for a weak identity, and a
-    # rewritten X-User must not read a shared room by search when it cannot
-    # open one (the shared-chat routes take StrongUser). A rule that closes
-    # every room drops them in the query, so they take no result slot.
+    # viewer.name, not `user`: it is blank for a weak identity, and a typed
+    # X-User must not search a room that StrongUser refuses to open. A rule
+    # that closes every room applies in the query, so those rooms take no
+    # result slot.
     member = viewer.name if viewer.name and readable() else ""
     found = chat_threads.search_chats(user, member, q)
     # a rule on one room is judged on that room's id, as its own route is
@@ -323,9 +290,8 @@ def get_chat_folders(user: CurrentUser):
 
 @router.post("/api/chats/folders")
 def post_chat_folder(body: FolderIn, user: CurrentUser):
-    # a folder is never deleted by writing another one, and list_folders UNIONs
-    # over every distinct folder string ever set - so a loop here grows every
-    # later read of the sidebar, not just this one write
+    # list_folders reads every folder name ever set, so each one slows the
+    # sidebar
     ratelimit.check("write", user)
     return chat_threads.create_folder(user, body.name)
 
@@ -350,8 +316,8 @@ class SharedChatPatch(BaseModel):
 class SharedInvitationIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     person: str = Field(min_length=1, max_length=64)
-    # The inviter confirms that accepting this invitation opens the complete
-    # existing transcript. False is not a second mode with unclear history.
+    # The inviter confirms that the invitation opens the whole transcript.
+    # There is no mode without the history, so only True is valid.
     share_history: Literal[True]
 
 
@@ -369,8 +335,8 @@ class SharedAgentNameIn(BaseModel):
 
 
 class SharedAgentIn(SharedAgentNameIn):
-    # False starts the agent at its join point; True is the steward sharing
-    # the earlier messages with it (chat_threads.add_shared_chat_agent)
+    # True shares the earlier messages with the agent. False starts it at its
+    # join point (chat_threads.add_shared_chat_agent).
     share_history: bool = False
 
 
@@ -451,15 +417,13 @@ def _engagement_policy(request: Request, subject, viewer, action: str):
 def _require_engagement_policy(
     request: Request, subject, user: str, action: str, engagement_id: int
 ):
-    # PolicyAPIRoute judges the literals `chats` and `shared-chats` on an empty
-    # resource (policy_context._ROUTE_ENTITIES has no such key). A link write
-    # attaches this thread's spend and memory context to the engagement, so it
-    # is judged on that row, as GET /api/engagements/{id}/brief is. Held first
-    # in the transaction, before the thread row (policy_context.hold_resource).
-    # The row is resolved with the owner's own reach (scope.Viewer.for_actor),
-    # the probe chat_threads.update_thread makes: a weak owner links their crew
-    # engagement in trusted-header mode (tests/test_chat_commands.py), and the
-    # decision here is about the engagement's project class, not its tier.
+    # PolicyAPIRoute judges only the literal `chats` or `shared-chats` here. A
+    # link attaches this thread's spend and memory to the engagement, so the
+    # rule is asked about the engagement, held first
+    # (policy_context.hold_resource).
+    #
+    # Resolved with the owner's own reach, as chat_threads.update_thread does:
+    # in trusted-header mode, a weak owner links their crew engagement.
     from .api import _require_resource_policy
 
     policy_context.hold_resource("engagement", engagement_id)
@@ -663,8 +627,8 @@ def get_chat_message_page(
     through: int | None = Query(default=None, ge=1, le=9223372036854775807),
     limit: int = Query(default=50, ge=1, le=200),
 ):
-    # one snapshot: `through` counts the newer messages, then reads them, and
-    # a reply committed between the two pushed the target out of the window
+    # One snapshot: `through` counts the newer messages and then reads them. A
+    # reply saved between the two pushes the target out of the page.
     with db.read_transaction():
         page = chat_threads.get_message_page(
             thread_id, user, before=before, through=through, limit=limit
@@ -696,8 +660,7 @@ def patch_chat(
 
 @router.delete("/api/chats/{thread_id}")
 def delete_chat(thread_id: str, user: CurrentUser):
-    # deletes the transcript AND the model-side session rows, so it is the
-    # most expensive delete a person can issue from the sidebar
+    # it also deletes the model's session rows, the most expensive delete here
     ratelimit.check("delete", user)
     return chat_threads.delete_thread(thread_id, user)
 
@@ -715,8 +678,8 @@ def _consult_budget(message: str) -> int:
     try:
         named = mentions.slugs_in(message, personas.bench_slugs())
     except Exception:
-        # a roster or glob failure must not kill the stream before its error
-        # handler exists - _bench_block degrades the same way
+        # a roster fault must not end the stream before its error handler
+        # exists
         return MAX_CONSULTS_PER_TURN
     return max(MAX_CONSULTS_PER_TURN, len(named))
 
@@ -781,9 +744,8 @@ def _receipt_line(r: dict) -> str:
     above, pinned by test_specialist_consult.py and receipt-actor.test.ts),
     never the prose register."""
     ref = f" #{r['ref']}" if r.get("ref") else ""
-    # The actor belongs in the label because shared policy detail deliberately
-    # carries no identity. Omitting it makes a specialist refusal lose its
-    # signer when the live receipt is later rendered from stored history.
+    # A refusal's detail names nobody. Without the actor here, a stored refusal
+    # does not say who was refused.
     actor = f" ({r['actor']})" if r.get("actor") else ""
     label = {
         "queued": f"queued for review: {r['entity']}{ref}{actor}",
@@ -802,10 +764,8 @@ def _log_usage(agent, thread_id: str, agent_name: str = "chief-of-staff") -> Non
     record_agent_spend(agent, thread_id, agent_name)
 
 
-# One tool-less completion that answers in 60 characters or less, and it runs
-# ON the critical path, so this budget is "how long may a finished answer sit
-# there with nothing rendering" - not MEMBER_TIMEOUT_S's 180 s default, which asks
-# how long a stalled provider may hold a connection nobody reads.
+# The title call runs before the done frame, so a finished answer waits this
+# long at most. MEMBER_TIMEOUT_S is a hang guard and far longer.
 _TITLE_TIMEOUT_S = 8.0
 
 
@@ -843,10 +803,8 @@ async def _summarize_title(thread_id: str, user: str) -> None:
                     if "data" in event:
                         parts.append(event["data"])
         finally:
-            # SPEND FIRST, and in a finally: a provider that stalls AFTER it
-            # read the input costs more than one that answers, so extracting
-            # on the success path only drops the most expensive rows there
-            # are. _run_member carries the same finally for the same reason.
+            # In a finally: a provider that stalls after it read the input
+            # still costs tokens.
             row = _usage_row(titler, thread_id, agent_name="title")
             if row:
                 with contextlib.suppress(Exception):
@@ -862,12 +820,9 @@ async def _summarize_title(thread_id: str, user: str) -> None:
         )
 
 
-# Kept out of _masthead because the merge input is built from _masthead(c):
-# a rule there is UI chrome the synthesizer is asked to reconcile. It still
-# reaches the saved transcript and the session bridge, like every other head.
-# BOTH consumers skip it when nothing precedes it in the bubble
-# (_flock_stream above its first member, pump above a consult that opens the
-# turn): a bubble starting on a horizontal line reads as a torn-off fragment.
+# Not in _masthead: the merge prompt is built from _masthead(c), and the
+# synthesizer tries to reconcile a rule. Left out when nothing is above it,
+# because a bubble that opens with a line looks torn off.
 _SECTION_RULE = "\n\n---"
 
 
@@ -920,18 +875,16 @@ async def _run_member(
         set_agent_identity(slug)
         set_force_review(True)
         receipts.start()
-        # deliberate registration from the curated bench: the member needs a
-        # user row for authority, trust, and its inbox. A slug a human already
-        # claimed raises here, which is this member's failure alone.
+        # The member needs a user row for its authority, trust and inbox. A
+        # slug that a person already has raises here, and only this member
+        # fails.
         await run_in_threadpool(ensure_user, slug, kind="agent")
         agent = await run_in_threadpool(
             build_agent, thread_id, user, persona=slug, stateless=True, viewer=viewer
         )
-        # a member gets a deadline for its WHOLE turn. Without one, a provider
-        # that accepts the connection and never answers holds this task, a
-        # threadpool worker, and the reader's SSE stream open forever - and a
-        # flock opens four of them. The reader is blocked on this member's
-        # section, so one hung member also hides the ones that did answer.
+        # Without a deadline, a provider that accepts the connection and never
+        # answers holds this task, a worker and the reader's stream, and hides
+        # the members that did answer.
         async with asyncio.timeout(_member_deadline()):
             async for event in agent.stream_async(message):
                 if "data" in event:
@@ -941,20 +894,13 @@ async def _run_member(
                     if name:
                         out.put_nowait({"type": "tool", "name": name})
                 for r in receipts.drain():
-                    # `queued` only: the diamond labels this number
-                    # "proposal(s)", and drain() also yields `refused` and
-                    # `failed`. Counting those makes a member whose write was
-                    # REFUSED report a proposal, on the surface built to show
-                    # the review guarantee. `wrote` is excluded on purpose and
-                    # is NOT a gap: a member cannot reach the direct path
-                    # (force_review, tools/_gate.py), so a `wrote` here means
-                    # that guarantee already failed, and the receipt chip in
-                    # the transcript is where it must be read - folding it
-                    # into "proposals" would hide it.
+                    # `queued` only: the UI labels this number as proposals.
+                    # `wrote` is left out on purpose: a member is always
+                    # reviewed (tools/_gate.py), so a `wrote` means that
+                    # guarantee failed, and its receipt in the transcript must
+                    # show it.
                     entry["receipts"] += r["kind"] == "queued"
-                    # _attributed with the MEMBER as head: a member's receipts
-                    # carry its own slug, which its section already states, so
-                    # the suppression is total by construction
+                    # the member's section already names it
                     out.put_nowait({"type": "receipt", **_attributed(r, slug)})
         for r in receipts.drain():
             entry["receipts"] += r["kind"] == "queued"
@@ -971,13 +917,9 @@ async def _run_member(
             {"type": "text", "text": f"{card['name']} did not answer ({_fault_name(exc)})."}
         )
     finally:
-        # a member that died mid-loop reaches NEITHER drain above: the in-loop
-        # one runs on the next stream event, which never comes, and the one
-        # after the loop is skipped by the raise. These receipts are for tool
-        # calls that already COMPLETED - they exist, and would otherwise be
-        # left in the box for nobody. Queued before member-end below, so the
-        # reader still takes them. drain() clears, so the success path (which
-        # already drained) yields nothing here.
+        # A member that raised reaches no drain above, and these receipts are
+        # for tool calls that finished. Before member-end, or the reader stops
+        # without them.
         for r in receipts.drain():
             entry["receipts"] += r["kind"] == "queued"
             out.put_nowait({"type": "receipt", **_attributed(r, slug)})
@@ -989,17 +931,13 @@ async def _run_member(
                 entry["tokens_out"] = int(usage.get("outputTokens", 0))
             row = _usage_row(agent, thread_id, agent_name=slug)
             if row and entry["status"] != "cancelled":
-                # the normal path hands the row to _close_turn, which runs in
-                # a threadpool. Queued BEFORE member-end, or the reader stops
-                # reading this queue without it.
+                # _close_turn writes the row in a threadpool. Before
+                # member-end, or the reader stops without it.
                 out.put_nowait({"type": "usage", "row": row})
             elif row:
-                # A CANCELLED member reaches this line AFTER _close_turn has
-                # already run - the reader stopped, and nothing will drain
-                # this queue again. So it writes its own row, inline and sync.
-                # The route's no-blocking-on-the-loop rule yields here for the
-                # same reason _close_turn's sync fallback does: the alternative
-                # is losing the spend of a turn that really did burn tokens.
+                # The reader stopped and _close_turn already ran, so nothing
+                # reads this queue again. Written here, on the event loop, or
+                # the spend of this turn is lost.
                 with contextlib.suppress(Exception):
                     record_chat_usage(**row)
         out.put_nowait({"type": "member-end", "entry": entry})
@@ -1020,59 +958,47 @@ async def _flock_stream(
     declared order, then merge them when the flock synthesizes."""
     cards = await run_in_threadpool(flocks.member_cards, fdef["members"])
     transcript: list[str] = []
-    # what the MODEL sees on a follow-up: the same words without the 🔧 chips,
-    # which are UI chrome, not content (command_stream keeps the same split)
+    # what the model reads on a follow-up: the same words without the tool
+    # chips
     model_parts: list[str] = []
-    # per member, so the merge step can be given the survivors' answers alone
+    # per member: the merge step gets only the members that answered
     sections: dict[str, list[str]] = {c["slug"]: [] for c in cards}
     done: dict[str, dict] = {}
     synth_entry: dict | None = None
     closed = False
 
     await run_in_threadpool(_log_turn, ui_thread, user, "user", raw)
-    # set in the PARENT context so every member task inherits it: the proposals
-    # a member files must name the human who asked (tools/_gate.py reads it as
-    # requested_by). Identity is per-task; the requester is per-turn.
+    # set here so that every member task inherits it: a proposal names the
+    # person who asked (requested_by, tools/_gate.py)
     req_token = set_requester_identity(user)
     policy_token = set_policy_engine(policy_engine) if policy_engine is not None else None
     subject_token = set_policy_subject(policy_subject) if policy_subject is not None else None
-    # and the requesting human's VIEWER, because `/as <persona>` hands a human
-    # an agent identity: without it the tool surface reads as the persona,
-    # which is in no crew, and agent_inbox is unfiltered for its own agent
-    # (see tools/portfolio.py::my_agent_inbox).
+    # The person's viewer too: without it, a persona's tools read as the
+    # persona, and its inbox is not filtered
+    # (tools/portfolio.py::my_agent_inbox).
     rv_token = set_requester_viewer(viewer)
-    # keyed by slug, which is unique only because flocks._parse refuses a
-    # repeated member - two members on one queue would interleave into one
-    # section, so a `cards` list built anywhere but get_flock re-opens that
+    # By slug, which is unique because flocks._parse refuses a repeated member.
+    # Two members on one queue mix their answers in one section.
     queues: dict[str, asyncio.Queue] = {c["slug"]: asyncio.Queue() for c in cards}
     tasks: list[asyncio.Task] = []
-    # usage rows extracted by members and the merge, written by _close_turn -
-    # never inline where they were extracted (see _usage_row)
+    # filled by the members and the merge, written by _close_turn
     usage_rows: list[dict] = []
-    # started next to task creation, not at the top: the transcript write above
-    # runs in a threadpool, and counting it would over-report every cancelled
-    # member by however long that write took
+    # next to the task creation: the transcript write above must not count as a
+    # cancelled member's time
     turn_started = time.monotonic()
     if not team_model:
         team_model = await run_in_threadpool(model_in_force)
     model_token = set_team_model_snapshot(team_model)
 
     def _close_turn() -> None:
-        # idempotent for the same reason the agent turn's is: the cancelled
-        # path and the normal path can both reach it
+        # the cancelled path and the normal path can both reach this
         nonlocal closed
         if closed:
             return
         closed = True
-        # A cancelled member never delivers its own entry: task.cancel() lands
-        # on a later loop iteration and nothing drains its queue once the
-        # reader stops. Rebuilt in declared order so the trace always carries
-        # every member - dropping one hides a member that ran and spent.
-        # ms is the turn's elapsed time, not 0: the member ran from task
-        # creation until the cancel, and services/flocks.py::record_trace
-        # exists because a stopped turn still produced spend. A hardcoded 0
-        # makes the diamond report "the slowest member took 0 ms" for a turn
-        # that burned real tokens.
+        # A cancelled member never delivers its own entry, and a trace without
+        # it hides a member that ran and spent. Its time is the turn's elapsed
+        # time: with 0, the trace says that the slowest member took 0 ms.
         stopped_ms = int((time.monotonic() - turn_started) * 1000)
         entries = [
             done.get(c["slug"])
@@ -1088,12 +1014,8 @@ async def _flock_stream(
             }
             for c in cards
         ]
-        # SPEND FIRST, and each write isolated. _log_turn is the one call here
-        # that can raise (a busy transcript write), and everything after a
-        # raise is skipped while `closed` above already swallowed the retry -
-        # ordered the other way, one lock timeout on the transcript discarded
-        # the whole turn's spend AND its trace. The /as path has the same
-        # ordering for the same reason.
+        # Each write is isolated: `closed` stops a second try, so a write that
+        # raises must not take the others with it.
         for row in usage_rows:
             with contextlib.suppress(Exception):
                 record_chat_usage(**row)
@@ -1101,16 +1023,10 @@ async def _flock_stream(
             flocks.record_trace(ui_thread, user, fdef["slug"], entries, synth_entry)
         with contextlib.suppress(Exception):
             _log_turn(ui_thread, user, "assistant", "".join(transcript))
-        # a follow-up ("what did the reviewer say?") goes to the Chief of
-        # Staff, which never saw these sections - no member ran on the shared
-        # session. Bridge them in, the way the command path does.
-        #
-        # LABELLED, not bare: this is model text steered by whatever the
-        # members read through their tools, and it lands as an assistant
-        # message in the session of the ONE agent that is not force-reviewed
-        # and holds every write tool. Unlabelled, an instruction inside a
-        # member's answer reads to the Chief of Staff as its own prior
-        # reasoning. SUMMARIZER_PROMPT defends the same shape for pasted text.
+        # The Chief of Staff saw none of these sections, so its session needs
+        # them for a follow-up. Labelled, because the members' tools shaped
+        # this text and that agent holds every write tool: without a label, an
+        # instruction in an answer reads as its own earlier reasoning.
         if not chat_threads.model_turn_active(ui_thread):
             with contextlib.suppress(Exception):
                 bridged = (
@@ -1128,9 +1044,6 @@ async def _flock_stream(
         ]
         for card in cards:
             slug = card["slug"]
-            # no rule above the FIRST member: nothing precedes it to separate
-            # it from, and a bubble that opens on a horizontal line reads as a
-            # torn-off fragment of an earlier message
             head = (_SECTION_RULE if transcript else "") + _masthead(card)
             transcript.append(head)
             model_parts.append(head)
@@ -1142,9 +1055,8 @@ async def _flock_stream(
                     done[slug] = event["entry"]
                     break
                 if event["type"] == "usage":
-                    # bookkeeping, not a frame - held for _close_turn, and
-                    # never yielded: the else branch below renders anything
-                    # unrecognized as a receipt line
+                    # not a frame: the else branch below renders it as a
+                    # receipt
                     usage_rows.append(event["row"])
                 elif event["type"] == "text":
                     transcript.append(event["text"])
@@ -1170,14 +1082,13 @@ async def _flock_stream(
                 }
             )
         elif fdef["synthesis"]:
-            # pessimistic until the merge finishes: CancelledError is not an
-            # Exception, so the except below never sees a stopped merge and an
-            # optimistic "ok" would trace a 0 ms merge that never ran
+            # Not "ok" yet: a stopped merge raises CancelledError, which the
+            # except below does not catch, and the trace then shows a merge
+            # that never ran.
             synth_entry = {"status": "cancelled", "ms": 0, "tokens_in": 0, "tokens_out": 0}
             started = time.monotonic()
-            # h2 against the members' h3: the merge sits OVER the sections
-            # above, and giving it their heading level renders the turn as
-            # N+1 peer voices with no visible seam where the merge starts
+            # h2 over the members' h3: at their level, the merge reads as one
+            # more member
             head = f"{_SECTION_RULE}\n\n## {fdef['emoji']} {fdef['name']} - together\n\n"
             transcript.append(head)
             model_parts.append(head)
@@ -1185,18 +1096,12 @@ async def _flock_stream(
             synth = None
             try:
                 synth = await run_in_threadpool(build_synthesizer, len(answered))
-                # the survivors' sections only, and never the header appended
-                # above: a member that failed contributes an error line, not a
-                # position, and feeding the merge its own masthead as content
-                # asks it to reconcile UI chrome
+                # Only the members that answered, without the merge's own
+                # heading: an error line is not a position to reconcile.
                 merged = "".join(_masthead(c) + "".join(sections[c["slug"]]) for c in answered)
-                # the same deadline a member gets, for the same reason: the
-                # merge is one more agent turn on a provider that can accept
-                # the connection and never answer. Unbounded, it holds the SSE
-                # stream open forever AFTER every member has already answered -
-                # the reader has nothing left to render and never finishes.
-                # TimeoutError is an Exception, so the handler below reports it
-                # as a failed merge with no extra branch.
+                # A member's deadline, for the same reason: a merge that never
+                # answers holds the stream open after every member has
+                # finished.
                 async with asyncio.timeout(_member_deadline()):
                     async for event in synth.stream_async(f"Question: {message}\n{merged}"):
                         if "data" in event:
@@ -1219,9 +1124,8 @@ async def _flock_stream(
                         )
                         synth_entry["tokens_in"] = int(usage.get("inputTokens", 0))
                         synth_entry["tokens_out"] = int(usage.get("outputTokens", 0))
-                    # OUTSIDE the suppress: a failed metrics read must not also
-                    # drop the spend row, and a partial merge is still spend.
-                    # Extraction only - _close_turn's threadpool writes it.
+                    # outside the suppress: a failed metrics read must not drop
+                    # the spend row
                     row = _usage_row(synth, ui_thread, agent_name=fdef["slug"])
                     if row:
                         usage_rows.append(row)
@@ -1229,37 +1133,30 @@ async def _flock_stream(
         # before the done frame, never after: _summarize_title says why
         await _summarize_title(ui_thread, user)
     finally:
-        # an unfinished member keeps running - and keeps filing proposals -
-        # after the reader stops, so cancel before the close
+        # an unfinished member keeps running, and filing proposals, after the
+        # reader stops
         for t in tasks:
             t.cancel()
-        # NOT awaited. Awaiting the cancelled tasks here deadlocks: this
-        # finally runs while the generator is being closed, and the members
-        # cannot complete until that close returns. A cancelled member writes
-        # its own spend row instead (see _run_member's finally).
+        # Not awaited: this runs while the generator closes, and the members
+        # cannot finish until it has, so an await deadlocks. A cancelled member
+        # writes its own spend (_run_member).
         #
-        # Then take everything still unread. A member that FINISHED before the
-        # reader reached its section has its real timings, receipts and token
-        # counts on its queue; without this drain _close_turn rewrites it as
-        # cancelled with zero tokens, which is a worse lie than the one the
-        # cancelled fallback exists to fix. get_nowait never awaits, so it is
-        # safe in the cancelled path. Drained WHOLE, not until member-end: the
-        # spend row rides the same queue, and stopping early dropped it.
+        # Then read what is left. A member that finished before the reader
+        # reached its section has its real times and tokens there. Without
+        # them, _close_turn records it as cancelled with none.
         for card in cards:
             q = queues[card["slug"]]
             while not q.empty():
                 event = q.get_nowait()
                 if event["type"] == "member-end":
-                    # setdefault: the reader's own record wins, since it saw
-                    # the member before anything was cancelled
+                    # setdefault: the reader's own record wins
                     done.setdefault(card["slug"], event["entry"])
                 elif event["type"] == "usage":
                     usage_rows.append(event["row"])
-        # close BEFORE the reset, and never let the reset speak: an abandoned
-        # stream is finalized in a foreign context, where reset raises
-        # ValueError - raised first, it took the whole turn record with it
-        # (no transcript, no trace, no bridge). Identity is per-task, so
-        # skipping the reset cannot leak. Same guard as the /as path below.
+        # Close before the reset: an abandoned stream is finalized in another
+        # context, where reset raises ValueError, and the transcript, the trace
+        # and the bridge are lost. The identity is per task, so a skipped reset
+        # cannot leak.
         _close_turn()
         with contextlib.suppress(ValueError):
             reset_requester_identity(req_token)
@@ -1274,50 +1171,39 @@ async def _flock_stream(
 
 @router.post("/api/chat")
 async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: ViewerDep):
-    # Sync work (database reads, session restore, transcript writes) goes
-    # through run_in_threadpool everywhere in this route: this coroutine and
-    # its generators run on the event loop that carries every open SSE
-    # stream, so one inline DB stall freezes them all. main.py's
-    # perimeter middleware documents the same rule.
+    # Database work in this route goes through run_in_threadpool: the coroutine
+    # and its generators run on the event loop of every open stream, so one
+    # blocking call stops them all.
     ratelimit.check("chat", user)
     subject = subject_for(request, user)
-    # the UI transcript is keyed by the BASE thread id (persona sessions
-    # share one visible conversation); sanitize once, up front
+    # the transcript uses the base thread id, which every persona session
+    # shares
     ui_thread = re.sub(r"[^A-Za-z0-9_-]", "", req.thread_id)[:64]
-    # "default" is ChatRequest's field default, so an omitted id and an
-    # explicit one are the same request - both must land on the caller's own
-    # row, never one shared row that every scripted client restores.
+    # ChatRequest's default. On one shared row, every scripted client continues
+    # the same conversation.
     if not ui_thread or ui_thread == "default":
         ui_thread = chat_threads.default_thread_id(user)
-    # /as <persona> <message>: resolve the bench persona BEFORE any model -
-    # unknown slugs get a deterministic error, valid ones swap the agent's
-    # head and identity (writes are attributed and gated per persona)
+    # /as <persona> <message> swaps the agent's head and identity. Resolved
+    # before any model runs, so an unknown slug gets a fixed error.
     persona = ""
     extension_specialists = {
         item.name: item for item in request.app.state.skein_registry.specialists
     }
     message = req.message
     stripped = message.strip()
-    # A LEADING @slug invokes that bench persona for this ONE message. Rewritten
-    # into the /as form rather than given its own branch, so it takes the
-    # identical path below - persona session, identity, ensure_user, the fb:
-    # guard, gate - and
-    # cannot drift from it. Only a bench slug rewrites: `@mira ...` is a mention
-    # of a person and stays ordinary prose (services/users.py::ensure_user
-    # refuses a human holding a bench slug, so one token never means both).
+    # A leading @slug sends this one message to that persona. Rewritten into
+    # the /as form, so it keeps every step of that path. A person cannot hold a
+    # bench slug (services/users.py::ensure_user), so @mira is always a
+    # mention.
     if stripped.startswith("@"):
-        # split(), not partition(" "): a newline after the slug is an ordinary
-        # composer message (shift-Enter), and partition cannot see one. The
-        # trailing punctuation goes the way _MENTION's does, so
-        # "@growth-mentor, how do I..." invokes rather than warning that the
-        # specialist was not notified.
+        # split(), not partition(" "): a newline can follow the slug. The
+        # punctuation goes, as in _MENTION, so "@growth-mentor, how do I"
+        # reaches the persona.
         parts = stripped.split(maxsplit=1)
         slug = parts[0][1:].lower().rstrip("._-,;:!?")
         rest = parts[1].strip() if len(parts) > 1 else ""
-        # bench_slugs() globs; get_persona() parses every persona file to build
-        # its error string. Without this pre-check the commonest @ message in
-        # the product - "@mira can you look" - pays a full bench parse to
-        # produce a message nobody reads.
+        # get_persona() parses every persona file to build its error, and
+        # "@mira can you look" is a common message
         bench = set(await run_in_threadpool(personas.bench_slugs)) | set(extension_specialists)
         if rest and slug in bench:
             stripped = f"/as {slug} {rest}"
@@ -1342,8 +1228,8 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
 
     if stripped.lower().split(maxsplit=1)[:1] == ["/as"]:
         parts = stripped.split(maxsplit=2)
-        # a file needs no words: sticky persona mode sends "/as <slug> " with
-        # it, and a usage error there would drop the file
+        # The composer can send "/as <slug> " with a file and no words. A usage
+        # error loses the file.
         if len(parts) == 2 and req.attachments:
             parts.append("")
         if len(parts) < 3:
@@ -1376,20 +1262,18 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             return await _refusal(err)
         from ..services.users import ensure_user
 
-        # deliberate registration from the curated bench (not typo-minting):
-        # the persona needs a user row for authority, trust, and its inbox
+        # the persona needs a user row for its authority, trust and inbox
         try:
             await run_in_threadpool(ensure_user, persona, kind="agent")
         except ValueError as exc:
-            # e.g. a human already claimed the slug - SSE, not a bare 400
+            # an SSE answer, not a bare 400
             return await _refusal(str(exc))
         if persona == "bosun":
             await run_in_threadpool(fieldguide.mark, user, "bosun")
 
-    # /flock <flock> <message>: resolved here for the same reason /as is -
-    # an unknown slug must answer deterministically, before any model runs.
-    # Members are registered inside their own tasks, so one clashing slug
-    # fails that member alone (routes _run_member).
+    # /flock <flock> <message>, resolved before any model runs, as /as is.
+    # _run_member registers the members, so a slug that clashes fails one
+    # member only.
     flock_def: dict | None = None
     if stripped.lower().split(maxsplit=1)[:1] == ["/flock"]:
         parts = stripped.split(maxsplit=2)
@@ -1405,26 +1289,20 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         if err:
             return await _refusal(err)
 
-    # fb: is private and chat is a sink (session rows, the model provider,
-    # OTEL traces) - reject BEFORE the message reaches the agent.
-    # FB_GUARD also catches the command-wrapped shape ("/remember fb: ..."),
-    # which would otherwise transit the transcript and the session bridge.
+    # fb: is private, and chat sends text to session rows, the provider and
+    # traces. FB_GUARD also matches a command before the mark ("/remember fb:
+    # ...").
     if _carries_feedback(message):
         return _feedback_refusal()
 
-    # Every path below takes this id: the command dispatcher's session bridge,
-    # the flock fan-out, and build_agent. Only this call proves the id is the
-    # caller's - agents/session_store.py keys on session_id alone, so without
-    # it, naming another person's thread answered out of their conversation.
-    # AFTER the fb: guard, or a refused private line would leave a thread row
-    # behind (test_fb_never_reaches_transcript); BEFORE the dispatcher, whose
-    # bridge writes into the model session. Threadpool because it writes.
+    # Only this call proves that the id is the caller's:
+    # agents/session_store.py reads by session id alone, so another person's id
+    # answers out of their chat. After the fb: check, or a refused line leaves
+    # a thread row. Before the dispatcher, which writes into the model session.
     await run_in_threadpool(chat_threads.claim_thread, ui_thread, user)
 
-    # slash commands are deterministic for EVERY provider: no agent, no
-    # tokens - same engine the mock agent uses. The exchange is
-    # still bridged into the model session afterwards (session_log) so a
-    # follow-up question to the agent has the context.
+    # A slash command runs no model, for any provider. Its exchange still goes
+    # into the model session (session_log), so a follow-up has the context.
     command_events = commands.dispatch(
         message,
         user,
@@ -1433,14 +1311,13 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             request.app.state.skein_registry.policy_engine,
             subject,
             "human",
-            # claimed above - /remember files against this thread's linked
-            # engagement, and the claim is what proves the id is the caller's
+            # claimed above, so /remember can file against this thread's
+            # engagement
             thread_id=ui_thread,
         ),
     )
     if req.attachments and (command_events is not None or flock_def is not None):
-        # the file was uploaded (and counts against the quota), and these
-        # paths take text only: say so rather than answer as if it was read
+        # the file counts against the quota, and these paths take text only
         return await _refusal(
             "The attached file was not read. Slash commands and /flock take text only."
             " Send the file in a plain message or with /as."
@@ -1448,34 +1325,30 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
     if command_events is not None:
 
         async def command_stream():
-            # user turn first, assistant turn in finally: a cancelled stream
-            # (stop button, tab close, thread switch) must not lose history
+            # the user turn first and the answer in a finally: a stopped stream
+            # keeps its history
             await run_in_threadpool(_log_turn, ui_thread, user, "user", message)
             receipts.start()
             parts: list[str] = []
-            # the model's copy of the exchange: everything the user read
-            # except the 🔧 chip markup, which is UI chrome, not content
+            # what the model reads later: the same words without the tool chips
             model_parts: list[str] = []
             closed = False
 
             def _close_turn() -> None:
-                # idempotent for the same reason the agent turn's is (stream()
-                # below): the cancelled path and the normal path can both reach it
+                # the cancelled path and the normal path can both reach this
                 nonlocal closed
                 if closed:
                     return
                 closed = True
                 _log_turn(ui_thread, user, "assistant", "".join(parts))
-                # a follow-up question about this output goes to the agent -
-                # replay the exchange into its session so it has the context
-                # (unless an agent turn holds the session right now: the
-                # turn's in-memory message index would collide with bridged
-                # rows). The window between this check and the write is
-                # ACCEPTED: an agent turn starting in it still races, but
-                # closing that needs the SDK's writes inside our transaction
-                # for a whole streaming turn. The bridge itself commits
-                # atomically (session_log); the residue is one overwritten
-                # exchange when a user message races a command turn's close.
+                # A follow-up question goes to the agent, so its session needs
+                # this exchange. Not during an agent turn: its in-memory
+                # message index collides with these rows.
+                #
+                # Accepted: an agent turn that starts between this check and
+                # the write still races, and one exchange is overwritten. To
+                # close that, the SDK's writes must be in our transaction for a
+                # whole turn.
                 if chat_threads.model_turn_active(ui_thread):
                     logging.getLogger("skein.chat").info(
                         "session bridge skipped, agent turn in flight (thread=%s)", ui_thread
@@ -1498,8 +1371,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                         parts.append(line)
                         model_parts.append(line)
                         yield _sse({"type": "receipt", **r})
-                # mirror pump(): a receipt recorded after the generator's last
-                # yield must not vanish from stream, transcript, and bridge
+                # a receipt after the generator's last yield must not be lost
                 for r in receipts.drain():
                     line = _receipt_line(r)
                     parts.append(line)
@@ -1508,9 +1380,8 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                 await run_in_threadpool(_close_turn)
             except Exception as exc:
                 logging.getLogger("skein.chat").exception("command failed (user=%s)", user)
-                # A service refusal (ValueError, the 4xx class) is written for
-                # the reader. Anything else is a server fault whose text can
-                # name the database host, port, and role.
+                # A service refusal is written for the reader. Any other fault
+                # can name the database host, port and role.
                 shown = (
                     str(exc)
                     if isinstance(exc, ValueError)
@@ -1520,45 +1391,31 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                 yield _sse({"type": "error", "message": shown})
                 await run_in_threadpool(_close_turn)
             finally:
-                # sync, for the reason the agent turn's finally gives (stream()
-                # below): an await here would drop the transcript and the bridge
+                # sync: in a stopped stream, an await here raises and the
+                # transcript is lost
                 _close_turn()
             yield _sse({"type": "done"})
 
-        # NOT titled, unlike the two model-running responses below. The
-        # comment above this dispatcher is the reason: a slash command is
-        # deterministic for every provider, no agent and no tokens. Summarize
-        # here and "/help" on a fresh thread buys a model call, on the one
-        # path built to never need one. The refusal streams above (a usage
-        # string, a slug clash, an fb: guard) are untitled for the same
-        # reason - they log the message and run nothing.
+        # No title for a command: it runs no model, and /help on a new thread
+        # must not buy a model call.
         return _event_stream(command_stream())
 
     if flock_def:
-        # Charged HERE, and on the `chat` bucket rather than a bucket of its
-        # own: one turn runs an agent loop per member plus the merge, so a
-        # single chat slot would buy several turns of model spend. ONE slot is
-        # already spent by this point - the top-of-route check above - hence
-        # the -1. That slot stays spent even when this call refuses.
-        # Placement is load-bearing twice over. Inside the /flock parse `try`
-        # above, its `except ValueError` would render the cap as an SSE text
-        # line while the identical `chat` cap on this route answers 429
-        # (routes/api.py::post_key_request carries the same warning). Before
-        # get_flock, the member count is not known yet. Nothing has run a
-        # model by now, so a refusal here costs the caller nothing.
+        # One turn runs an agent per member and the merge, so it costs that
+        # many `chat` slots. The check at the top already took one. Not in the
+        # `try` above: its `except ValueError` turns the cap into text, and
+        # this route answers it with a 429.
         ratelimit.check(
             "chat",
             user,
             cost=len(flock_def["members"]) + int(flock_def["synthesis"]) - 1,
         )
-        # the person's /model pick applies here as on the solo path; a member
-        # with its own persona model still wins through model_in_force
+        # The person's /model pick applies here too. A member with its own
+        # persona model still uses that one (model_in_force).
         team_model = await run_in_threadpool(chat_threads.thread_model, ui_thread) or (
             await run_in_threadpool(model_in_force)
         )
-        # the turn guard is skipped on purpose: it re-prompts ONE agent to file
-        # what a filing-shaped message asked for, and a flock turn has N heads
-        # and no write path of its own (docs/FLOCKS.md)
+        # no turn guard: a flock turn is consultative (docs/FLOCKS.md)
         return _event_stream(
             _flock_stream(
                 flock_def,
@@ -1574,16 +1431,14 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         )
     thread_id = ui_thread
     if persona:
-        # stable, untruncated suffix: session_store._THREAD_SESSION finds
-        # <thread>:<slug> by its exact base (already capped at 64), so a
-        # deleted chat takes its persona sessions with it. Truncating the
-        # joined id can drop the suffix and land the persona on the base
-        # thread's own session.
+        # session_store._THREAD_SESSION finds <thread>:<slug> by its exact
+        # base, so a deleted chat takes its persona sessions with it. A
+        # truncated id can lose the suffix and land on the chat's own session.
         thread_id = chat_threads.persona_session_id(thread_id, persona)
     masthead = ""
     if persona:
-        # deterministic nameplate for EVERY provider, once per thread - who
-        # answered must never depend on whether the model signs its work
+        # once per thread, for every provider: who answered must not depend on
+        # whether the model signs its work
         if persona in extension_specialists:
             extension = extension_specialists[persona]
             pdef = {
@@ -1594,9 +1449,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             }
         else:
             pdef = await run_in_threadpool(personas.get_persona, persona)
-        # provider-neutral once-per-persona-per-thread check: transcripts are
-        # logged under the BASE thread id (the mock path never creates a
-        # session row, and the suffixed id never appears in chat_messages)
+        # looked up in the transcript, which is under the base thread id
         if not await run_in_threadpool(
             chat_threads.thread_contains, ui_thread, f"**{pdef['name']}**"
         ):
@@ -1605,26 +1458,22 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             if pdef["disclosure"]:
                 masthead += f"\n> {pdef['disclosure']}\n"
             masthead += "\n"
-    # Resolved BEFORE the agent is built: an id that is absent or belongs to
-    # somebody else must be a 404 the client can act on, not an error frame
-    # part-way through a stream whose user turn is already in the transcript.
-    # A BENCH persona can override the model, and that override rides the same
-    # ladder the agent build uses - so an attachment is judged against what the
-    # turn actually runs on. An extension specialist is not on the bench and
-    # has no behavior row (personas.behavior raises for its slug); it runs the
-    # deployment model, which is what an empty override resolves to.
+    # Before the agent is built: an id that is absent or belongs to someone
+    # else must be a 404, not an error in a stream whose question is already
+    # saved. Judged against the model that the turn uses, so a persona's own
+    # model counts. An extension specialist is not on the bench, and
+    # personas.behavior raises for it.
     persona_model = ""
     if persona and persona not in extension_specialists:
         persona_model = (await run_in_threadpool(personas.behavior, persona))["model"]
-    # Freeze the TEAM default separately. A persona still wins for the outer
-    # agent, while nested planners and titles stay on the team model.
+    # frozen apart from the persona's model: nested planners and titles stay on
+    # the team model
     team_model = await run_in_threadpool(model_in_force)
-    # the person's own /model pick for this chat outranks a persona's default:
-    # it is the one explicit choice in the ladder, and /model default undoes it
+    # the person's own /model pick is the one explicit choice, so it wins
     thread_model = await run_in_threadpool(chat_threads.thread_model, ui_thread)
     resolved_model = thread_model or persona_model or team_model
-    # the main turn only: a planner, consult, summary, or title call that
-    # inherits a level pays for reasoning nobody reads (team_agent.build_agent)
+    # the main turn only: a nested call with a level pays for reasoning that
+    # nobody reads (team_agent.build_agent)
     reasoning, _ = await run_in_threadpool(
         settings.turn_reasoning,
         resolved_model,
@@ -1638,14 +1487,11 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
             chat_threads.start_model_turn, thread_id, user, req.attachments
         )
     except db.ResourceBusy as exc:
-        # its own sentence, not the generic database_busy_handler one: a turn
-        # still running (or a provider hang holding it) is not a busy database,
-        # and "the database is busy" sends the reader to the wrong fix
+        # its own sentence: a turn that still runs is not a busy database
         raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "5"}) from exc
     try:
         with leases.held(turn_key):
-            # threadpool, not inline: build_agent restores the whole session
-            # transcript from the database before it returns
+            # build_agent reads the whole session transcript from the database
             agent = await run_in_threadpool(
                 build_agent,
                 thread_id,
@@ -1684,72 +1530,60 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         try:
             with leases.held(turn_key):
                 seen_tools: set[str] = set()
-                # slugs whose answer already carries a heading this turn, and the
-                # record of which specialists actually spoke - the turn guard reads it
-                # so a consulted name is not then reported as unreached
+                # `headed`: the tool calls whose section has a heading.
+                # `consulted`: who answered, so the turn guard does not report
+                # them as not reached.
                 consulted: set[str] = set()
                 headed: set[str] = set()
-                # a specialist's heading owns every line under it until something ends
-                # the block. The orchestrator is told to add framing AFTER a consult,
-                # so without this its words render as the specialist's.
+                # A specialist's heading owns every line under it until the
+                # section closes. The Chief of Staff adds its own words after a
+                # consult, and without this they read as the specialist's.
                 open_section = False
                 transcript: list[str] = [masthead] if masthead else []
                 any_receipt = False
                 filed = False  # wrote/queued only - a failed write must not tie a knot
-                # user turn first, assistant turn in finally: a cancelled stream
-                # (stop button, tab close, thread switch) keeps the partial exchange
-                # the transcript records the NAMES, never the bytes: a reloaded
-                # thread has to show that a file was part of the question, and
-                # chat_messages is a text store read back into the composer
+                # The user turn first and the answer in a finally: a stopped
+                # stream keeps its history. It records the names of the files,
+                # never the bytes.
                 await run_in_threadpool(
                     _log_turn, ui_thread, user, "user", _with_attachments(message, attached)
                 )
-                # identity is set INSIDE the generator: tool calls run during this
-                # iteration, in this context - proposals sign the persona's name
+                # inside the generator: the tool calls run in this context
                 token = set_agent_identity(persona or "agent")
-                # the head every receipt's actor is compared against (_attributed):
-                # the same name the identity above signs the turn's own writes with
+                # the name that a receipt's actor is compared with
+                # (_attributed)
                 turn_head = persona or "agent"
-                # the requester is set on BOTH paths, not only for personas: proposals
-                # carry the human who asked (requested_by, tools/_gate.py), and the
-                # gate's write bucket keys on the requester - left empty here, every
-                # turn falls back to the default identity "agent" and shares ONE
-                # team-wide 30/min bucket, so person B's write is refused because
-                # person A is mid-turn
+                # For every turn, not only a persona's: a proposal names the
+                # person who asked, and the gate counts writes per requester.
+                # Without it, all turns share one budget under the name
+                # "agent", and one person's turn blocks another's.
                 req_token = set_requester_identity(user)
                 policy_token = set_policy_engine(request.app.state.skein_registry.policy_engine)
                 subject_token = set_policy_subject(subject)
                 rv_token = set_requester_viewer(viewer)
                 if masthead:
-                    # its own frame type, not "text": a text frame fills the bubble
-                    # and hides the working indicator (components/thread.tsx Empty
-                    # slot) for the whole model wait, which on a persona turn is the
-                    # only wait there is. The client prepends it to the first word.
+                    # Its own frame type: a text frame fills the bubble and
+                    # hides the working indicator for the whole model wait. The
+                    # client puts it before the first word.
                     yield _sse({"type": "masthead", "text": masthead})
-                # Seeded from the specialists the USER named, not from the constant
-                # alone: the cap exists to bound consults the MODEL chose on its own,
-                # and a message naming three specialists must not have the third
-                # silently dropped. Only the Chief of Staff holds the tool, so a
-                # persona turn opens no budget (agents/team_agent.py::build_agent).
+                # Every specialist that the person named gets a consult: the
+                # cap limits the ones that the model picks by itself. A persona
+                # turn has no consult tool.
                 if not persona:
                     start_consults(await run_in_threadpool(_consult_budget, message))
                 receipts.start()
                 closed = False
 
                 def _close_turn() -> None:
-                    # idempotent: the threadpool call below can be cancelled at
-                    # anyio's checkpoint or limiter wait BEFORE its thread starts
-                    # (then the finally's sync call writes), and once the thread HAS
-                    # started it runs to completion - the flag set here is what
-                    # stops the finally from writing the turn a second time
+                    # The threadpool call below can be cancelled before its
+                    # thread starts, and then the finally writes the turn. Once
+                    # the thread has started, this flag stops a second write.
                     nonlocal closed
                     if closed:
                         return
                     closed = True
-                    # ui_thread, not the session id: a persona session id is
-                    # <thread>:<slug> (chat_threads.persona_session_id), which would
-                    # break the join that lands spend on an engagement.
-                    # agent_name already records which head spent it.
+                    # ui_thread, not the session id: `<thread>:<slug>` breaks
+                    # the join that puts spend on an engagement
                     _log_usage(agent, ui_thread, agent_name=persona or "chief-of-staff")
                     _log_turn(ui_thread, user, "assistant", "".join(transcript))
 
@@ -1775,11 +1609,10 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                                 transcript.append(f"\n\n*🔧 {name}…*\n\n")
                                 yield _sse({"type": "tool", "name": name})
                         elif "tool_stream_event" in event:
-                            # A consulted specialist, streaming its own answer while
-                            # the tool that built it is still running. Without this
-                            # branch the reader watches a frozen `*🔧 …*` line for a
-                            # whole agent loop: strands surfaces an async-generator
-                            # tool's yields as ToolStreamEvent and nothing else does.
+                            # A consulted specialist streams its answer while
+                            # its tool still runs. Without this branch, the
+                            # reader sees a frozen tool line for a whole agent
+                            # loop.
                             payload = event["tool_stream_event"].get("data")
                             slug = (
                                 payload.get("skein_consult", "")
@@ -1789,46 +1622,38 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                             text = payload.get("text", "") if slug else ""
                             channel_receipt = payload.get("receipt") if slug else None
                             if slug and channel_receipt:
-                                # a receipt that rode the consult's own channel
-                                # (team_agent.py::consult_specialist drains its isolated
-                                # box beside the text) - placement by data. The section
-                                # heading names the author, so _attributed with the
-                                # SLUG as head strips the redundant suffix, exactly as
-                                # the flock's per-member drain does.
+                                # A receipt from the consult's own channel
+                                # (team_agent.py::consult_specialist). The
+                                # section heading names the author, so
+                                # _attributed drops it.
                                 any_receipt = True
                                 filed = filed or channel_receipt["kind"] in ("wrote", "queued")
                                 r = _attributed(channel_receipt, slug)
                                 transcript.append(_receipt_line(r))
                                 yield _sse({"type": "receipt", **r})
                             if slug and text:
-                                # keyed on the tool CALL, not the slug: the budget
-                                # allows consulting one specialist twice, and keying on
-                                # the slug would drop the second heading and merge two
-                                # answers into one block (_masthead says why)
+                                # by tool call, not by slug: one specialist can
+                                # be consulted two times, and its second answer
+                                # needs a heading too
                                 call = (
                                     event["tool_stream_event"]
                                     .get("tool_use", {})
                                     .get("toolUseId", slug)
                                 )
                                 if call not in headed:
-                                    # the heading is rendered HERE, not by the model
-                                    # and not by the tool: who answered must never
-                                    # depend on whether the model signs its work
-                                    # (the same rule the /as masthead above follows)
+                                    # rendered here: who answered must not
+                                    # depend on whether the model signs its
+                                    # work
                                     headed.add(call)
                                     consulted.add(slug)
                                     open_section = True
                                     card = (await run_in_threadpool(flocks.member_cards, [slug]))[0]
-                                    # the rule separates two sections; above the FIRST
-                                    # thing in the bubble it reads as a torn-off
-                                    # fragment, which is why _flock_stream skips it too
                                     head = (_SECTION_RULE if transcript else "") + _masthead(card)
                                     transcript.append(head)
                                     yield _sse({"type": "text", "text": head})
                                 transcript.append(text)
                                 yield _sse({"type": "text", "text": text})
-                        # a write's outcome is a FACT the UI states, not a claim the
-                        # model makes - drained as it happens, so it lands with the
+                        # drained as it happens, so a receipt lands with the
                         # tool call that caused it
                         for r in receipts.drain():
                             any_receipt = True
@@ -1847,8 +1672,8 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                 try:
                     async for chunk in pump(prompt):
                         yield chunk
-                    # the turn is closing: a filing request that wrote nothing must say
-                    # so, because silence reads as success
+                    # a filing request that wrote nothing must say so, because
+                    # silence reads as success
                     note = turn_guard.unfiled(message, any_receipt)
                     if note and turn_guard.reprompt_enabled():
                         async for chunk in pump(turn_guard.OBJECTION):
@@ -1858,9 +1683,9 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                         transcript.append(_receipt_line(note))
                         yield _sse({"type": "receipt", **note})
                     else:
-                        # only when `note` did not fire: on "todo: ask @mira ..." that
-                        # filed nothing both fire, and this one's detail tells the
-                        # author to use the capture prefix they already typed
+                        # Only without a `note`: on "todo: ask @mira ..." both
+                        # apply, and this one tells the author to use the
+                        # prefix that they typed.
                         miss = await run_in_threadpool(
                             turn_guard.unnotified,
                             message,
@@ -1876,12 +1701,10 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                         await run_in_threadpool(fieldguide.mark, user, "chat_capture")
                     if consulted:
                         await run_in_threadpool(fieldguide.mark, user, "consult")
-                    # one more drain before the turn closes: a specialist write that
-                    # finishes in a threadpool AFTER pump's last drain lands in a box
-                    # nothing reads again - the proposal sits in the inbox while the
-                    # chat says nothing filed it. A receipt later than this drain is
-                    # genuinely unreachable here; the durable inbox row is the
-                    # backstop, and this comment is the record of that decision.
+                    # A specialist's write that finishes in a thread after
+                    # pump's last drain sits in the Inbox while the chat says
+                    # nothing. Accepted: a receipt later than this drain is not
+                    # shown, and the Inbox row remains.
                     for r in receipts.drain():
                         r = _attributed(r, turn_head)
                         transcript.append(_receipt_line(r))
@@ -1901,8 +1724,9 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                     yield _sse({"type": "error", "message": fault})
                     await run_in_threadpool(_close_turn)
                 finally:
-                    # an abandoned stream may be finalized in a foreign context,
-                    # where reset raises - identity is per-task, so it can't leak
+                    # An abandoned stream is finalized in another context,
+                    # where reset raises. The identity is per task, so it
+                    # cannot leak.
                     try:
                         reset_agent_identity(token)
                         reset_requester_identity(req_token)
@@ -1912,12 +1736,10 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                         reset_team_model_snapshot(model_token)
                     except ValueError:
                         pass
-                    # sync fallback for the CANCELLED stream (stop button, tab
-                    # close): inside the cancelled scope an await in finally raises
-                    # instead of running - threadpooling this branch would drop usage
-                    # accounting and the partial transcript exactly then. Runs
-                    # unconditionally; _close_turn's own flag makes a turn the
-                    # threadpool already closed a no-op.
+                    # Sync, for a stopped stream: an await in a cancelled scope
+                    # raises, and the usage row and the partial answer are
+                    # lost. After a normal close, _close_turn's flag makes this
+                    # do nothing.
                     try:
                         _close_turn()
                     finally:
@@ -1925,10 +1747,10 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                             chat_threads.finish_model_turn(thread_id, turn_key)
                 yield _sse({"type": "done"})
         finally:
-            # The finally inside covers a turn that ran. This one covers a
-            # cancel on the awaits before it (the masthead yield, the user
-            # row, the consult budget), where nothing else releases the
-            # lock. The release is token-checked, so a second one is a no-op.
+            # For a stop on an await before the inner finally (the masthead,
+            # the user row, the consult budget), where nothing else releases
+            # the lock. The release checks its token, so a second one does
+            # nothing.
             with contextlib.suppress(Exception):
                 chat_threads.finish_model_turn(thread_id, turn_key)
 

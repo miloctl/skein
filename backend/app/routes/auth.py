@@ -24,8 +24,8 @@ def auth_settings(request: Request) -> AppSettings:
 
 def _origin(value: str) -> str:
     try:
-        # urlsplit removes tabs/newlines and empty query fragments. An Origin
-        # header must not acquire an approved meaning through that cleanup.
+        # urlsplit drops tabs, newlines and an empty query, so a header that is
+        # not an allowed origin can become one.
         if (
             any(ord(char) <= 32 or ord(char) == 127 for char in value)
             or "?" in value
@@ -75,8 +75,8 @@ def require_browser_origin(request: Request, *, required: bool = True) -> str:
         return ""
     origin = _origin(raw)
     allowed = {_origin(value) for value in settings.cors_origins}
-    # A same-origin API needs no CORS grant. Forwarded host/protocol headers
-    # are not used: an arbitrary caller must not create an approved origin.
+    # A same-origin API needs no CORS grant. Forwarded host and protocol
+    # headers are not used: any caller can send them.
     allowed.add(_origin(f"{request.url.scheme}://{request.url.netloc}"))
     if not origin or origin not in allowed:
         raise PublicError(
@@ -123,7 +123,7 @@ class TokenIn(BaseModel):
     code: str = Field("", max_length=4096)
     code_verifier: str = Field("", max_length=128)
     redirect_uri: str = Field("", max_length=2048)
-    # Retain the field only to return a clear refusal to an old browser bundle.
+    # kept only to give an old browser bundle a clear refusal
     refresh_token: str = Field("", max_length=4096)
 
 
@@ -199,8 +199,8 @@ def post_token(body: TokenIn, request: Request, response: Response):
     except oidc.OIDCError as exc:
         log.error("identity provider returned an unusable token (%s)", _fault_class(exc))
         raise HTTPException(502, oidc.SIGNIN_UNUSABLE) from exc
-    # The same reserved, ambiguous, inactive and machine-identity walls as a
-    # direct bearer request must hold before a browser receives a session.
+    # The walls of a direct bearer request must hold before a browser gets a
+    # session: reserved, ambiguous, inactive and agent names.
     from .deps import INACTIVE, _resolve
 
     request.state.auth_claims = claims
@@ -209,8 +209,8 @@ def post_token(body: TokenIn, request: Request, response: Response):
     except HTTPException as exc:
         if exc.status_code != 403 or exc.detail == INACTIVE:
             raise
-        # A claim can contain provider-controlled text. Do not reflect that
-        # name through an identity-collision or machine-identity refusal.
+        # The detail can hold text from the provider's claim, so it is not
+        # sent.
         log.error("identity provider claim conflicts with an existing identity")
         raise HTTPException(403, oidc.SIGNIN_UNUSABLE) from exc
     issued = browser_sessions.create_oidc_session(payload, claims, mode=settings.auth_mode)
@@ -242,8 +242,8 @@ def get_session(request: Request, response: Response):
     if settings.auth_error:
         raise HTTPException(503, settings.auth_error)
     response.headers["Cache-Control"] = "no-store"
-    # Never clear cookies here: a late anonymous response could erase a newer
-    # login's cookie. Only serialized login/logout requests change cookies.
+    # No cookie is cleared here: a late anonymous answer can delete the cookie
+    # of a newer sign-in. Only sign-in and sign-out change cookies.
     return browser_sessions.metadata(
         request.cookies.get(browser_sessions.COOKIE_NAME, ""), mode=settings.auth_mode
     )
@@ -277,7 +277,8 @@ def delete_session(request: Request, response: Response):
     sign-out endpoint, is where the browser goes next to end its provider
     session as well."""
     origin = require_browser_origin(request)
-    # the mode only: sign-out must work while authentication is misconfigured
+    # No auth_error check: sign-out must work while authentication is
+    # misconfigured.
     settings = auth_settings(request)
     cookie = request.cookies.get(browser_sessions.COOKIE_NAME, "")
     if browser_sessions.csrf_token(cookie) and not browser_sessions.validate_binding(
