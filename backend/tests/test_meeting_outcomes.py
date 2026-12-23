@@ -13,11 +13,17 @@ from app.services import insights, schedule, scope
 
 
 def _past(
-    hours: int, title: str = "Weekly sync", attendees: str = "a, b, c", length: float = 1.0
+    hours: int,
+    title: str = "Weekly sync",
+    attendees: str = "a, b, c",
+    length: float = 1.0,
+    now: datetime | None = None,
 ) -> int:
     """A finished meeting. Naive UTC, which is what `_canon` stores - a bare
-    `datetime.now()` here would share the bug it is meant to catch."""
-    start = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=hours)
+    `datetime.now()` here would share the bug it is meant to catch. A test that
+    pins the clock of `schedule` must pass the same instant as `now`."""
+    now = now or datetime.now(UTC)
+    start = now.replace(tzinfo=None) - timedelta(hours=hours)
     eid = schedule.schedule_event(
         title,
         start.isoformat(timespec="minutes"),
@@ -32,7 +38,7 @@ def _past(
     # purpose, so a fixture that skips this pins the wrong rule.
     db.execute(
         "UPDATE events SET created_at = ? WHERE id = ?",
-        ((datetime.now(UTC) - timedelta(days=1, hours=hours)).isoformat(), eid),
+        ((now - timedelta(days=1, hours=hours)).isoformat(), eid),
     )
     return eid
 
@@ -217,7 +223,7 @@ def test_a_meeting_written_down_after_it_started_is_not_asked_about(client, monk
     assert not (titles & asked), "a ritual created after its own start time was asked about"
 
     # a meeting that WAS on the calendar before it ran is still asked about
-    eid = _past(schedule.OUTCOME_ASK_AFTER_HOURS + 1)
+    eid = _past(schedule.OUTCOME_ASK_AFTER_HOURS + 1, now=evening)
     assert eid in {e["id"] for e in schedule.meetings_awaiting_outcome(scope.Viewer("ava", True))}
 
 

@@ -23,16 +23,14 @@ from ..extensions.policy import (
 )
 from ..services import policy_context, scope
 
-# These stock writers have specialized sponsor, receipt, or artifact rules.
-# The wrapper adds workplace policy without replacing those rules.
+# These writers skip tools/_gate.py for their own sponsor, receipt or artifact
+# rules. The wrapper adds workplace policy to those rules.
 SPECIALIZED_WRITE_TOOLS = frozenset(
     {
         "claim_delegated_task",
         "report_progress",
         "submit_for_acceptance",
         "generate_handoff",
-        # the delegate's comment on its own task: the direct path never
-        # reaches the gate, where every other agent comment is decided
         "post_comment",
     }
 )
@@ -44,11 +42,9 @@ def _name(tool: Any) -> str:
 
 def _resource(arguments: dict[str, Any]) -> PolicyResource:
     for key, value in arguments.items():
-        # A model sends "42" as often as 42, and Strands coerces the string
-        # to int with pydantic AFTER this policy check runs. int() here must
-        # be as wide as that coercion, or ' 42', '+42' and '4_2' pass as a
-        # generic `tool` resource while the delegate writes to the real
-        # task, skipping its task-scoped rules.
+        # Strands coerces the argument with pydantic AFTER this check. int()
+        # must accept all that pydantic accepts (' 42', '+42', '4_2'), or the
+        # decision is about no task and the delegate writes to one.
         if isinstance(value, str):
             with contextlib.suppress(ValueError):
                 value = int(value)
@@ -57,9 +53,8 @@ def _resource(arguments: dict[str, Any]) -> PolicyResource:
         entity = key.removesuffix("_id")
         if entity == "project":
             entity = "engagement"
-        # Hold the row this decision is about, before reading it. Same rule
-        # and same lock order as every other enforcement point - see
-        # services/policy_context.py::hold_resource.
+        # Held BEFORE it is read, or a concurrent relink moves the row to a
+        # project whose rule did not decide (policy_context.hold_resource).
         policy_context.hold_resource(entity, value)
         attributes = (
             policy_context.existing("task", value)
@@ -85,11 +80,9 @@ def _error(tool_use: dict[str, Any], detail: str, status: str = "failed") -> dic
     }
 
 
-# The one invocation_state entry a resumed call reads. An allowlist, never a
-# "keep what serializes" filter: strands also puts `messages` (the whole
-# chat) and `system_prompt` (the requester's addressed memories) there, and
-# extension_review_invocations keeps what it stores forever, past chat
-# delete and memory forget.
+# An allowlist, never "keep what serializes": strands also puts the whole chat
+# and the system prompt there, and extension_review_invocations outlives a chat
+# delete.
 _REPLAYED_STATE = ("request_state",)
 
 
@@ -172,15 +165,16 @@ class GovernedCoreTool(AgentTool):
             )
             if self.effect != "write":
                 return [event async for event in events]
-            # Strands stops after the terminal tool event. Yielding it inside
-            # this transaction closes the generator and rolls the write back.
+            # Collected, never yielded from inside the transaction: strands
+            # closes the generator after the terminal event, which rolls the
+            # write back.
             with db.transaction():
                 return [event async for event in events]
 
-        # On a worker thread with its own loop (asyncio.to_thread copies the
-        # context: identity, policy engine, receipts). The pool wait, the
-        # policy hold and the ledger flush are blocking I/O, and on the event
-        # loop a held row freezes every open chat stream in the process.
+        # On a worker thread with its own loop. The pool wait and the policy
+        # hold block, and on the event loop they stop every open chat stream.
+        # asyncio.to_thread copies the context, so identity and receipts
+        # follow.
         for event in await asyncio.to_thread(lambda: asyncio.run(collect())):
             yield event
 

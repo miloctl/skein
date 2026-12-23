@@ -965,6 +965,13 @@ def test_requester_strength_is_the_credentials_not_the_viewers(fresh_db):
 
     with _turn("ava", shared_chat=True):
         assert identity.strong_requester() == "ava"
+    # the credential proves one name, never another person's
+    with _turn("ava"):
+        requester = identity.set_requester_identity("bo")
+        try:
+            assert identity.strong_requester() == ""
+        finally:
+            identity.reset_requester_identity(requester)
     with _turn("ava", strong=False):
         viewer = identity.set_requester_viewer(scope.Viewer("ava", True))
         try:

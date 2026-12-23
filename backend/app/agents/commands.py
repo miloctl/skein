@@ -38,12 +38,9 @@ from ..services import (
     wording,
 )
 
-# Handlers below call services through run_in_threadpool, never inline: these
-# async generators run on the event loop the chat route shares with every open
-# SSE stream. Concrete case: with SKEIN_EMBEDDINGS=1 a hung embedding endpoint
-# inside search.search blocks the loop for up to 5s - every concurrent chat
-# stream freezes with it. main.py's perimeter middleware documents the same
-# rule for auth lookups.
+# Handlers call services through run_in_threadpool, never inline. They run on
+# the event loop that carries every open chat stream, and one hung embedding
+# call inside search.search stops all of them for 5 seconds.
 
 Event = dict
 
@@ -55,10 +52,8 @@ class CommandAccess:
     policy: PolicyEngine
     subject: PolicySubject
     origin: str
-    # the CLAIMED thread this command ran in ("" outside a chat turn - the
-    # mock agent's direct dispatch, tests). /remember reads it to file
-    # against the thread's linked engagement; the route claims the id before
-    # dispatching, so it is proved to be the caller's.
+    # The thread this command ran in, or "" outside a chat turn. The route
+    # claims the id before it dispatches, so it is proved to be the caller's.
     thread_id: str = ""
 
 
@@ -139,8 +134,6 @@ async def _delta(
     for item in out["items"]:
         mark = {"worse": "▼", "better": "▲"}.get(item["direction"], "•")
         lines.append(f"{mark} {item['headline']}")
-        # the receipt, always: this list is deterministic and a reader must be
-        # able to check any line without leaving the answer
         lines += [f"  - {r['message']}" for r in item["receipts"]]
     yield {"data": "\n".join(lines)}
 
@@ -227,13 +220,12 @@ async def _search(
 
     hits = await run_in_threadpool(read_search)
     if config.EMBED_READY:
-        # the search box carries this notice (docs/VISIBILITY.md); the
-        # command is the other place a person types a query
+        # the same notice as the search box (docs/VISIBILITY.md)
         yield {"data": "The query text is sent to the embeddings provider.\n\n"}
     if not hits:
         yield {"data": f'No matches for "{args}".'}
     else:
-        # FTS marks hits with <b>…</b>; chat renders markdown, not raw HTML
+        # chat renders markdown, and the search snippet marks hits with <b>
         body = "\n".join(
             "- [{entity} #{id}] **{title}** - {snippet}".format(
                 entity=h["entity"],
@@ -485,8 +477,6 @@ async def _remember(
     if args.lower().startswith("fb:"):
         yield {"data": wording.private_feedback_agent_refusal()}
         return
-    # In a thread linked to an engagement, the fact belongs to that
-    # engagement: recall brings it back when this work is discussed.
     engagement_id = 0
     if access and access.thread_id:
         row = await run_in_threadpool(
@@ -495,10 +485,8 @@ async def _remember(
             (access.thread_id, user),
         )
         engagement_id = int(row["engagement_id"] or 0) if row else 0
-    # The engagement's tier and project type, the context
-    # POST /api/engagements/{id}/memory decides on. Decided as an unlinked
-    # workspace write, a rule that refuses memories on a regulated
-    # engagement passed from chat.
+    # The context POST /api/engagements/{id}/memory decides on. Without it, a
+    # rule that refuses memories on a regulated engagement does not apply here.
     linked = (
         await run_in_threadpool(policy_context.existing_scoped, "engagement", engagement_id, viewer)
         if engagement_id
@@ -521,9 +509,8 @@ async def _remember(
     yield _tool_event("remember")
     try:
         if args.lower().startswith("team:"):
-            # the same bar as POST /api/memories/{id}/share and
-            # POST /api/engagements/{id}/memory: the proposal quotes the fact
-            # to its readers under this name, and a typed name is anybody's
+            # The bar of POST /api/memories/{id}/share: the proposal quotes the
+            # fact under this name, and anybody can type a name.
             if not viewer.name:
                 yield {"data": wording.strong_identity_required("Sharing a memory")}
                 return
@@ -536,8 +523,6 @@ async def _remember(
                     " Inbox → Approvals before it steers the agent for everyone."
                 }
                 return
-            # Always a proposal (services/memory.py::propose_engagement_memory
-            # says why), never the direct write below.
             try:
                 p = await run_in_threadpool(
                     lambda: memory.propose_engagement_memory(
@@ -549,10 +534,9 @@ async def _remember(
                     ),
                 )
             except ValueError as exc:
-                # A private or crew engagement's refusal advises "remember the
-                # fact for the team", which /remember team: here does not do.
-                # Any other refusal gets no such advice: a one-person team's
-                # share fails the same way.
+                # Only a private or crew engagement's refusal advises "remember
+                # the fact for the team", which /remember team: does not do in
+                # a linked thread.
                 how = (
                     " In this chat, /remember team: files for this engagement. To share"
                     " the fact with the whole team, send /remember without team:, then"
@@ -569,8 +553,8 @@ async def _remember(
             }
             return
         # A plain /remember is the speaker's own, linked thread or not
-        # (docs/VISIBILITY.md). Filed for the engagement, it would reach the
-        # team queue and a notice that quotes it.
+        # (docs/VISIBILITY.md). Filed for the engagement, it reaches the team
+        # queue.
         m = await run_in_threadpool(
             lambda: memory.remember(args, user=user, actor=user, engagement_id=engagement_id)
         )
@@ -644,8 +628,8 @@ COMMANDS: list[dict] = [
     },
     {
         "name": "model",
-        # brackets: optional. The composer runs the bare command on Enter
-        # (components/thread.tsx run) instead of waiting for the argument.
+        # brackets mean optional: the composer runs the bare command on Enter
+        # (components/thread.tsx)
         "args": "[model]",
         "description": "Pick the model for this chat from the menu, or list the menu",
         "handler": _model,
@@ -656,17 +640,16 @@ COMMANDS: list[dict] = [
         "description": "Pick how much the model reasons in this chat, or list the levels",
         "handler": _reasoning,
     },
-    # handler None: resolved by the chat route (needs the agent layer);
-    # listed here so autocomplete and /help stay a single source of truth
+    # handler None: the chat route runs it. It is listed here for autocomplete
+    # and /help.
     {
         "name": "as",
         "args": "<persona> <message>",
         "description": "Ask a bench persona instead of the Chief of Staff",
         "handler": None,
     },
-    # registered even though the route runs it: dispatch() answers any
-    # UNKNOWN /word with a did-you-mean line, and get_close_matches would
-    # match this one to /flocks - the fan-out would never run
+    # Must be listed although the route runs it: dispatch() answers an unknown
+    # /word with the nearest match, which here is /flocks.
     {
         "name": "flock",
         "args": "<flock> <message>",
@@ -686,10 +669,8 @@ def help_text() -> str:
         for c in COMMANDS
     ]
     if config.EFFECTIVE_PROVIDER == "mock":
-        # mock is reached two ways, and only one of them is about a key: an
-        # unconfigured deployment, or a configured provider that degraded
-        # (bad name, missing key, bad SKEIN_MAX_TOKENS). Claiming "no API
-        # key" for the second sends the operator to fix the wrong thing.
+        # A configured provider that degraded to mock is not an unconfigured
+        # one: "no provider" sends the operator to fix the wrong thing.
         why = (
             "the configured model provider is unavailable - /health names the fault"
             if config.MODEL_PROVIDER_ERROR

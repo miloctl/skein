@@ -905,6 +905,12 @@ def test_a_shared_server_that_is_down_is_not_ready_and_loads_off_the_verdict(
         m._governed("fake-tool", "a")
     assert backing_off.value.code == "MCP_SERVER_UNAVAILABLE"
     assert backing_off.value.retry_after > 10
+    # rounded down, the last second of a backoff reads as a connect in progress
+    monkeypatch.setitem(m._retry_state, "a", (1, time.monotonic() + 0.9))
+    with pytest.raises(m.MCPServerNotReady) as last_second:
+        m._governed("fake-tool", "a")
+    assert last_second.value.code == "MCP_SERVER_UNAVAILABLE"
+    assert last_second.value.retry_after == 1
 
 
 def test_a_turn_closes_another_owners_connection_once_its_row_is_gone(

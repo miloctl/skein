@@ -567,6 +567,36 @@ def test_the_turn_budget_stops_an_unbounded_fan_out(real_provider, monkeypatch):
     assert "consult budget" in third["error"]
 
 
+@pytest.mark.parametrize("refusal", ["unknown name", "rate limit"])
+def test_a_refused_consult_leaves_the_turn_budget_alone(real_provider, monkeypatch, refusal):
+    """A name the model made up must not use up the one consult the person
+    asked for."""
+    from app import ratelimit
+
+    agent = team_agent.build_agent("t-refused")
+    consult = _consult_tool(agent)
+    monkeypatch.setattr(team_agent, "build_agent", lambda *a, **k: _Answering())
+    limits = [refusal == "rate limit", False]
+
+    def check(surface, user, cost=1):
+        if limits.pop(0):
+            raise ratelimit.RateLimited("chat is over its limit. Wait 60 seconds.", 60)
+
+    monkeypatch.setattr(ratelimit, "check", check)
+
+    async def run():
+        identity.start_consults(1)
+        if refusal == "unknown name":
+            limits.pop(0)
+        name = "no-such-head" if refusal == "unknown name" else "code-reviewer"
+        refused = json.loads((await _drain(consult(name, "q")))[-1])
+        return refused, json.loads((await _drain(consult("code-reviewer", "q")))[-1])
+
+    refused, asked = asyncio.run(run())
+    assert "error" in refused
+    assert asked.get("answer"), asked
+
+
 def test_the_budget_is_shared_across_tool_calls_not_reset_by_each(real_provider, monkeypatch):
     """The budget is a LIST in a contextvar for the reason receipts.py holds
     one: each tool call runs in its own task with a COPIED context, so an int
@@ -801,6 +831,44 @@ def test_the_planner_records_its_own_spend(real_provider, monkeypatch, fresh_db)
     assert row["model_id"] == "fake", "priced at a model the planner did not run"
 
 
+def test_the_planner_runs_on_the_team_model_not_the_chats_pick(real_provider, monkeypatch):
+    import strands
+
+    built: list[str] = []
+    monkeypatch.setattr(
+        team_agent, "_model", lambda model_id="", **_: built.append(model_id) or _FakeModel()
+    )
+    monkeypatch.setattr(strands, "Agent", _StubAgent)
+    agent = team_agent.build_agent("t-plan-model", stateless=True, resolved_model="picked-here")
+    assert built == ["picked-here"]
+    _tool_function(agent, "plan_project")("ship the beta")
+    assert built == ["picked-here", ""]
+
+
+def test_a_consulted_specialist_gets_no_remote_tool_and_knows_its_writes_wait(
+    real_provider, monkeypatch
+):
+    """Policy lets a remote READ run without a review, so one flock message
+    would send one call for each member, with arguments that a model chose."""
+    from strands import tool
+
+    from app.agents import mcp_tools
+
+    @tool
+    def remote_write(text: str) -> str:
+        """Write on a remote server."""
+        return text
+
+    monkeypatch.setattr(mcp_tools, "mcp_tools", lambda reserved=None: [remote_write])
+    monkeypatch.setattr(config, "AGENT_REVIEW", False)
+    chat = team_agent.build_agent("t-remote", persona="code-reviewer")
+    asked = team_agent.build_agent("t-remote", persona="code-reviewer", stateless=True)
+    assert "remote_write" in chat.tool_names
+    assert "remote_write" not in asked.tool_names
+    assert "Review mode is OFF" in chat.system_prompt
+    assert "Review mode is ON" in asked.system_prompt
+
+
 def test_a_planner_that_raises_still_records_the_spend(real_provider, monkeypatch, fresh_db):
     """A planning turn that dies mid-loop already consumed tokens. Recording
     only on success loses exactly the turns most worth accounting for."""
@@ -867,6 +935,39 @@ def test_a_specialist_that_never_answers_hits_the_deadline(real_provider, monkey
 
     assert isinstance(events[-1], str), "the LAST yield is the tool result - it must exist"
     assert "before the deadline" in json.loads(events[-1])["error"]
+
+
+def test_the_deadline_bounds_the_whole_answer_not_each_piece(real_provider, monkeypatch):
+    """A specialist that sends one word at a time never misses a deadline that
+    starts again with each word. After the deadline its task stops, so it calls
+    no more tools for a turn that has moved on."""
+    from app.services import tuning
+
+    monkeypatch.setattr(tuning, "member_deadline", lambda: 0.2)
+    stopped: list[bool] = []
+
+    class Dribbles(_Answering):
+        async def stream_async(self, message):
+            try:
+                for _ in range(40):
+                    await asyncio.sleep(0.05)
+                    yield {"data": "word "}
+            except asyncio.CancelledError:
+                stopped.append(True)
+                raise
+
+    agent = team_agent.build_agent("t-dribble")
+    consult = _consult_tool(agent)
+    monkeypatch.setattr(team_agent, "build_agent", lambda *a, **k: Dribbles())
+
+    async def run():
+        events = await _drain(consult("code-reviewer", "q"))
+        await asyncio.sleep(0)
+        return events, list(stopped)
+
+    events, stopped_in_turn = asyncio.run(run())
+    assert "before the deadline" in json.loads(events[-1])["incomplete"]
+    assert stopped_in_turn == [True]
 
 
 def test_a_slow_reader_still_gets_a_tool_result(real_provider, monkeypatch):

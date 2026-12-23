@@ -677,9 +677,9 @@ def _long_chat():
 
 
 def test_a_summary_stores_no_reasoning_in_its_user_message(fresh_db, monkeypatch):
-    """The SDK returns the summary as a USER message with every block the
-    model sent. Anthropic and Bedrock refuse a reasoning block there, and the
-    summary is stored in the session, so every later turn of the chat fails."""
+    """The summary is a USER message. Anthropic and Bedrock refuse a reasoning
+    block there, and the summary is stored in the session, so every later turn
+    of the chat fails. The SDK drops the block (as_user_summary)."""
     from app.agents import team_agent
 
     monkeypatch.setattr(config, "CONTEXT_STRATEGY", "summarize")

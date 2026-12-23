@@ -80,7 +80,7 @@ def test_every_provider_bounds_its_socket(monkeypatch, provider):
     [("openai", "openai"), ("openai_compatible", "openai"), ("anthropic", "anthropic")],
 )
 def test_a_provider_client_gets_the_timeout_class_of_its_own_sdk(monkeypatch, provider, sdk):
-    """openai 3 and anthropic 2 moved to httpx2 and refuse an httpx.Timeout,
+    """openai 3 and anthropic 1 moved to httpx2 and refuse an httpx.Timeout,
     openai only when it sends the first request."""
     _configure(monkeypatch, provider, base_url="http://x/v1" if "compatible" in provider else "")
     timeout = _socket_timeout(team_agent._model())
@@ -712,3 +712,14 @@ def test_the_level_outranks_a_persona_temperature(monkeypatch):
         {"test-model": _entry(high={"thinking": {"type": "adaptive"}, "temperature": 1})},
     )
     assert _request(team_agent._model(temperature=0.3, reasoning="high"))["temperature"] == 1
+
+
+def test_a_failed_settings_read_keeps_the_default_socket_timeout(monkeypatch):
+    """The read runs while the agent is built, so an error here stops the chat."""
+    from app.services import tuning
+
+    def unavailable(_name):
+        raise RuntimeError("connection pool timeout")
+
+    monkeypatch.setattr(tuning, "override_of", unavailable)
+    assert team_agent._read_timeout() == team_agent.READ_TIMEOUT_S

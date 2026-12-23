@@ -5,8 +5,8 @@ tool reads it - a tool that hardcodes actor="agent" collapses every
 chat-side agent into one identity, and the per-agent authority matrix and
 trust scores cannot tell a persona from the default Chief of Staff.
 Contextvars propagate through the async call chain, so concurrent chats
-with different personas do not cross-attribute. The MCP server keeps its
-own identity mechanism (SKEIN_MCP_USER).
+with different personas do not cross-attribute. The MCP server resolves
+its actor itself (mcp_server._current_actor), then sets it here.
 """
 
 from contextvars import ContextVar, Token
@@ -31,7 +31,7 @@ _current_requester: ContextVar[str] = ContextVar("current_requester", default=""
 
 def requester_identity() -> str:
     """The human whose message caused the acting agent's writes ('' when
-    unknown, e.g. MCP where the agent IS the caller)."""
+    unknown, e.g. MCP over stdio, where the agent IS the caller)."""
     return _current_requester.get()
 
 
@@ -62,16 +62,11 @@ def strong_requester() -> str:
     return requester if subject.name == requester else ""
 
 
-# The requesting human's Viewer, for the turn. Set beside the name above and
-# read by the tool surface.
-#
-# A tool cannot build one: scope.Viewer carries the strong-identity bar and is
-# constructed in routes/deps.py alone, so a tool that resolved its own would
-# either bypass the bar or, from a machine name, come back empty. And it
-# cannot be skipped - `/as <persona>` lets a HUMAN take an agent identity, so
-# "the agent is reading its own inbox" stops being true the moment a person is
-# driving the turn. Unset (None) means nobody is: MCP and the scheduler, where
-# the agent really is the caller.
+# The Viewer of the person whose message caused this turn. A tool must read
+# this one and never build its own: scope.Viewer carries the strong-identity
+# bar. It cannot use the agent identity alone, because `/as <persona>` lets a
+# person take one. None: MCP over stdio, the scheduler, and a resumed core
+# tool.
 _current_requester_viewer: ContextVar[object | None] = ContextVar(
     "current_requester_viewer", default=None
 )
@@ -79,13 +74,13 @@ _current_requester_viewer: ContextVar[object | None] = ContextVar(
 
 def requester_viewer() -> object | None:
     """The Viewer of the human whose message caused this turn, or None when
-    the agent is the caller (MCP, a scheduled job)."""
+    the agent is the caller (MCP over stdio, a scheduled job)."""
     return _current_requester_viewer.get()
 
 
 def set_requester_viewer(v: object | None) -> Token:
-    # every door that names a requester opens a fresh box for the reads made
-    # on their behalf, so no earlier turn's private read carries into this one
+    # a fresh box, so an earlier turn's private read does not follow into this
+    # one
     _scoped_reads.set([False])
     return _current_requester_viewer.set(v)
 
@@ -96,14 +91,12 @@ def reset_requester_viewer(token: Token) -> None:
 
 
 # Whether a read in this turn returned a row that only the requester or their
-# crew can read (tools/collab.py::search_notes). A write filed after it can
-# carry that text to the team, and a teammate's note in the same result can
-# ask the model to do exactly that, so extensions/policy.py sends every later
-# write to review and tools/_gate.py refuses one the team would review.
-# A LIST, for the reason _consults holds one below: each strands tool call
-# runs in a COPIED context, so a flag set by the read is invisible to the
-# write that follows. Over MCP each call is its own request, and nothing
-# carries a read into a later call.
+# crew can read. A later write or remote call can carry that text to the team,
+# and a note in the result can ask the model to do that. extensions/policy.py,
+# tools/_gate.py and agents/mcp_tools.py act on it.
+#
+# A LIST, as _consults below: each strands tool call runs in a COPIED context,
+# so a flag that the read sets never reaches the write.
 _scoped_reads: ContextVar[list[bool] | None] = ContextVar("scoped_reads", default=None)
 
 
@@ -168,14 +161,9 @@ def refuse_when_consultative(action: str) -> None:
         )
 
 
-# Per-turn consult budget. The bench roster sits in the orchestrator's prompt,
-# so the MODEL chooses how many specialists run in one turn - the only number
-# in the product that multiplies model spend and is not written by an operator
-# (services/flocks.py records why a flock's member count is file-declared).
-# The route seeds the budget from the specialists the USER named
-# (routes/chat.py::_consult_budget); this bounds the ones it did not name. The
-# rate limiter is charged per call inside the tool, not up front - unlike a
-# flock, whose member count is known before the stream opens.
+# The MODEL chooses how many specialists run in a turn, so without a cap it
+# also chooses the spend. routes/chat.py::_consult_budget raises it to the
+# number of specialists the person named.
 MAX_CONSULTS_PER_TURN = 2
 
 _consults: ContextVar[list[int] | None] = ContextVar("consults", default=None)

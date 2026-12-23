@@ -34,8 +34,8 @@ class MockAgent:
 
     async def stream_async(self, message: str | list["ContentBlock"]):
         if isinstance(message, list):
-            # routes/chat.py::_attachment_prompt puts the user's text LAST, even
-            # when empty. Joining or falling back to earlier blocks turns file
+            # Only the LAST block is the person's text, also when it is empty
+            # (routes/chat.py::_attachment_prompt). Any other block turns file
             # content into commands and capture writes.
             if len(message) > 1:
                 yield {"data": "No model is configured to read attached files.\n\n"}
@@ -62,20 +62,15 @@ class MockAgent:
         yield {"current_tool_use": {"toolUseId": "mock-capture", "name": "capture"}}
         try:
             ratelimit.check("capture", self.user)
-            # The gate's authority row keys on the agent identity; the CONTENT
-            # is the human's own words, transcribed verbatim. Attributing the
-            # payload to the agent makes "q: @mira ..." arrive as a question
-            # the agent asked, and Mira's notification name the agent.
-            # origin="agent" still records which path wrote it.
+            # The gate decides on the agent, and the content is the person's
+            # own words. Attributed to the agent, "q: @mira ..." reaches Mira
+            # as a question the agent asked.
             agent_actor = self.persona or "agent"
-            # the REST capture default (routes/api.py::_personal_default):
-            # "only you" for a strong requester. A workspace default puts
-            # every freeform line in front of the whole roster.
+            # the default of a REST capture (routes/api.py::_personal_default)
             tier = scope.PRIVATE if strong_requester() else scope.WORKSPACE
             kind, entity, payload = capture.plan(text, actor=self.user, origin="agent")
             payload["visibility"] = tier
-            # Capture writes the database and search index. Running it on the
-            # chat event loop would stall every open stream on a busy ledger.
+            # off the event loop, which carries every open chat stream
             encoded = await run_in_threadpool(
                 gated_write,
                 entity,
@@ -154,7 +149,6 @@ class MockExtensionSpecialist:
         self.specialist = specialist
         self.system_prompt = specialist.system_prompt
         self.context = tuple(context)
-        # No model is configured, so no executable tool is exposed.
         self.tool_names: list[str] = []
 
     async def stream_async(self, message: str):
@@ -167,9 +161,7 @@ class MockExtensionSpecialist:
         }
 
 
-# One line per member of a keyless flock turn. This pool is one of the five
-# CLAUDE.md commits to keeping in voice - a future author is expected to feed
-# it. Nothing is asked of the reader here, so warmth is allowed.
+# One of the five pools AGENTS.md commits to keeping in voice.
 _MEMBER_LINES = (
     "I have read it. On a keyless deployment I can hold an opinion, not voice one.",
     "Present, and out of my depth without a model behind me.",
@@ -193,8 +185,8 @@ class MockFlockMember:
         self.name = name or slug
 
     async def stream_async(self, message: str):
-        # deterministic per (member, message): the same question gives the
-        # same transcript, which is what makes the keyless path testable
+        # the same question must give the same transcript, or no test can pin
+        # it
         seed = sum(ord(c) for c in f"{self.slug}{message.strip()}")
         yield {"data": _MEMBER_LINES[seed % len(_MEMBER_LINES)]}
 
@@ -208,7 +200,7 @@ class MockSynthesizer:
         self.answered = answered
 
     async def stream_async(self, message: str):
-        # a count the reader acts on, so it stays plain (CLAUDE.md, the
-        # number clause under "User-visible wording")
+        # a count the reader acts on stays plain (AGENTS.md, "User-visible
+        # wording")
         word = "member" if self.answered == 1 else "members"
         yield {"data": f"{self.answered} {word} answered. No model is configured to merge them."}

@@ -498,3 +498,59 @@ def test_a_linked_team_memory_refusal_names_a_route_that_works(client):
     with client.stream("POST", "/api/chat", json=body, headers=_strong(client)) as resp:
         out = resp.read().decode()
     assert "send /remember without team:" in out
+
+
+def test_remember_tells_the_policy_who_can_read_the_linked_engagement(client):
+    import asyncio
+
+    from conftest import _strong
+
+    from app.extensions.policy import PolicyEngine, PolicySubject
+    from app.services import crews, engagements, scope
+
+    crew = crews.create_crew("ops", actor="tester")
+    eid = engagements.create_engagement(
+        "Beacon", actor="tester", visibility="crew", crew_id=crew["id"]
+    )["id"]
+    _read_chat(client, "hello")
+    linked = client.patch("/api/chats/t", json={"engagement_id": eid}, headers=_strong(client))
+    assert linked.status_code == 200, linked.text
+    asked: list[str] = []
+    engine = PolicyEngine((lambda request: asked.append(request.resource.classification),))
+    access = commands.CommandAccess(engine, PolicySubject("tester", strong=True), "rest", "t")
+
+    async def run():
+        viewer = scope.Viewer("tester", True)
+        return [e async for e in commands.dispatch("/remember a fact", "tester", viewer, access)]
+
+    asyncio.run(run())
+    assert asked == ["crew"]
+
+
+def test_search_marks_its_hits_and_names_who_gets_the_query(fresh_db, monkeypatch):
+    """The index marks a hit with HTML, which chat shows as text. The search
+    waits for the embeddings provider, so on the event loop it stops every
+    open chat stream."""
+    import asyncio
+    import threading
+
+    from app import config
+    from app.services import search
+
+    ran_on: list[int] = []
+
+    def hits(query, **_):
+        ran_on.append(threading.get_ident())
+        return [{"entity": "task", "entity_id": 4, "title": "API", "snippet": "the <b>API</b>"}]
+
+    monkeypatch.setattr(search, "search", hits)
+    monkeypatch.setattr(config, "EMBED_READY", True)
+
+    async def run():
+        out = [e async for e in commands.dispatch("/search api", "tester")]
+        return threading.get_ident(), "".join(e.get("data", "") for e in out)
+
+    loop_thread, text = asyncio.run(run())
+    assert "sent to the embeddings provider" in text
+    assert "the **API**" in text
+    assert ran_on and loop_thread not in ran_on
