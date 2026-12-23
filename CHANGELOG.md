@@ -18,6 +18,14 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Contracts
 
+### Behavior
+
+### Operations
+
+## 0.6.20 - 2026-12-23
+
+### Contracts
+
 - Extension API 1.0.0 is unchanged, and a package needs no new `minimum_core`. The REST edit routes now refuse an unknown field (see Behavior), so a package or a script that calls them must send only the fields that a route declares. The backend now requires the `anthropic` package below version 2. A package that needs version 2 cannot be installed with this release.
 
 ### Behavior

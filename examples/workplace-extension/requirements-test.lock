@@ -194,6 +194,7 @@ anthropic==0.125.0 \
     --hash=sha256:e0cdd336580cb7411c1cdab69f80973e9bf4bff7f8e08141811d46307d45c682
     # via
     #   -c requirements.lock
+    #   skein-agents
     #   strands-agents
 anyio==4.15.1 \
     --hash=sha256:6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101 \
