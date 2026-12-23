@@ -110,6 +110,17 @@ def test_fb_capture_routes_private_and_requires_strong_identity(client, fresh_db
     assert fresh_db.query("SELECT * FROM notes") == []
 
 
+def test_a_labelled_fb_line_is_refused_and_not_filed_for_the_team(client, fresh_db):
+    """capture_body removes the label, so the private line became a team note."""
+    headers = _write_private(client, fresh_db)
+    for text in (f"note: fb: dana - {CANARY}", f"todo: fb: dana - {CANARY}"):
+        r = client.post("/api/capture", json={"text": text}, headers=headers)
+        assert r.status_code == 400
+        assert r.json()["detail"] == "feedback format: fb: <person> - <note>"
+    assert fresh_db.query("SELECT id FROM notes") == []
+    assert fresh_db.query("SELECT id FROM tasks") == []
+
+
 def test_fb_capture_refuses_agents(fresh_db):
     import pytest
 

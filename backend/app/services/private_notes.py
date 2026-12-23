@@ -339,11 +339,10 @@ def one_on_one_brief(
 
 # A bare '-' separates only between spaces, so mary-jane stays one name.
 #
-# The guard also matches "/remember fb: ...". The chat gate, the session bridge
-# and capture must ask this ONE predicate: a narrower one lets a slash prefix
-# carry private text past them, and the capture route skips domain policy for
-# what this matches (tests/test_extension_policy.py).
-FB_GUARD = re.compile(r"^\s*(?:/[a-z]+\s+)?fb:", re.I)
+# The guard also matches "/remember fb: ..." and "note: fb: ...". Chat, the
+# session bridge, ingest and capture must ask this ONE predicate: a narrower
+# one files private text for the team, and the capture route skips policy here.
+FB_GUARD = re.compile(r"^\s*(?:/[a-z]+\s+|[a-z]+(?: [a-z]+)?:\s*)?fb:", re.I)
 _FB = re.compile(r"^\s*fb:\s*(?P<person>.+?)\s*(?:\u2014|:|\s-\s)\s*(?P<body>.+)$", re.I | re.S)
 
 

@@ -233,6 +233,16 @@ def test_a_slash_prefix_does_not_carry_feedback_into_the_queue(client, fresh_db)
     assert fresh_db.query("SELECT 1 FROM pending_changes") == []
 
 
+@pytest.mark.parametrize("label", ["note: ", "todo:", "decided: ", "waiting for: "])
+def test_a_label_does_not_carry_feedback_into_the_queue(client, fresh_db, label):
+    """The label names a record type, so the rest of the line was proposed to
+    the whole team."""
+    body = client.post("/api/ingest", json={"text": f"{label}fb: sam - talks over people"}).json()
+    assert body["skipped_private"] == 1
+    assert body["proposals"] == [] and body["unclassified"] == []
+    assert fresh_db.query("SELECT 1 FROM pending_changes") == []
+
+
 def test_a_promise_in_pasted_notes_keeps_its_date(client, fresh_db):
     """The due date drives every reminder, and capture reads it from the same
     words. Left in the text, the promise is never chased."""

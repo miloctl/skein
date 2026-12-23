@@ -54,14 +54,19 @@ function readyToCapture(text: string): boolean {
   return prefix === null || Boolean(text.slice(prefix[0].length).trim());
 }
 
+// services/private_notes.py FB_GUARD (backend/tests/test_frontend_mirrors.py).
+const FB_GUARD = /^\s*(?:\/[a-z]+\s+|[a-z]+(?: [a-z]+)?:\s*)?fb:/i;
+
 function previewKind(text: string): string {
   const lines = text.split("\n");
   // backend hard-rejects fb: buried in multi-line text - the preview must
   // say so, not claim "task" and then 400
-  if (lines.some((l) => /^\s*fb:/i.test(l))) {
-    return lines.filter((l) => l.trim()).length > 1
-      ? "⚠ will not file - fb: must be captured alone"
-      : "private feedback";
+  if (lines.some((l) => FB_GUARD.test(l))) {
+    if (lines.filter((l) => l.trim()).length > 1)
+      return "⚠ will not file - fb: must be captured alone";
+    return /^\s*fb:/i.test(text)
+      ? "private feedback"
+      : "⚠ will not file - start the line with fb:";
   }
   for (const [kind, re] of RULES) if (re.test(text)) return kind;
   return "note";

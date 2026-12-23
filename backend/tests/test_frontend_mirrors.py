@@ -7,7 +7,15 @@ from pathlib import Path
 
 from conftest import authored_repo_root
 
-from app.services import blockers, capture, chat_threads, engagement_brief, search, work
+from app.services import (
+    blockers,
+    capture,
+    chat_threads,
+    engagement_brief,
+    private_notes,
+    search,
+    work,
+)
 
 FRONTEND = authored_repo_root(Path(__file__)) / "frontend"
 
@@ -39,6 +47,9 @@ def test_the_capture_preview_classifies_with_the_backend_grammar():
     # feedback before it reads PREFIX
     assert known.replace("|fb)", ")") == capture.PREFIX.pattern
     assert capture.PREFIX.flags & re.I
+    guard = re.search(r"const FB_GUARD = /(.+)/i;", source).group(1)
+    assert guard.replace(r"\/", "/") == private_notes.FB_GUARD.pattern
+    assert private_notes.FB_GUARD.flags & re.I
 
 
 def test_the_task_and_blocker_selects_offer_only_values_the_backend_accepts():

@@ -1953,8 +1953,8 @@ def _log_turn(thread_id: str, owner: str, role: str, text: str) -> None:
         logging.getLogger("skein.chat").exception("transcript log failed")
 
 
-# FB_GUARD allows one command token before fb:. A refused /as or /flock
-# still carries its slug, so without this "/as nosuch fb: ..." passes
+# FB_GUARD allows one command token or one label before fb:. A refused /as or
+# /flock still carries its slug, so without this "/as nosuch fb: ..." passes
 # FB_GUARD and is logged.
 _WRAPPED_FEEDBACK = re.compile(r"^\s*/(?:as|flock)\s+\S+\s+fb:", re.I)
 

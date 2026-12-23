@@ -61,4 +61,16 @@ describe("quick capture and the promise label", () => {
     ).toBeTruthy();
     expect(screen.queryByText(/needs your API key/)).toBeNull();
   });
+
+  it.each(["note: fb: dana - late again", "/remember fb: dana - late again"])(
+    "says that %s will not file",
+    (value) => {
+      render(<CapturePalette />);
+      act(() => {
+        window.dispatchEvent(new Event("skein-capture-open"));
+      });
+      fireEvent.change(screen.getByLabelText("What to capture"), { target: { value } });
+      expect(screen.getByText(/will not file - start the line with fb:/)).toBeTruthy();
+    },
+  );
 });
