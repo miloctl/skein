@@ -931,3 +931,7 @@ were repaired in the same pass. What follows was found and not repaired.
   default chat keeps its id). `flocks.record_trace`, `chat_threads.log_message`
   and `session_log._append_exchange` see the owner's chat and add the old
   exchange to it. Bind these writes to the id of the turn's own message.
+- **The receipt of a slower recovery time prints raw data** - a finding of the
+  `mttr_regression` rule reads `current: {'n': 9, 'median_hours': 30.0}` in the
+  manager queue. `intervention._finding_receipt` has words for a list and a
+  stored row, and none for a group of numbers.

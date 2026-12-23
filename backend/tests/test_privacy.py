@@ -116,8 +116,9 @@ def test_fb_capture_routes_private_and_requires_strong_identity(client, fresh_db
 def test_a_labelled_fb_line_is_refused_and_not_filed_for_the_team(client, fresh_db):
     """capture_body removes the label, so the private line became a team note."""
     headers = _write_private(client, fresh_db)
-    # \ufeff is the invisible mark that a paste can carry. The last one is a
-    # word with no space after it, as Chinese is written.
+    # \ufeff is the invisible mark that a paste can carry. \u4f1a\u8bae is a word
+    # with no space after it, as Chinese is written. The last four are the
+    # letters that re.I counts as ASCII letters.
     for prefix in (
         "note: ",
         "todo: ",
@@ -127,6 +128,10 @@ def test_a_labelled_fb_line_is_refused_and_not_filed_for_the_team(client, fresh_
         "note: \ufeff",
         "(",
         "\u4f1a\u8bae",
+        "\u0130",
+        "\u0131",
+        "\u017f",
+        "\u212a",
     ):
         text = f"{prefix}fb: dana - {CANARY}"
         r = client.post("/api/capture", json={"text": text}, headers=headers)

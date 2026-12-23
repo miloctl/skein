@@ -50,12 +50,15 @@ const KNOWN_PREFIX =
 
 function readyToCapture(text: string): boolean {
   if (!text.trim() || /^\s*blocked on\s*$/i.test(text)) return false;
+  // Python and JavaScript do not agree on each blank character. A line that
+  // only the preview refuses is private text that the server files for the team.
+  if (previewKind(text).startsWith("⚠")) return false;
   const prefix = KNOWN_PREFIX.exec(text);
   return prefix === null || Boolean(text.slice(prefix[0].length).trim());
 }
 
 // services/private_notes.py FB_GUARD (backend/tests/test_frontend_mirrors.py).
-const FB_GUARD = /^\s*(?:\S+\s+){0,4}(?:\S*[^\sA-Za-z0-9_])?fb:/i;
+const FB_GUARD = /^\s*(?:\S+\s+){0,4}(?:\S*[^\sA-Za-z0-9_])?[Ff][Bb]:/;
 
 function previewKind(text: string): string {
   const lines = text.split("\n");

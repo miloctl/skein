@@ -62,15 +62,19 @@ describe("quick capture and the promise label", () => {
     expect(screen.queryByText(/needs your API key/)).toBeNull();
   });
 
-  it.each(["note: fb: dana - late again", "/remember fb: dana - late again"])(
-    "says that %s will not file",
-    (value) => {
-      render(<CapturePalette />);
-      act(() => {
-        window.dispatchEvent(new Event("skein-capture-open"));
-      });
-      fireEvent.change(screen.getByLabelText("What to capture"), { target: { value } });
-      expect(screen.getByText(/will not file - start the line with fb:/)).toBeTruthy();
-    },
-  );
+  it.each([
+    "note: fb: dana - late again",
+    "/remember fb: dana - late again",
+    // The server counts this mark as a word, so it files the line for the team.
+    "\ufeff Notes from last meeting fb: dana - late again",
+  ])("does not send %s, which the preview says will not file", (value) => {
+    render(<CapturePalette />);
+    act(() => {
+      window.dispatchEvent(new Event("skein-capture-open"));
+    });
+    fireEvent.change(screen.getByLabelText("What to capture"), { target: { value } });
+    expect(screen.getByText(/will not file - start the line with fb:/)).toBeTruthy();
+    const capture = screen.getByRole("button", { name: "Capture" });
+    expect(capture).toHaveProperty("disabled", true);
+  });
 });
