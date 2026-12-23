@@ -151,6 +151,20 @@ def test_a_blocker_edit_takes_an_owner_from_the_roster(fresh_db):
     assert owner() == ""
 
 
+def test_a_blocker_edit_can_repeat_an_owner_who_left_the_roster(fresh_db):
+    """A client that sends the whole form back changes no owner, so it must
+    not be refused for one."""
+    from app.services import blockers, users
+
+    for name in ("ava", "bo"):
+        users.ensure_user(name)
+    bid = blockers.raise_blocker("Outage", owner="bo", actor="ava")["id"]
+    fresh_db.execute("UPDATE users SET active = 0 WHERE name = 'bo'")
+    blockers.edit_blocker(bid, title="Outage in EU", owner="bo", actor="ava")
+    row = fresh_db.query_row("SELECT title, owner FROM blockers WHERE id = ?", (bid,))
+    assert (row["title"], row["owner"]) == ("Outage in EU", "bo")
+
+
 @pytest.mark.parametrize("owner", ["", "bo"])
 def test_a_crew_escalation_tells_no_one_outside_the_crew(fresh_db, owner):
     """The notice quotes the title. Without an owner the fallback is "team",

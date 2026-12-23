@@ -349,22 +349,31 @@ def test_a_crew_change_holds_the_crew_before_its_steward_check(fresh_db, monkeyp
     assert steps[:2] == ["crews", "crew_members"], steps
 
 
-@pytest.mark.parametrize("close", ["resolve", "escalate"])
-def test_a_blocker_close_holds_its_task_before_the_blocker(fresh_db, monkeypatch, close):
+@pytest.mark.parametrize("close", ["resolve", "escalate", "rest", "approve"])
+def test_a_blocker_close_holds_its_task_before_the_blocker(client, monkeypatch, close):
     """Every task write holds the task first. Without the hold, two resolves
     of a task's last two blockers each see the other one open and the task
     stays Blocked, and an escalation notice can describe two projects."""
-    from app.services import blockers
+    from app.services import blockers, review
 
     task = work.create_task("t", actor="tester")["id"]
     bid = blockers.raise_blocker("Vendor key", task_id=task, actor="tester")["id"]
     db.execute("UPDATE blockers SET created_at = '2020-01-01T00:00:00+00:00' WHERE id = ?", (bid,))
+    change = review.propose_change(
+        "blocker", "update", {"resolution": "fixed"}, entity_id=bid, actor="agent-x"
+    )["id"]
     order = _claims_and_writes(monkeypatch)
     if close == "resolve":
         blockers.resolve_blocker(bid, actor="tester")
+    elif close == "rest":
+        r = client.post(f"/api/blockers/{bid}/resolve", json={"resolution": "fixed"})
+        assert r.status_code == 200, r.text
+    elif close == "approve":
+        review.approve_change(change, actor="tester")
     else:
         assert blockers.sweep_escalations()
-    assert order[:2] == ["tasks", "blockers"], order
+    held = [table for table in order if table in ("tasks", "blockers")]
+    assert held[:2] == ["tasks", "blockers"], order
 
 
 def test_the_escalation_sweep_holds_its_tasks_in_id_order(fresh_db, monkeypatch):

@@ -141,6 +141,12 @@ def hold_resource(entity: str, entity_id: int) -> None:
     table = selected[0] if selected is not None else _UNSCOPED_RESOURCES.get(entity)
     if table is None:
         return
+    if table == "blockers":
+        # Its task first, as blockers.resolve_blocker and the escalation sweep
+        # hold them. The reverse deadlocks with either.
+        blocker = db.query_one("SELECT task_id FROM blockers WHERE id = ?", (entity_id,))
+        if blocker and blocker["task_id"]:
+            hold_resource("task", int(blocker["task_id"]))
     db.query(f"SELECT 1 FROM {table} WHERE id = ? FOR UPDATE", (entity_id,))  # noqa: S608 -- closed table map
 
 

@@ -244,9 +244,10 @@ def _edit_blocker_locked(
     # The new owner is checked too: sweep_escalations quotes the title to
     # whoever `owner` names.
     if fields.get("owner"):
-        from .users import resolve_teammate
+        if fields["owner"] != row["owner"]:
+            from .users import resolve_teammate
 
-        fields["owner"] = resolve_teammate(str(fields["owner"]), actor, "owner")
+            fields["owner"] = resolve_teammate(str(fields["owner"]), actor, "owner")
         scope.assert_readable_by(
             row["visibility"], row["crew_id"], str(fields["owner"]), label="owner", author=actor
         )
@@ -281,9 +282,8 @@ def resolve_blocker(
         scope.assert_editable("blockers", row, actor, verb="resolve")
         if row["task_id"]:
             # The task before the blocker write, the order that every task
-            # write takes (sweep_escalations says where it differs). Without
-            # the hold, two resolves of a task's last two blockers each see the
-            # other one open, and the task stays Blocked.
+            # write takes. Without the hold, two resolves of a task's last two
+            # blockers each see the other one open, and the task stays Blocked.
             from . import policy_context
 
             policy_context.hold_resource("task", int(row["task_id"]))
@@ -473,8 +473,9 @@ def _sweep_escalations_locked() -> list[dict]:
     """Flip aged open blockers to escalated; called by the scheduler and tests."""
     escalated = []
     now_dt = datetime.now(UTC)
-    # In task order, as every write that holds two tasks takes them. The sweep
-    # is one transaction, so another order can deadlock with one of those.
+    # In task order, as a week plan holds its tasks: the sweep is one
+    # transaction, and the other order deadlocks. users.rename_user takes no
+    # order, so the two can still cross, and the loser rolls back.
     for b in db.query("SELECT * FROM blockers WHERE status = 'open' ORDER BY task_id, id"):
         created = datetime.fromisoformat(b["created_at"])
         if created.tzinfo is None:
