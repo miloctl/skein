@@ -380,6 +380,15 @@ def test_a_comment_keeps_at_most_twenty_references_linked(client, fresh_db):
     assert [r["id"] for r in row["refs"]] == others[:20]
 
 
+def test_an_apostrophe_does_not_hide_a_reference(client, fresh_db):
+    """In a proposal, the text between two quotes is a title. In a comment,
+    the two apostrophes here make "task #5" look like one."""
+    task, other = _parent("tasks"), _parent("tasks")
+    _post(client, "tasks", task, f"it isn't done, task #{other} doesn't unblock it")
+    row = client.get(f"/api/tasks/{task}/comments", headers=_strong(client, "ava")).json()[0]
+    assert [r["id"] for r in row["refs"]] == [other]
+
+
 def test_a_reference_links_only_what_the_reader_can_open(client, fresh_db):
     crew = _crew()
     task = _parent("tasks")

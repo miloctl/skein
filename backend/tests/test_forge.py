@@ -1024,3 +1024,76 @@ def test_a_task_the_forge_cannot_see_answers_as_absent(signed, fresh_db):
         for r in fresh_db.query("SELECT id, status FROM tasks WHERE id IN (?, ?)", (todo, done))
     }
     assert rows == {todo: "todo", done: "done"}
+
+
+def test_a_body_that_never_ends_is_refused(monkeypatch):
+    """uvicorn has no body timeout, so an unsigned caller holds a connection
+    open by sending nothing more."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.routes import webhooks
+
+    async def stream():
+        yield b"{"
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(webhooks, "FORGE_READ_TIMEOUT", 0.01)
+    with pytest.raises(HTTPException, match="did not arrive in time"):
+        asyncio.run(
+            asyncio.wait_for(webhooks._read_body(SimpleNamespace(headers={}, stream=stream)), 5)
+        )
+
+
+def _signed_headers(body: bytes) -> list[tuple[str, str]]:
+    return [
+        ("X-Gitea-Event", "push"),
+        ("X-Gitea-Signature", hmac.new(SECRET.encode(), body, sha256).hexdigest()),
+        ("Content-Type", "application/json"),
+    ]
+
+
+def test_a_delivery_without_a_signature_is_refused(signed, client, fresh_db):
+    body = json.dumps(_push("task/1-x")).encode()
+    headers = _signed_headers(body)
+    assert client.post("/api/webhooks/forge", content=body, headers=headers).status_code == 200
+    del headers[1]
+    assert client.post("/api/webhooks/forge", content=body, headers=headers).status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("X-Gitea-Event", "pull_request"),
+        ("X-Gitea-Signature", "0"),
+        ("X-Gitea-Delivery", "two"),
+        ("X-GitHub-Event", "push"),
+        ("X-Hub-Signature-256", "0"),
+        ("X-GitHub-Delivery", "one"),
+    ],
+)
+def test_a_header_sent_two_times_is_refused(signed, client, fresh_db, name, value):
+    """The signature covers the body only, so a second event header selects a
+    different parser for the signed bytes."""
+    body = json.dumps(_push("task/1-x")).encode()
+    headers = [*_signed_headers(body), ("X-Gitea-Delivery", "one")]
+    first = dict(headers).get(name, value)
+    if name not in dict(headers):
+        headers.append((name, first))
+    sent = client.post("/api/webhooks/forge", content=body, headers=[*headers, (name, value)])
+    assert sent.status_code == 400
+    assert "ambiguous" in sent.json()["detail"]
+
+
+def test_a_native_github_delivery_is_refused(signed, fresh_db):
+    sent = signed("push", _push("task/1-x"), **{"X-GitHub-Hook-Id": "7"})
+    assert sent.status_code == 400
+
+
+def test_a_deeply_nested_body_is_a_4xx(signed, client, fresh_db):
+    """json.loads raises RecursionError for it, which is not a ValueError."""
+    body = b"[" * 100_000
+    sent = client.post("/api/webhooks/forge", content=body, headers=_signed_headers(body))
+    assert sent.status_code == 400

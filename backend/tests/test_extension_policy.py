@@ -1076,6 +1076,14 @@ def test_capability_endpoint_uses_the_composed_identity_and_policy(fresh_db):
     assert body["actions"]["atlas.update"]["effect"] == "review"
 
 
+def test_capability_endpoint_answers_a_core_route_and_denies_an_unknown_action(fresh_db):
+    """Core actions come from the routes, so no catalog holds them."""
+    with TestClient(create_app(modules=(_module(),)), headers={"X-User": "manager"}) as client:
+        body = client.get("/api/capabilities?actions=skein.rest.post.tasks,atlas.nobody").json()
+    assert body["actions"]["skein.rest.post.tasks"]["effect"] == "permit"
+    assert body["actions"]["atlas.nobody"]["effect"] == "deny"
+
+
 def test_specialist_context_is_policy_controlled_and_audited(fresh_db):
     calls: list[str] = []
 

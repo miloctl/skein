@@ -384,6 +384,11 @@ def test_a_persona_keeps_its_model_while_nested_builds_use_the_frozen_team_model
         seen["title"] = team_agent.model_in_force()
         return None
 
+    def attachments(message, ids, user, model_id="", thread_id=""):
+        seen["attachments"] = model_id
+        return message, []
+
+    monkeypatch.setattr(chat_route, "_attachment_prompt", attachments)
     monkeypatch.setattr(chat_route, "build_agent", build)
     monkeypatch.setattr(chat_route, "build_titler", title)
 
@@ -393,6 +398,7 @@ def test_a_persona_keeps_its_model_while_nested_builds_use_the_frozen_team_model
     )
     assert response.status_code == 200
     assert seen == {
+        "attachments": "persona-model",
         "agent": "persona-model",
         "nested": "old-pick",
         "title": "old-pick",
@@ -573,30 +579,28 @@ def test_a_held_turn_answers_with_its_own_sentence(client, fresh_db):
     )
 
 
-def test_a_disconnect_before_the_first_frame_releases_the_turn(client, fresh_db):
-    """A client that leaves while the agent is built never starts the stream,
-    so no finally inside it runs. The turn lock stayed held until its lease
-    ran out, and every resend in that time got a 503."""
+def _stop_a_turn(client, thread: str, message: str, seen: bytes) -> None:
+    """Send one chat turn and disconnect when `seen` was sent. With b"", the
+    client is gone as soon as it sent the request. The test client cannot stop
+    a stream."""
     import json
 
     import anyio
 
-    from app.main import app
-    from app.services import chat_threads
-
-    body = json.dumps({"thread_id": "t-drop", "message": "hello"}).encode()
-    inbox = [
-        {"type": "http.request", "body": body, "more_body": False},
-        {"type": "http.disconnect"},
-    ]
+    body = json.dumps({"thread_id": thread, "message": message}).encode()
+    inbox = [{"type": "http.request", "body": body, "more_body": False}]
+    stopped = anyio.Event()
 
     async def receive():
         if inbox:
             return inbox.pop(0)
-        await anyio.sleep_forever()
+        if seen:
+            await stopped.wait()
+        return {"type": "http.disconnect"}
 
-    async def send(_message):
-        return None
+    async def send(frame):
+        if seen and seen in frame.get("body", b""):
+            stopped.set()
 
     scope = {
         "type": "http",
@@ -616,12 +620,68 @@ def test_a_disconnect_before_the_first_frame_releases_the_turn(client, fresh_db)
         "client": ("127.0.0.1", 1234),
         "server": ("testserver", 80),
     }
-    client.portal.call(app, scope, receive, send)
+    client.portal.call(client.app, scope, receive, send)
+
+
+def test_a_disconnect_before_the_first_frame_releases_the_turn(client, fresh_db):
+    """The turn lock stayed held until its lease ran out, and every resend in
+    that time got a 503."""
+    from app.services import chat_threads
+
+    _stop_a_turn(client, "t-drop", "hello", b"")
     assert not chat_threads.model_turn_active("t-drop")
     assert (
         client.post("/api/chat", json={"thread_id": "t-drop", "message": "again"}).status_code
         == 200
     )
+
+
+def test_a_stream_that_never_starts_releases_the_turn(client, monkeypatch):
+    """A client can leave while the agent is built. The generator then never
+    starts, and no finally in it runs."""
+    from app.routes import chat as chat_route
+    from app.services import chat_threads
+
+    real, unstarted = chat_route.StreamingResponse, []
+
+    def never_starts(frames, **kwargs):
+        unstarted.append(frames)
+        return real(iter(()), **kwargs)
+
+    monkeypatch.setattr(chat_route, "StreamingResponse", never_starts)
+    client.post("/api/chat", json={"thread_id": "t-unstarted", "message": "hello"})
+    assert unstarted and not chat_threads.model_turn_active("t-unstarted")
+
+
+@pytest.mark.parametrize("message", ["hello", "/briefing"], ids=["agent", "command"])
+def test_a_stopped_answer_is_saved_and_the_next_message_is_accepted(client, monkeypatch, message):
+    import asyncio
+
+    from app.agents import commands
+    from app.routes import chat as chat_route
+
+    async def half_an_answer(*_args):
+        yield {"data": "the first half"}
+        await asyncio.sleep(60)
+
+    class Slow:
+        stream_async = staticmethod(half_an_answer)
+
+    spent = []
+    monkeypatch.setattr(chat_route, "build_agent", lambda *a, **k: Slow())
+    monkeypatch.setattr(chat_route, "record_agent_spend", lambda *a, **k: spent.append(a[1]))
+    if message.startswith("/"):
+        monkeypatch.setattr(commands, "dispatch", lambda *a, **k: half_an_answer())
+    _stop_a_turn(client, "t-stop", message, b"the first half")
+    monkeypatch.undo()
+    saved = client.get("/api/chats/t-stop/messages").json()
+    assert [(row["role"], row["content"]) for row in saved] == [
+        ("user", message),
+        ("assistant", "the first half"),
+    ]
+    assert spent == ([] if message.startswith("/") else ["t-stop"])
+    again = client.post("/api/chat", json={"thread_id": "t-stop", "message": "/help"})
+    assert again.status_code == 200
 
 
 def test_a_chat_cannot_be_deleted_while_a_turn_answers_it(client, fresh_db):
@@ -860,3 +920,57 @@ def test_a_bridge_after_a_delete_writes_no_session_and_a_claim_starts_empty(
     session_log.log_exchange("t-orphan", "tester", "/help", "again")
     chat_threads.claim_thread("t-orphan", "tester")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-orphan'")
+
+
+def test_a_title_or_folder_past_the_limit_is_refused_not_cut(client):
+    client.post("/api/chat", json={"thread_id": "caps", "message": "/help"})
+    for body in ({"title": "x" * 61}, {"folder": "x" * 41}):
+        assert client.patch("/api/chats/caps", json=body).status_code == 422
+    fits = {"title": "x" * 60, "folder": "y" * 40}
+    saved = client.patch("/api/chats/caps", json=fits).json()
+    assert (saved["title"], saved["folder"]) == (fits["title"], fits["folder"])
+
+
+@pytest.mark.parametrize("message", ["/as growth-mentor hello", "hello"])
+def test_a_reader_who_left_loses_no_answer_and_holds_no_lock(client, monkeypatch, message):
+    """An abandoned stream is closed from another task. There, a reset of a
+    context variable raises, and the first frame of a persona turn is sent
+    before the try that saves the answer."""
+    import asyncio
+
+    from app.routes import chat as chat_route
+    from app.services import chat_threads
+
+    class Says:
+        event_loop_metrics = None
+
+        async def stream_async(self, _message):
+            yield {"data": "the first half"}
+            yield {"data": "the second half"}
+
+    streams = []
+    real = chat_route.StreamingResponse
+
+    def keep(frames, **_kwargs):
+        streams.append(frames)
+        return real(iter(()), media_type="text/event-stream")
+
+    monkeypatch.setattr(chat_route, "build_agent", lambda *a, **k: Says())
+    monkeypatch.setattr(chat_route, "StreamingResponse", keep)
+    client.post("/api/chat", json={"thread_id": "t-left", "message": message})
+
+    async def leave():
+        frame = await streams[0].__anext__()
+        await asyncio.create_task(streams[0].aclose())
+        return frame
+
+    persona = message.startswith("/as")
+    session = chat_threads.persona_session_id("t-left", "growth-mentor") if persona else "t-left"
+    assert chat_threads.model_turn_active(session)
+    frame = client.portal.call(leave)
+    assert not chat_threads.model_turn_active(session)
+    saved = client.get("/api/chats/t-left/messages").json()
+    if persona:
+        assert '"type": "masthead"' in frame
+    else:
+        assert [row["content"] for row in saved] == ["hello", "the first half"]

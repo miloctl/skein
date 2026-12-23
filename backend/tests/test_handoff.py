@@ -86,7 +86,7 @@ def test_a_lead_naming_a_finding_still_resolves_its_references(fresh_db):
     fid = db.execute(
         'INSERT INTO findings (rule_id, subject, severity, message, n, "window", receipt,'
         " week, created_at) VALUES ('stale', 'promise:1', 'low', 'a promise slipped', 1, 7,"
-        " 'r', '2026-W39', ?) RETURNING id",
+        " '{}', '2026-W39', ?) RETURNING id",
         (db.now(),),
     )
     found = refs.readable_refs(f"see finding #{fid} for the lead", scope.NOBODY)

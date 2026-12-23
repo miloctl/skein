@@ -620,6 +620,16 @@ def test_notes_route_ties_only_its_fixed_knot(client, fresh_db):
     assert any(c["tied"] for c in fieldguide.guide("tester")["cards"] if c["id"] == "notes")
 
 
+def test_looking_up_provenance_ties_its_card(client, fresh_db):
+    """The panel writes nothing, so no query over the records can find it."""
+    from app.services import fieldguide, work
+
+    _mint(fresh_db, "tester")
+    task = work.create_task("t", actor="tester")["id"]
+    assert client.get(f"/api/provenance/task/{task}").status_code == 200
+    assert any(c["tied"] for c in fieldguide.guide("tester")["cards"] if c["id"] == "provenance")
+
+
 def test_calendar_route_ties_only_its_fixed_knot(client, fresh_db):
     """Events come from the agent tools and every playbook ritual, so
     scheduling one proves nothing about the page."""

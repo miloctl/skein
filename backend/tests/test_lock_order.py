@@ -9,6 +9,7 @@ instead: the statement order inside one transaction is its lock order.
 import re
 
 import pytest
+from conftest import _strong
 
 from app import config, db
 from app.services import retention, users, work
@@ -846,6 +847,45 @@ def test_a_comment_holds_its_parent_before_it_decides(fresh_db, monkeypatch, kin
     taken = _row_locks(monkeypatch)
     comments.add_comment("hello", actor="ava", **{f"{kind}_id": pid})
     assert taken[:1] == [(f"{kind}s", pid)], taken
+
+
+@pytest.mark.parametrize("write", ["comment", "comment edit", "share", "task edit", "chat link"])
+def test_a_route_holds_the_row_before_the_policy_judges_it(client, monkeypatch, write):
+    """The rule reads the row's project type and tier. Without the hold, the
+    row can move to a regulated engagement between that read and the write."""
+    from app.routes import api
+    from app.services import comments, engagements
+
+    users.ensure_user("tester")
+    task = work.create_task("t", actor="tester")["id"]
+    engagement = engagements.create_engagement("Atlas", actor="tester")["id"]
+    comment = comments.add_comment("hello", actor="tester", task_id=task)["id"]
+    headers = _strong(client)
+    client.post("/api/chat", json={"thread_id": "held", "message": "/help"}, headers=headers)
+    taken = _row_locks(monkeypatch)
+    judged: list[list[tuple[str, int]]] = []
+    real = api.decide
+
+    def spy(*args, **kwargs):
+        judged.append(list(taken))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(api, "decide", spy)
+    method, path, body, row = {
+        "comment": ("POST", f"/api/tasks/{task}/comments", {"body": "x"}, ("tasks", task)),
+        "comment edit": ("PATCH", f"/api/comments/{comment}", {"body": "x"}, ("tasks", task)),
+        "share": ("POST", f"/api/share/tasks/{task}", {}, ("tasks", task)),
+        "task edit": ("PATCH", f"/api/tasks/{task}", {"priority": "high"}, ("tasks", task)),
+        "chat link": (
+            "PATCH",
+            "/api/chats/held",
+            {"engagement_id": engagement},
+            ("engagements", engagement),
+        ),
+    }[write]
+    sent = client.request(method, path, json=body, headers=headers)
+    assert judged, sent.text
+    assert judged[0][:1] == [row], judged
 
 
 @pytest.mark.parametrize("write", ["edit", "delete"])

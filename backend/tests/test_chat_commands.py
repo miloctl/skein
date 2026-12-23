@@ -554,3 +554,15 @@ def test_search_marks_its_hits_and_names_who_gets_the_query(fresh_db, monkeypatc
     assert "sent to the embeddings provider" in text
     assert "the **API**" in text
     assert ran_on and loop_thread not in ran_on
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["hello", "/help", "/flock delivery plan the week", "/as nobody-here hi", "fb: a private line"],
+)
+def test_every_chat_stream_tells_a_proxy_not_to_hold_it_back(client, message):
+    """A flock turn can run for minutes. Without the header, an nginx-style
+    proxy shows nothing of it until the last member and the merge finish."""
+    sent = client.post("/api/chat", json={"thread_id": "t", "message": message})
+    assert sent.headers["content-type"].startswith("text/event-stream")
+    assert sent.headers["x-accel-buffering"] == "no"

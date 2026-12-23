@@ -684,6 +684,22 @@ def test_batch_approve_returns_one_result_per_id(client, fresh_db):
     assert all(x["status"] == "approved" for x in results)
 
 
+def test_a_batch_says_when_to_retry_an_item_that_is_not_ready(client, fresh_db, monkeypatch):
+    from app.agents.mcp_tools import MCPServerNotReady
+    from app.services import review
+
+    change = review.propose_change("task", "create", {"title": "t"}, actor="planner-agent")
+
+    def wait(*_args, **_kwargs):
+        raise MCPServerNotReady("MCP_SERVER_BUSY", "Wait 30 seconds.", retry_after=30)
+
+    monkeypatch.setattr(review, "approve_change", wait)
+    r = client.post("/api/review/approve-batch", json={"ids": [change["id"]]})
+    assert r.json()["results"] == [
+        {"id": change["id"], "status": "error", "detail": "Wait 30 seconds."}
+    ]
+
+
 def test_batch_approve_rejects_more_ids_than_the_model_allows(client, fresh_db):
     """max_length=200 on BatchApproveIn is the only cap on a batch - the
     loop trusts it (routes/api.py). If validation loosens, ids beyond the
@@ -930,8 +946,9 @@ def test_a_busy_database_is_a_retry_not_a_bad_request(client, fresh_db):
             "/api/review/approve-batch", json={"ids": [free["id"], locked]}, headers=ops
         )
         assert batch.status_code == 200, batch.text
-        statuses = {row["id"]: row["status"] for row in batch.json()["results"]}
-        assert statuses == {free["id"]: "approved", locked: "error"}
+        rows = {row["id"]: row for row in batch.json()["results"]}
+        assert rows[free["id"]]["status"] == "approved"
+        assert rows[locked]["status"] == "error" and "Wait 5 seconds" in rows[locked]["detail"]
     finally:
         release.set()
         holder.join(timeout=10)

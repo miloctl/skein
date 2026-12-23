@@ -66,6 +66,35 @@ def test_an_agenda_reference_honors_the_project_rule(fresh_db):
         assert CANARY not in body.text
 
 
+def test_a_named_finding_is_judged_by_the_record_it_quotes(fresh_db):
+    """The link's title is the finding's message, and that holds the text of
+    one record. `finding #N` typed anywhere showed it to a reader whom GET
+    /api/findings refuses."""
+    from test_policy_axis import CANARY, _app, _due, _engagements
+
+    from app.services import comments, insights, promises, schedule, work
+
+    std, reg = _engagements("mallory")
+    promises.add_promise("standard promise", "acme", _due(), std, actor="mallory")
+    promises.add_promise(f"promise {CANARY}", "acme", _due(), reg, actor="mallory")
+    insights.run_findings()
+    found = {CANARY in f["message"]: f["id"] for f in insights.list_findings()}
+    words = f"finding #{found[False]} then finding #{found[True]}"
+    task = work.create_task("standard", engagement_id=std, actor="mallory")["id"]
+    comments.add_comment(words, actor="mallory", task_id=task)
+    eid = schedule.schedule_event("review", "2026-10-02T10:00", agenda=words, actor="mallory")["id"]
+    with TestClient(_app(), headers={"X-User": "mallory"}) as c:
+        assert c.get("/api/findings").status_code == 403
+        agenda = c.get(f"/api/events/{eid}")
+        thread = c.get(f"/api/tasks/{task}/comments")
+    for named, body in (
+        (agenda.json()["agenda_refs"], agenda),
+        (thread.json()[0]["refs"], thread),
+    ):
+        assert [r["id"] for r in named] == [found[False]]
+        assert CANARY not in body.text
+
+
 def test_every_target_has_a_page_in_the_frontend():
     """services/refs.py and frontend/lib/entity-ref.ts each say the other
     keeps step. A target with no href renders as plain text: the server

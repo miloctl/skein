@@ -54,9 +54,14 @@ def test_rename_honors_identity_walls(fresh_db):
         users.rename_user("bob", slug, actor="mira")
 
 
-def test_whoami_reports_identity_strength(client, fresh_db):
+def test_whoami_reports_identity_strength(client, fresh_db, monkeypatch):
+    from app import config
     from app.services.api_keys import create_key
 
+    monkeypatch.setattr(config, "ADMINS", ("ava",))
+    typed = client.get("/api/whoami", headers={"X-User": "ava"}).json()
+    assert typed["admin"] is False and typed["can_administer"] is False
+    monkeypatch.setattr(config, "ADMINS", ())
     weak = client.get("/api/whoami", headers={"X-User": "chen"}).json()
     # admin is gated on strong for the same reason keys_minted is: an
     # unproven identity is whatever the caller typed into the name picker

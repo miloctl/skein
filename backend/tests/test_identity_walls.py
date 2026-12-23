@@ -231,7 +231,8 @@ def test_a_person_agent_record_is_its_owners(client, fresh_db, monkeypatch, admi
     assert "ZZNOTEZZ" in client.get("/api/review?status=rejected", headers=alice).text
     assert mentions("/api/agents", alice)
     assert mentions("/api/activity/feed", alice)
-    assert client.get("/api/agents/alice-mcp/inbox", headers=bob).status_code == 404
+    hidden = client.get("/api/agents/alice-mcp/inbox", headers=bob)
+    assert hidden.status_code == 404 and "alice" not in hidden.text
     assert client.get("/api/agents/alice-mcp/inbox", headers=alice).status_code == 200
 
 

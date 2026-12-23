@@ -11,6 +11,7 @@ import io
 import struct
 import zlib
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 
@@ -163,6 +164,14 @@ def test_downloads_are_never_rendered_by_this_origin(client):
     # as script on this origin, holding the reader's session
     assert r.headers["content-disposition"].startswith("attachment;")
     assert r.headers["x-content-type-options"] == "nosniff"
+
+
+def test_a_quote_or_a_comma_in_a_name_stays_inside_the_download_header(client):
+    aid = _upload(client, 'q"1", plan.txt', b"x").json()["id"]
+    title = client.get("/api/files").json()["files"][0]["title"]
+    sent = client.get(f"/api/files/{aid}/download").headers["content-disposition"]
+    assert sent == f"attachment; filename*=UTF-8''{quote(title, safe='')}"
+    assert "," in title and "," not in sent
 
 
 def test_a_teammate_cannot_read_someone_elses_upload(client):

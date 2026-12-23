@@ -305,6 +305,18 @@ def test_the_get_serves_the_menu_without_entry_params(fresh_db, real_provider, c
     assert got["applies"] is True
 
 
+def test_the_model_and_its_summary_come_from_one_read(fresh_db, real_provider, client, monkeypatch):
+    """An administrator can change the pick between two reads."""
+    from app.services import settings
+
+    picks = iter(["opus", "mini"])
+    real = settings.model_pick_state
+    monkeypatch.setattr(settings, "model_pick_state", lambda: {**real(), "model": next(picks)})
+    got = client.get("/api/settings/model").json()
+    summary = {row["id"]: row["value"] for row in got["summary"]["rows"]}
+    assert got["model"] == summary["model"] == "opus"
+
+
 def test_the_get_redacts_model_menu_fault_details(fresh_db, real_provider, client, monkeypatch):
     monkeypatch.setattr(
         config,
