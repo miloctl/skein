@@ -446,9 +446,19 @@ const Composer = () => {
   useLayoutEffect(() => {
     const pending = pendingCaret.current;
     pendingCaret.current = null;
-    if (pending?.text !== text || !inputRef.current) return;
-    inputRef.current.focus();
-    inputRef.current.setSelectionRange(pending.position, pending.position);
+    const input = inputRef.current;
+    if (!input) return;
+    if (pending?.text === text) {
+      input.focus();
+      input.setSelectionRange(pending.position, pending.position);
+      return;
+    }
+    // A roster that loads as a letter is typed commits the old text first, and
+    // both writes park the caret at the end. onChange recorded where it was
+    // (e2e/composer-caret.spec.ts).
+    const typed = caret.current.snapshot;
+    if (typed.text === text && input.selectionStart !== typed.start)
+      input.setSelectionRange(typed.start, typed.end);
   }, [text]);
 
   useEffect(() => {

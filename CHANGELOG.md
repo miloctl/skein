@@ -40,6 +40,7 @@ keeps its existing `minimum_core` and needs no change.
 - The close panel no longer promises a lesson when an engagement was closed before, or when a lesson for it already waits in Approvals. In each case with no lesson, it states only that closing drafts none. Before, it gave "not workspace-wide" as the reason every time.
 - An edited intake request is still found by its project class. Before, an edit removed the class from the search index until a full reindex.
 - A chat turn and a delete of the same chat no longer cross. Before, a delete between the two steps of a turn's start left a stored model session that no delete, prune or erasure could find. A second delete of the same chat now answers 404, and a reply that arrives after the delete is dropped with no error in the server log.
+- In the chat box, the caret stays where you type. Before, a list that loaded in the background as you typed could move it to the end, and the next letters went there. This happened mostly in the first seconds after the page opened.
 
 ### Operations
 
