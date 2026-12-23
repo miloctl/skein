@@ -195,12 +195,18 @@ def test_an_all_day_event_is_listed_on_its_own_day_only(client, fresh_db, monkey
 def test_the_ics_feed_marks_timed_events_as_utc_and_stamps_them(client, fresh_db, monkeypatch):
     """A time without Z is floating: every calendar client shows it at that
     wall time in ITS OWN zone, so two readers see one meeting at two hours."""
+    from datetime import UTC, datetime, time, timedelta
+    from zoneinfo import ZoneInfo
+
     from app.services import schedule
 
     _team_zone(monkeypatch, "America/New_York")
-    schedule.schedule_event("Standup", "2026-09-23T09:00")
+    # The feed drops an event more than ICS_LOOKBACK_DAYS old.
+    day = fresh_db.today() + timedelta(days=1)
+    schedule.schedule_event("Standup", f"{day}T09:00")
+    starts = datetime.combine(day, time(9), ZoneInfo("America/New_York")).astimezone(UTC)
     body = client.get("/api/calendar.ics").text
-    assert "DTSTART:20260923T130000Z" in body
+    assert f"DTSTART:{starts:%Y%m%dT%H%M%SZ}" in body
     events = body.split("BEGIN:VEVENT")[1:]
     assert events and all("DTSTAMP:" in e for e in events)
 
