@@ -239,41 +239,46 @@ def log_message(thread_id: str, owner: str, role: str, content: str) -> None:
     if not content.strip():
         return
     now = db.now()
-    # Only a user message starts a chat. A flock or command turn holds no
-    # lease, so its reply can land after a delete.
-    if role == "user":
-        db.execute(
-            "INSERT INTO chat_threads"
-            " (id, owner, title, created_at, updated_at, kind, created_by)"
-            " VALUES (?, ?, 'New chat', ?, ?, 'solo', ?)"
-            " ON CONFLICT DO NOTHING",
-            (thread_id, owner, now, now, owner),
+    with db.transaction():
+        # Only a user message starts a chat. A flock or command turn holds no
+        # lease, so its reply can land after a delete.
+        if role == "user":
+            db.execute(
+                "INSERT INTO chat_threads"
+                " (id, owner, title, created_at, updated_at, kind, created_by)"
+                " VALUES (?, ?, 'New chat', ?, ?, 'solo', ?)"
+                " ON CONFLICT DO NOTHING",
+                (thread_id, owner, now, now, owner),
+            )
+        # Held before the insert: its foreign key fails when a delete lands in
+        # between, and takes a weaker lock that deadlocks with the update below.
+        row = db.query_one(
+            "SELECT owner, kind FROM chat_threads WHERE id = ? FOR NO KEY UPDATE", (thread_id,)
         )
-    row = db.query_one("SELECT owner, kind FROM chat_threads WHERE id = ?", (thread_id,))
-    if row is None:
-        return
-    if row and (row["owner"] != owner or row["kind"] != "solo"):
-        # Another owner's chat, or a private room.
-        return
-    if role == "user":
+        if row is None:
+            return
+        if row and (row["owner"] != owner or row["kind"] != "solo"):
+            # Another owner's chat, or a private room.
+            return
+        if role == "user":
+            db.execute(
+                "UPDATE chat_threads SET title = ? WHERE id = ? AND title = 'New chat'",
+                (_title_from(content), thread_id),
+            )
         db.execute(
-            "UPDATE chat_threads SET title = ? WHERE id = ? AND title = 'New chat'",
-            (_title_from(content), thread_id),
+            "INSERT INTO chat_messages"
+            " (thread_id, role, content, created_at, author_kind, author)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                thread_id,
+                role,
+                content,
+                now,
+                "human" if role == "user" else "legacy",
+                owner if role == "user" else "",
+            ),
         )
-    db.execute(
-        "INSERT INTO chat_messages"
-        " (thread_id, role, content, created_at, author_kind, author)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (
-            thread_id,
-            role,
-            content,
-            now,
-            "human" if role == "user" else "legacy",
-            owner if role == "user" else "",
-        ),
-    )
-    db.execute("UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now, thread_id))
+        db.execute("UPDATE chat_threads SET updated_at = ? WHERE id = ?", (now, thread_id))
 
 
 # Past this the chats untouched longest leave the sidebar. Their rows stay.
@@ -667,7 +672,12 @@ def delete_thread(thread_id: str, owner: str) -> dict:
     with db.transaction():
         # Before the lease read: a turn that starts holds this row until its
         # lease is visible (start_model_turn).
-        db.query("SELECT 1 FROM chat_threads WHERE id = ? FOR UPDATE", (thread_id,))
+        if not db.query_one(
+            "SELECT 1 FROM chat_threads WHERE id = ? AND owner = ? FOR UPDATE", (thread_id, owner)
+        ):
+            # Another delete won. A chat that claimed the id since is not this
+            # one.
+            raise db.NotFound("No chat was found.")
         # A turn in flight still writes its reply and its session, and both
         # need the rows this deletes. A persona turn leases `<thread>:<slug>`.
         if db.query_one(

@@ -669,6 +669,37 @@ def test_a_delete_waits_for_a_turn_that_is_starting(fresh_db):
     assert fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-race'")
 
 
+def test_a_second_delete_stops_when_the_first_one_wins(fresh_db, monkeypatch):
+    """The second delete reads the chat, then waits for the first. If it goes
+    on with no row held, it removes a chat that claimed the id since, under a
+    turn whose lease it did not see, or under another owner."""
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-twice", "someone-else")
+    monkeypatch.setattr(chat_threads, "_own", lambda *_: {})
+    with pytest.raises(fresh_db.NotFound):
+        chat_threads.delete_thread("t-twice", "tester")
+    assert fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-twice'")
+
+
+def test_a_reply_that_meets_a_delete_is_dropped(fresh_db):
+    """The reply reads the chat, then inserts its message. A delete between
+    the two failed the insert on its foreign key."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+
+    from app.services import chat_threads
+
+    chat_threads.claim_thread("t-late", "tester")
+    with ThreadPoolExecutor(1) as pool:
+        with fresh_db.transaction():
+            fresh_db.query("SELECT 1 FROM chat_threads WHERE id = 't-late' FOR UPDATE")
+            reply = pool.submit(chat_threads.log_message, "t-late", "tester", "assistant", "hi")
+            assert not wait([reply], timeout=1).done
+            chat_threads.remove_thread("t-late")
+        reply.result(10)
+    assert fresh_db.query("SELECT 1 FROM chat_messages WHERE thread_id = 't-late'") == []
+
+
 def test_a_chat_cannot_be_deleted_while_a_specialist_answers_it(client, fresh_db):
     """A persona turn leases `<thread>:<slug>`, not the thread itself."""
     from app.services import chat_threads
