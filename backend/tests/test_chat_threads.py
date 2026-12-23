@@ -564,7 +564,7 @@ def test_a_held_turn_answers_with_its_own_sentence(client, fresh_db):
     from app.services import chat_threads
 
     chat_threads.claim_thread("t-held", "tester")
-    chat_threads.start_model_turn("t-held")
+    chat_threads.start_model_turn("t-held", "tester")
     response = client.post("/api/chat", json={"thread_id": "t-held", "message": "again"})
     assert response.status_code == 503
     assert response.headers["Retry-After"] == "5"
@@ -631,7 +631,7 @@ def test_a_chat_cannot_be_deleted_while_a_turn_answers_it(client, fresh_db):
 
     chat_threads.claim_thread("t-busy", "tester")
     chat_threads.log_message("t-busy", "tester", "user", "hello")
-    key = chat_threads.start_model_turn("t-busy")
+    key = chat_threads.start_model_turn("t-busy", "tester")
     assert client.delete("/api/chats/t-busy").status_code == 409
     chat_threads.finish_model_turn("t-busy", key)
     assert client.delete("/api/chats/t-busy").status_code == 200
@@ -647,8 +647,26 @@ def test_a_turn_on_a_deleted_chat_is_refused(fresh_db):
     chat_threads.delete_thread("t-gone", "tester")
     for session in ("t-gone", chat_threads.persona_session_id("t-gone", "growth-mentor")):
         with pytest.raises(fresh_db.NotFound):
-            chat_threads.start_model_turn(session)
+            chat_threads.start_model_turn(session, "tester")
     assert fresh_db.query("SELECT 1 FROM job_runs WHERE job LIKE 'chat-turn:%'") == []
+
+
+def test_a_turn_does_not_run_in_a_chat_that_somebody_else_took(fresh_db, monkeypatch):
+    """The id is free after a delete. A turn or a command that started before
+    it restores the next owner's conversation, and writes into it."""
+    from app import config
+    from app.agents import session_log
+    from app.services import chat_threads
+
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
+    chat_threads.claim_thread("t-reuse", "tester")
+    chat_threads.delete_thread("t-reuse", "tester")
+    chat_threads.claim_thread("t-reuse", "ava")
+    with pytest.raises(fresh_db.NotFound):
+        chat_threads.start_model_turn("t-reuse", "tester")
+    session_log.log_exchange("t-reuse", "tester", "/help", "here is help")
+    assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-reuse'") == []
 
 
 def test_a_delete_waits_for_a_turn_that_is_starting(fresh_db):
@@ -661,7 +679,7 @@ def test_a_delete_waits_for_a_turn_that_is_starting(fresh_db):
     chat_threads.claim_thread("t-race", "tester")
     with ThreadPoolExecutor(1) as pool:
         with fresh_db.transaction():
-            chat_threads.start_model_turn("t-race")
+            chat_threads.start_model_turn("t-race", "tester")
             delete = pool.submit(chat_threads.delete_thread, "t-race", "tester")
             assert not wait([delete], timeout=1).done
         with pytest.raises(fresh_db.Conflict):
@@ -706,7 +724,7 @@ def test_a_chat_cannot_be_deleted_while_a_specialist_answers_it(client, fresh_db
 
     chat_threads.claim_thread("t-as", "tester")
     session = chat_threads.persona_session_id("t-as", "growth-mentor")
-    key = chat_threads.start_model_turn(session)
+    key = chat_threads.start_model_turn(session, "tester")
     assert client.delete("/api/chats/t-as").status_code == 409
     chat_threads.finish_model_turn(session, key)
     assert client.delete("/api/chats/t-as").status_code == 200
@@ -817,7 +835,7 @@ def test_a_bridge_after_a_delete_writes_no_session_and_a_claim_starts_empty(
     monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
     chat_threads.claim_thread("t-gone", "tester")
     chat_threads.delete_thread("t-gone", "tester")
-    session_log.log_exchange("t-gone", "/help", "here is help")
+    session_log.log_exchange("t-gone", "tester", "/help", "here is help")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-gone'") == []
 
     repo = DatabaseSessionRepository()
@@ -826,6 +844,6 @@ def test_a_bridge_after_a_delete_writes_no_session_and_a_claim_starts_empty(
     chat_threads.claim_thread("t-orphan", "tester")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-orphan'") == []
     # an existing claim keeps its history
-    session_log.log_exchange("t-orphan", "/help", "again")
+    session_log.log_exchange("t-orphan", "tester", "/help", "again")
     chat_threads.claim_thread("t-orphan", "tester")
     assert fresh_db.query("SELECT 1 FROM sessions WHERE session_id = 't-orphan'")

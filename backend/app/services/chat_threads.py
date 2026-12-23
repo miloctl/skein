@@ -17,6 +17,7 @@ import json
 import re
 import secrets
 import shutil
+from collections.abc import Sequence
 
 import psycopg
 
@@ -28,23 +29,33 @@ _THREAD_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TITLE_LEN = 60
 
 
-def start_model_turn(thread_id: str) -> str:
+def start_model_turn(thread_id: str, owner: str, attachments: Sequence[int] = ()) -> str:
     with db.transaction():
         token = db.claim_job(f"chat-turn:{thread_id}", "turn", lease_seconds=leases.LEASE_SECONDS)
         if not token:
             raise db.ResourceBusy(
                 "The model session is in use. Wait for the current turn to finish."
             )
+        if attachments:
+            # The route has read these files. uploads.delete_upload looks for
+            # this lease under the same lock, so a delete either finds it or
+            # ends the turn here.
+            from . import uploads
+
+            db.name_lock(db.LOCK_UPLOAD, owner)
+            for artifact_id in attachments:
+                uploads.owned_upload(artifact_id, owner)
         # The lease row before the session lock: a fenced session write locks
         # in that order (leases.lock_fences), and the reverse deadlocks with
         # it.
         db.name_lock(db.LOCK_SESSION, thread_id)
         # The owner can delete the chat after claim_thread. FOR SHARE makes a
         # delete wait, and then find this lease. Without a chat, the turn
-        # writes a session that no delete, prune or erasure finds.
+        # writes a session that no delete, prune or erasure finds. If another
+        # person claimed the id since, it answers from their conversation.
         if not db.query_one(
-            "SELECT 1 FROM chat_threads WHERE id = ? FOR SHARE",
-            (thread_id.partition(PERSONA_SEP)[0],),
+            "SELECT 1 FROM chat_threads WHERE id = ? AND owner = ? AND kind = 'solo' FOR SHARE",
+            (thread_id.partition(PERSONA_SEP)[0], owner),
         ):
             raise db.NotFound("No chat was found.")
     return token

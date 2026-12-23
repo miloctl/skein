@@ -85,12 +85,12 @@ def test_help_lists_every_command(client):
 def test_command_stream_bridges_exchange(client, monkeypatch):
     calls = []
     monkeypatch.setattr(
-        "app.agents.session_log.log_exchange", lambda t, u, a: calls.append((t, u, a))
+        "app.agents.session_log.log_exchange", lambda t, o, u, a: calls.append((t, o, u, a))
     )
     _read_chat(client, "/briefing")
     assert len(calls) == 1
-    thread, user_text, assistant_text = calls[0]
-    assert (thread, user_text) == ("t", "/briefing")
+    thread, owner, user_text, assistant_text = calls[0]
+    assert (thread, owner, user_text) == ("t", "tester", "/briefing")
     # the model copy carries the content but not the 🔧 chip markup
     assert "My Day" in assistant_text and "🔧" not in assistant_text
 

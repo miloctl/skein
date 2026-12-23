@@ -267,6 +267,18 @@ def delete_upload(artifact_id: int, owner: str) -> dict:
         db.name_lock(db.LOCK_UPLOAD, owner)
         row = owned_upload(artifact_id, owner)
         path = _contained_path(row)
+        # A running turn holds the file in memory and can store its answer
+        # after this delete, where nothing clears it
+        # (chat_threads.start_model_turn).
+        if db.query_one(
+            "SELECT 1 FROM job_runs r JOIN chat_threads t ON t.id = split_part(r.job, ':', 2)"
+            " WHERE split_part(r.job, ':', 1) = 'chat-turn' AND t.owner = ? AND t.kind = 'solo'"
+            " AND NULLIF(r.lease_until, '')::timestamptz > clock_timestamp() LIMIT 1",
+            (owner,),
+        ):
+            raise db.Conflict(
+                "One of your chats is answering a message. Wait for the reply, then delete the file."
+            )
         db.execute("DELETE FROM artifacts WHERE id = ?", (artifact_id,))
         # AFTER COMMIT: a rollback otherwise restores a row whose file is gone.
         # A file already missing is accepted, or that row holds its quota for

@@ -549,9 +549,11 @@ def test_a_send_back_holds_its_task(fresh_db, monkeypatch):
 def test_a_model_turn_holds_its_lease_before_the_session_lock(fresh_db, monkeypatch):
     """A fenced session write holds the lease row first (leases.lock_fences),
     so the opposite order deadlocks with it. Without the session lock, a
-    command bridge still writes while build_agent reads the history."""
-    from app.services import chat_threads
+    command bridge still writes while build_agent reads the history. Without
+    the upload lock, a delete of a file misses the turn that reads it."""
+    from app.services import chat_threads, uploads
 
+    saved = uploads.save_upload("a.txt", b"x", owner="tester")
     steps: list[str] = []
     real_claim, real_lock = db.claim_job, db.name_lock
 
@@ -566,8 +568,8 @@ def test_a_model_turn_holds_its_lease_before_the_session_lock(fresh_db, monkeypa
     chat_threads.claim_thread("t", "tester")
     monkeypatch.setattr(db, "claim_job", claim_spy)
     monkeypatch.setattr(db, "name_lock", lock_spy)
-    chat_threads.start_model_turn("t")
-    assert steps == ["chat-turn:t", f"{db.LOCK_SESSION}:t"], steps
+    chat_threads.start_model_turn("t", "tester", [saved["id"]])
+    assert steps == ["chat-turn:t", f"{db.LOCK_UPLOAD}:tester", f"{db.LOCK_SESSION}:t"], steps
 
 
 def test_a_reasoning_pick_holds_its_chat(fresh_db, monkeypatch):

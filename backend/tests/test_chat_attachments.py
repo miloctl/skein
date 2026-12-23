@@ -525,6 +525,34 @@ def test_deleting_an_image_clears_the_chat_that_discussed_it(client, monkeypatch
     assert not db.query("SELECT 1 FROM sessions WHERE session_id = 't-image'")
 
 
+def test_a_file_is_not_deleted_while_a_chat_answers(client):
+    """The turn holds the file in memory and stores its answer at the end, so
+    a delete in between finds no session to clear."""
+    from app.services import chat_threads
+
+    aid = _upload(client, "plan.png", _PNG)
+    chat_threads.claim_thread("t-busy", "tester")
+    session = chat_threads.persona_session_id("t-busy", "growth-mentor")
+    key = chat_threads.start_model_turn(session, "tester", [aid])
+    assert client.delete(f"/api/files/{aid}").status_code == 409
+    chat_threads.finish_model_turn(session, key)
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+
+
+def test_a_turn_does_not_start_on_a_file_deleted_after_it_was_read(client):
+    """The route reads the file, and a second model can take a minute to
+    describe it, before the turn holds its lease."""
+    from app.services import chat_threads
+
+    aid = _upload(client, "plan.png", _PNG)
+    chat_threads.claim_thread("t-late", "tester")
+    _attachment_prompt("where is it?", [aid], "tester")
+    assert client.delete(f"/api/files/{aid}").status_code == 200
+    with pytest.raises(db.NotFound):
+        chat_threads.start_model_turn("t-late", "tester", [aid])
+    assert db.query("SELECT 1 FROM job_runs WHERE job LIKE 'chat-turn:%'") == []
+
+
 def test_a_deleted_file_clears_no_other_persons_chat(client, monkeypatch):
     """The pointer is only text, and anybody can type one. Without the owner
     in the delete, a file of yours clears the memory of a teammate's chat."""
