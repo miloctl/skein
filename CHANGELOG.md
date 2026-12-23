@@ -20,6 +20,8 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Behavior
 
+- A comment, a meeting agenda or a report that names a finding (`finding #12`) no longer shows the finding's text to a reader when a workplace rule denies the promise, question, task or engagement that the text quotes. Before, the link carried the text, and only the finding was checked. The reference stays in the comment as plain text. Without workplace rules, nothing changes.
+
 ### Operations
 
 ## 0.6.20 - 2026-12-23

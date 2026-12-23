@@ -159,17 +159,6 @@ _RECHECK = {
 }
 
 
-def _quoted_record(finding: dict) -> tuple[str, int] | None:
-    """The one record whose text a finding holds, read from its receipt."""
-    for key, value in (finding.get("receipt") or {}).items():
-        entity = key.removesuffix("_id")
-        # task_abandoned stores the task itself.
-        record_id = value.get("id") if isinstance(value, dict) else value
-        if entity in refs.TARGETS and isinstance(record_id, int):
-            return entity, record_id
-    return None
-
-
 def _still_true(finding: dict) -> bool:
     probe = _RECHECK.get(finding["rule_id"])
     if probe is None:
@@ -394,16 +383,11 @@ def interventions(
         and _still_true(f)
     ]
     if resource_filter is not None:
-        # The filter at the end of this function judges the finding. The text
-        # belongs to the record, so a rule that denies the record decides too.
-        quoted = {f["id"]: _quoted_record(f) for f in fresh}
-        contexts = policy_context.resource_contexts([q for q in quoted.values() if q], viewer)
-        fresh = [
-            f
-            for f in fresh
-            if (record := quoted[f["id"]]) is None
-            or (record in contexts and resource_filter(*record, contexts[record]))
-        ]
+        # The filter at the end of this function judges the finding only.
+        shown = refs.findings_to_show(
+            {f["id"]: f["receipt"] or {} for f in fresh}, viewer, resource_filter
+        )
+        fresh = [f for f in fresh if f["id"] in shown]
     for f in fresh[:30]:
         kind = f"finding_{f['severity']}"
         out.append(

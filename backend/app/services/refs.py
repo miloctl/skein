@@ -20,6 +20,7 @@ than no link. `#42` bare is deliberately not matched either - git trailers give
 it the task meaning, but a receipt that means a task says "task".
 """
 
+import json
 import re
 from collections.abc import Callable
 
@@ -97,6 +98,32 @@ def refs(text: str, *, quoted: bool = True) -> list[dict]:
     return out
 
 
+def _quoted_record(receipt: dict) -> tuple[str, int] | None:
+    """The one record whose text a finding holds, read from its receipt."""
+    for key, value in receipt.items():
+        entity = key.removesuffix("_id")
+        # task_abandoned stores the task itself.
+        record_id = value.get("id") if isinstance(value, dict) else value
+        if entity in TARGETS and isinstance(record_id, int):
+            return entity, record_id
+    return None
+
+
+def findings_to_show(
+    receipts: dict[int, dict], viewer: scope.Viewer, resource_filter: ResourceFilter
+) -> set[int]:
+    """The findings, given as id -> receipt, whose quoted record this reader
+    can read and the rules permit. A finding's message holds the text of that
+    record, so a decision about the finding alone publishes it."""
+    quoted = {fid: _quoted_record(receipt) for fid, receipt in receipts.items()}
+    contexts = policy_context.resource_contexts([q for q in quoted.values() if q], viewer)
+    return {
+        fid
+        for fid, record in quoted.items()
+        if record is None or (record in contexts and resource_filter(*record, contexts[record]))
+    }
+
+
 def readable_refs(
     text: str,
     viewer: scope.Viewer,
@@ -129,6 +156,22 @@ def readable_refs(
         for resource, attributes in contexts.items()
         if permits(resource, attributes, resource_filter)
     }
+    if findings := [entity_id for kind, entity_id in available if kind == "finding"]:
+        marks = ", ".join("?" for _ in findings)
+        shown = findings_to_show(
+            {
+                int(row["id"]): json.loads(row["receipt"])
+                for row in db.query(
+                    f"SELECT id, receipt FROM findings WHERE id IN ({marks})",  # noqa: S608 - bound marks
+                    tuple(findings),
+                )
+            },
+            viewer,
+            lambda entity, entity_id, context: permits(
+                (entity, entity_id), context, resource_filter
+            ),
+        )
+        available -= {("finding", entity_id) for entity_id in findings if entity_id not in shown}
 
     titles: dict[tuple[str, int], str] = {}
     proposal_ids = {int(ref["id"]) for ref in parsed if ref["entity"] == "proposal"}
