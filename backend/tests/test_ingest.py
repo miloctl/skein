@@ -235,7 +235,16 @@ def test_a_slash_prefix_does_not_carry_feedback_into_the_queue(client, fresh_db)
 
 @pytest.mark.parametrize(
     "label",
-    ["note: ", "todo:", "decided: ", "waiting for: ", "blocked ", "/as bosun ", "/remember note: "],
+    [
+        "note: ",
+        "todo:",
+        "decided: ",
+        "waiting for: ",
+        "blocked ",
+        "/as bosun ",
+        "/remember note: ",
+        "\ufeff",
+    ],
 )
 def test_a_label_does_not_carry_feedback_into_the_queue(client, fresh_db, label):
     """The first words name a command or a record type, so the rest of the

@@ -1316,6 +1316,7 @@ def post_shared_message(
     if capture.is_private_feedback(content):
         raise ValueError(
             "Feedback notes are private, and each member can read this chat."
+            " A line with fb: in its first five words is a feedback note."
             " Use Quick capture or the People page."
         )
     people, mentioned_agents = mentions.names_in(content, actor=person)

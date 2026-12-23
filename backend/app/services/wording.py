@@ -27,6 +27,7 @@ def strong_identity_required(subject: str = "This request") -> str:
 def private_feedback_agent_refusal() -> str:
     return (
         "Feedback notes are private and cannot pass through an agent."
+        " A line with fb: in its first five words is a feedback note."
         " Use Quick capture or the People page with strong identity."
     )
 

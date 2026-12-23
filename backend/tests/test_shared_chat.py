@@ -422,7 +422,11 @@ def test_identity_merge_revokes_an_invitation_to_an_existing_active_member(clien
 def test_private_feedback_is_refused_in_a_shared_chat(client):
     """Each member can read the message, so the note about one of them is out."""
     room, mira = create_room(client)
-    for text in ("fb: dana - late again", "@growth-mentor note: fb: dana - late again"):
+    for text in (
+        "fb: dana - late again",
+        "@growth-mentor note: fb: dana - late again",
+        "\ufefffb: dana - late again",
+    ):
         response = client.post(
             f"/api/shared-chats/{room['id']}/messages",
             json={"message": text, "client_key": "private-note"},

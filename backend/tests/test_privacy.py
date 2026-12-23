@@ -113,7 +113,8 @@ def test_fb_capture_routes_private_and_requires_strong_identity(client, fresh_db
 def test_a_labelled_fb_line_is_refused_and_not_filed_for_the_team(client, fresh_db):
     """capture_body removes the label, so the private line became a team note."""
     headers = _write_private(client, fresh_db)
-    for prefix in ("note: ", "todo: ", "- ", "1. ", "blocked "):
+    # \ufeff is the invisible mark that a paste can carry.
+    for prefix in ("note: ", "todo: ", "- ", "1. ", "blocked ", "\ufeff", "note: \ufeff", "("):
         text = f"{prefix}fb: dana - {CANARY}"
         r = client.post("/api/capture", json={"text": text}, headers=headers)
         assert r.status_code == 400
