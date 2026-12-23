@@ -6,6 +6,8 @@ value is the ORDER and the fact that one page carries all four engines
 (services/intervention.py).
 """
 
+import pytest
+
 from app.services import intervention, scope
 
 
@@ -324,9 +326,10 @@ def test_a_promise_due_soon_is_in_the_queue_until_it_is_settled(client, fresh_db
     assert listed() == []
 
 
-def test_a_promise_with_a_new_date_leaves_the_queue(client, fresh_db):
-    """The finding quotes the date it was filed with, and it is filed at most
-    once a week. After a renegotiation it tells the manager the old date."""
+@pytest.mark.parametrize("edit", ["due_date", "promise", "to_whom"])
+def test_an_edited_promise_leaves_the_queue(client, fresh_db, edit):
+    """The finding quotes the promise as it was filed, and it is filed at most
+    once a week. After an edit it tells the manager the old promise."""
     from datetime import timedelta
 
     from app import db
@@ -335,7 +338,8 @@ def test_a_promise_with_a_new_date_leaves_the_queue(client, fresh_db):
     soon, later = ((db.today() + timedelta(days=n)).isoformat() for n in (3, 60))
     pid = promises.add_promise("board demo", to_whom="acme", due_date=soon, actor="tester")["id"]
     insights.run_findings()
-    promises.edit_promise(pid, due_date=later, actor="tester")
+    change = {"due_date": later, "promise": "the pricing page", "to_whom": "globex"}[edit]
+    promises.edit_promise(pid, actor="tester", **{edit: change})
     rows = intervention.interventions(scope.Viewer("tester", True), limit=50)
     assert [r["title"] for r in rows if "board demo" in r["title"]] == []
 

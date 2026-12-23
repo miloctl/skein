@@ -519,6 +519,16 @@ def _r_commitment_line() -> list[dict]:
     return []
 
 
+def promise_due_text(promise: dict, overdue: bool = False) -> str:
+    """The finding for one external promise. The manager queue compares it with
+    the stored one, to drop a finding about a promise that somebody edited."""
+    due = f"OVERDUE since {promise['due_date']}" if overdue else f"due {promise['due_date']}"
+    return (
+        f'External promise {due}: "{promise["promise"]}"'
+        f" (to {promise['to_whom'] or 'unspecified'})."
+    )
+
+
 def _r_promises_external() -> list[dict]:
     out = []
     today = _iso(_today())
@@ -535,12 +545,7 @@ def _r_promises_external() -> list[dict]:
             _finding(
                 "promise_due",
                 "high" if overdue else "medium",
-                (
-                    f"External promise OVERDUE since {c['due_date']}"
-                    if overdue
-                    else f"External promise due {c['due_date']}"
-                )
-                + f': "{c["promise"]}" (to {c["to_whom"] or "unspecified"}).'
+                promise_due_text(c, overdue)
                 + (
                     " Keep it, renegotiate it, or mark it missed - do not let it drift."
                     if overdue
