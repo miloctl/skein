@@ -324,6 +324,38 @@ def test_a_promise_due_soon_is_in_the_queue_until_it_is_settled(client, fresh_db
     assert listed() == []
 
 
+def test_a_promise_with_a_new_date_leaves_the_queue(client, fresh_db):
+    """The finding quotes the date it was filed with, and it is filed at most
+    once a week. After a renegotiation it tells the manager the old date."""
+    from datetime import timedelta
+
+    from app import db
+    from app.services import insights, promises
+
+    soon, later = ((db.today() + timedelta(days=n)).isoformat() for n in (3, 60))
+    pid = promises.add_promise("board demo", to_whom="acme", due_date=soon, actor="tester")["id"]
+    insights.run_findings()
+    promises.edit_promise(pid, due_date=later, actor="tester")
+    rows = intervention.interventions(scope.Viewer("tester", True), limit=50)
+    assert [r["title"] for r in rows if "board demo" in r["title"]] == []
+
+
+def test_a_promise_that_goes_past_its_date_is_one_row(client, fresh_db, monkeypatch):
+    """The finding from before the date stays stored, and the overdue arm now
+    lists the same promise."""
+    from datetime import timedelta
+
+    from app import db
+    from app.services import insights, promises
+
+    soon = db.today() + timedelta(days=3)
+    promises.add_promise("board demo", to_whom="acme", due_date=soon.isoformat(), actor="tester")
+    insights.run_findings()
+    monkeypatch.setattr(db, "today", lambda: soon + timedelta(days=1))
+    rows = intervention.interventions(scope.Viewer("tester", True), limit=50)
+    assert [r["entity"] for r in rows if "board demo" in r["title"]] == ["promise"]
+
+
 def test_a_share_of_escalated_resolutions_reaches_the_queue(client, fresh_db):
     """The rule counts blockers that are already resolved, and the blocker arm
     lists open ones, so no other row states this finding."""

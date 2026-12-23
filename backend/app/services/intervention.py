@@ -131,13 +131,16 @@ def _review_stall_still_true(finding: dict) -> bool:
 
 
 def _promise_still_ahead(finding: dict) -> bool:
-    # Section 3 emits an overdue promise itself, so its finding stays out.
+    # Section 3 emits an overdue promise itself, so its finding stays out. The
+    # message quotes the due date, and a promise can get a new one.
     row = db.query_one(
-        "SELECT 1 FROM promises WHERE id = ? AND status = 'open' AND due_date >= ?"  # noqa: S608 - module constant
+        "SELECT due_date FROM promises WHERE id = ? AND status = 'open' AND due_date >= ?"  # noqa: S608 - module constant
         f" AND {scope.WORKSPACE_ONLY}",
         (finding["receipt"].get("promise_id", 0), db.today().isoformat()),
     )
-    return row is not None and finding["severity"] != "high"
+    return row is not None and finding["message"].startswith(
+        f"External promise due {row['due_date']}:"
+    )
 
 
 def _question_still_open(finding: dict) -> bool:
