@@ -41,6 +41,11 @@ case "$mode" in
         ;;
 esac
 
+# An accepted advisory hides a real one when its reason stops being true:
+# test_release_contract.py checks the reasons. CVE-2026-137940 is a fault in
+# Pillow's ImageMath, which nothing here uses, and no release has the fix.
+pip_audit_accepted=(--ignore-vuln CVE-2026-137940)
+
 if [ -d backend/.venv/bin ]; then
     export PATH="$PWD/backend/.venv/bin:$PATH"
 fi
@@ -50,7 +55,7 @@ if [ "$mode" = "backend" ] || [ "$mode" = "all" ]; then
     # compile: a fresh resolve picks newer versions than the image ships, so
     # an advisory against a shipped pin passes unseen.
     echo "== pip-audit (core production lock) =="
-    pip-audit --requirement backend/requirements.lock --no-deps
+    pip-audit --requirement backend/requirements.lock --no-deps "${pip_audit_accepted[@]}"
 fi
 
 if [ "$mode" = "frontend" ] || [ "$mode" = "all" ]; then
@@ -60,7 +65,7 @@ fi
 
 if [ "$mode" = "workplace" ] || [ "$mode" = "all" ]; then
     echo "== pip-audit (workplace production lock) =="
-    pip-audit --requirement examples/workplace-extension/requirements.lock --no-deps
+    pip-audit --requirement examples/workplace-extension/requirements.lock --no-deps "${pip_audit_accepted[@]}"
     echo "== npm audit (workplace frontend production lock) =="
     npm_audit examples/workplace-extension
 fi

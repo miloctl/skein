@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tomllib
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,29 @@ def test_core_image_installs_and_audits_the_hashed_lock():
     audit = (ROOT / "scripts/audit-deps.sh").read_text()
     assert "pip-audit --requirement backend/requirements.lock --no-deps" in audit
     assert "uv pip compile" not in audit
+
+
+def test_an_accepted_advisory_holds_only_while_its_reasons_do():
+    """scripts/audit-deps.sh accepts CVE-2026-137940 for two reasons: no
+    Pillow release has the fix, and nothing here uses ImageMath, the module
+    with the fault. When either stops being true, the acceptance hides a real
+    advisory."""
+    audit = (ROOT / "scripts/audit-deps.sh").read_text()
+    if "CVE-2026-137940" not in audit:
+        return
+    for lock in ("backend/requirements.lock", "examples/workplace-extension/requirements.lock"):
+        assert _lock_versions(lock)["pillow"] == "13.0.0", f"{lock} moved: remove the acceptance"
+    # strands_tools is the one other installed package that requires Pillow
+    strands_tools = find_spec("strands_tools")
+    assert strands_tools and strands_tools.origin
+    for root in (
+        ROOT / "backend/app",
+        ROOT / "examples/workplace-extension/backend/src",
+        Path(strands_tools.origin).parent,
+    ):
+        sources = list(root.rglob("*.py"))
+        assert sources, f"{root} holds no code to check"
+        assert [str(path) for path in sources if "ImageMath" in path.read_text()] == []
 
 
 def test_workplace_image_installs_the_core_wheel_by_digest():
