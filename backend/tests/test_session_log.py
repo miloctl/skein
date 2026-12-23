@@ -37,7 +37,7 @@ def _nothing_stored():
 
 def test_command_first_thread_creates_session(monkeypatch):
     _live(monkeypatch, "t1")
-    session_log.log_exchange("t1", "/briefing", "**My Day** - 3 tasks")
+    session_log.log_exchange("t1", "tester", "/briefing", "**My Day** - 3 tasks")
     stored = _messages("t1")
     assert [m.message_id for m in stored] == [0, 1]
     assert stored[0].message["role"] == "user"
@@ -48,8 +48,8 @@ def test_command_first_thread_creates_session(monkeypatch):
 
 def test_second_exchange_appends_after_existing(monkeypatch):
     _live(monkeypatch, "t2")
-    session_log.log_exchange("t2", "/briefing", "briefing text")
-    session_log.log_exchange("t2", "/search vendor", "1 match")
+    session_log.log_exchange("t2", "tester", "/briefing", "briefing text")
+    session_log.log_exchange("t2", "tester", "/search vendor", "1 match")
     stored = _messages("t2")
     assert [m.message_id for m in stored] == [0, 1, 2, 3]
     assert stored[3].message == {"role": "assistant", "content": [{"text": "1 match"}]}
@@ -61,7 +61,7 @@ def test_agent_record_restores_on_next_turn(monkeypatch):
     from strands.agent.conversation_manager import SlidingWindowConversationManager
 
     _live(monkeypatch, "t3")
-    session_log.log_exchange("t3", "/playbooks", "the playbooks")
+    session_log.log_exchange("t3", "tester", "/playbooks", "the playbooks")
     agent = DatabaseSessionRepository().read_agent("t3", "default")
     assert agent is not None
     SlidingWindowConversationManager().restore_from_session(agent.conversation_manager_state)
@@ -70,27 +70,27 @@ def test_agent_record_restores_on_next_turn(monkeypatch):
 
 def test_mock_provider_writes_nothing(monkeypatch):
     monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "mock")
-    session_log.log_exchange("t4", "/briefing", "briefing text")
+    session_log.log_exchange("t4", "tester", "/briefing", "briefing text")
     assert _nothing_stored()
 
 
 def test_provider_error_writes_nothing(monkeypatch):
     monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
     monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "bad host")
-    session_log.log_exchange("t5", "/briefing", "briefing text")
+    session_log.log_exchange("t5", "tester", "/briefing", "briefing text")
     assert _nothing_stored()
 
 
 def test_empty_output_writes_nothing(monkeypatch):
     _live(monkeypatch, "t6")
-    session_log.log_exchange("t6", "/help", "   ")
+    session_log.log_exchange("t6", "tester", "/help", "   ")
     assert _nothing_stored()
 
 
 def test_fb_line_never_bridged(monkeypatch):
     _live(monkeypatch, "t7")
-    session_log.log_exchange("t7", "/remember fb: dana - private thing", "refused")
-    session_log.log_exchange("t7", "fb: dana - private thing", "refused")
+    session_log.log_exchange("t7", "tester", "/remember fb: dana - private thing", "refused")
+    session_log.log_exchange("t7", "tester", "fb: dana - private thing", "refused")
     assert _nothing_stored()
 
 
@@ -105,7 +105,7 @@ def test_write_failure_is_swallowed_and_leaves_no_half_session(monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(DatabaseSessionRepository, "create_message", boom)
-    session_log.log_exchange("t8", "/briefing", "briefing text")  # must not raise
+    session_log.log_exchange("t8", "tester", "/briefing", "briefing text")  # must not raise
     assert _nothing_stored()
 
 
@@ -129,7 +129,7 @@ def test_stranded_user_turn_is_folded(monkeypatch):
     stranded = {"role": "user", "content": [{"text": "?"}]}
     repo.create_message("t9", "default", SessionMessage.from_message(stranded, 0))
 
-    session_log.log_exchange("t9", "/briefing", "briefing text")
+    session_log.log_exchange("t9", "tester", "/briefing", "briefing text")
     restored = _messages("t9")
     assert [m.message["role"] for m in restored] == ["user", "assistant"]
     assert restored[0].message["content"] == [{"text": "?"}, {"text": "/briefing"}]

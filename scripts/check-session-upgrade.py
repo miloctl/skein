@@ -201,7 +201,9 @@ def worker(stage: str, owned: str, checkpoint: Path) -> None:
                 # (agents/session_log.py), as the chat route claims it first
                 users.ensure_user("upgrade-drill")
                 chat_threads.claim_thread(sid, "upgrade-drill")
-                session_log.log_exchange(sid, f"/help {sid}", f"{sid} opening command")
+                session_log.log_exchange(
+                    sid, "upgrade-drill", f"/help {sid}", f"{sid} opening command"
+                )
                 agent, model = build(sid, strategy)
                 assert f"{sid} opening command" in json.dumps(agent.messages)
                 for n in range(4):
@@ -216,7 +218,9 @@ def worker(stage: str, owned: str, checkpoint: Path) -> None:
                         f"{sid} recovered reply",
                     )
                 assert agent.conversation_manager.get_state()["removed_message_count"] > 0
-                session_log.log_exchange(sid, f"/status {sid}", f"{sid} bridged command")
+                session_log.log_exchange(
+                    sid, "upgrade-drill", f"/status {sid}", f"{sid} bridged command"
+                )
                 agent, model = build(sid, strategy)
                 assert f"{sid} bridged command" in json.dumps(agent.messages)
                 invoke(
