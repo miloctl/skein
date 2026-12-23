@@ -326,6 +326,22 @@ def test_a_promise_due_soon_is_in_the_queue_until_it_is_settled(client, fresh_db
     assert listed() == []
 
 
+def test_a_finding_leaves_the_queue_of_a_person_who_cannot_read_its_record(client, fresh_db):
+    """The finding was filed while the whole team could read the question, and
+    it holds the text."""
+    from app.services import collab, insights, users
+
+    users.ensure_user("ava")
+    asked = collab.ask_question("who signs the lease?", asked_by="ava", actor="ava")["id"]
+    fresh_db.execute("UPDATE questions SET created_at = '2026-01-01T00:00:00+00:00'")
+    insights.run_findings()
+    assert "who signs the lease?" in client.get("/api/interventions?limit=50").text
+    fresh_db.execute("UPDATE questions SET visibility = 'private' WHERE id = ?", (asked,))
+    response = client.get("/api/interventions?limit=50")
+    assert response.status_code == 200
+    assert "who signs the lease?" not in response.text
+
+
 @pytest.mark.parametrize("edit", ["due_date", "promise", "to_whom"])
 def test_an_edited_promise_leaves_the_queue(client, fresh_db, edit):
     """The finding quotes the promise as it was filed, and it is filed at most

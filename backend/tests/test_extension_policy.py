@@ -6481,6 +6481,55 @@ def test_interventions_filter_an_id_specific_denied_resource(fresh_db):
     assert blocker not in {row["entity_id"] for row in response.json()}
 
 
+def test_interventions_judge_a_finding_by_the_record_it_quotes(fresh_db):
+    """The queue asked the rule about the finding alone, and the finding holds
+    the text of the promise, the question or the task that the rule denies."""
+    from datetime import timedelta
+
+    from app.services import collab, delegation, insights, promises, users, work
+
+    users.ensure_user("mira")
+    users.ensure_user("research-agent", kind="agent")
+    soon = (fresh_db.today() + timedelta(days=3)).isoformat()
+    denied = set()
+    for word in ("DENIED", "PERMITTED"):
+        promise = promises.add_promise(f"{word} promise", due_date=soon, actor="mira")["id"]
+        question = collab.ask_question(f"{word} question", asked_by="mira", actor="mira")["id"]
+        task = work.create_task(f"{word} task", actor="mira")["id"]
+        delegation.delegate_task(
+            task, agent="research-agent", sponsor="mira", actor="mira", mint_authorized=True
+        )
+        for author in ("mira", "research-agent", "mira"):
+            delegation.report_progress(task, "a note", actor=author)
+        if word == "DENIED":
+            denied = {("promise", promise), ("question", question), ("task", task)}
+    fresh_db.execute("UPDATE questions SET created_at = '2026-01-01T00:00:00+00:00'")
+    fresh_db.execute("UPDATE task_worklog SET created_at = '2026-01-01T00:00:00+00:00'")
+    fresh_db.execute("UPDATE tasks SET updated_at = '2026-01-01T00:00:00+00:00'")
+    insights.run_findings()
+
+    def deny(request: PolicyInput):
+        if (request.resource.type, request.resource.id) in {(e, str(i)) for e, i in denied}:
+            return PolicyDecision(PolicyEffect.DENY, ("This record is closed.",))
+        return None
+
+    module = SkeinModule(
+        module_id="acme.workplace",
+        version="1.0.0",
+        extension_api="1.0",
+        minimum_core="0.2.0",
+        maximum_core_exclusive="0.7.0",
+        policies=(PolicyContribution("acme.workplace.quoted-record", deny),),
+    )
+    with TestClient(create_app(modules=(module,)), headers={"X-User": "mira"}) as client:
+        response = client.get("/api/interventions?limit=50")
+
+    assert response.status_code == 200
+    assert "DENIED" not in response.text
+    for kind in ("promise", "question", "task"):
+        assert f"PERMITTED {kind}" in response.text
+
+
 def test_unkeyed_derivatives_fail_closed_for_an_exact_denied_task(fresh_db):
     from app import mcp_server
     from app.agents.identity import (

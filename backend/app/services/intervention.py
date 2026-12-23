@@ -159,6 +159,17 @@ _RECHECK = {
 }
 
 
+def _quoted_record(finding: dict) -> tuple[str, int] | None:
+    """The one record whose text a finding holds, read from its receipt."""
+    for key, value in (finding.get("receipt") or {}).items():
+        entity = key.removesuffix("_id")
+        # task_abandoned stores the task itself.
+        record_id = value.get("id") if isinstance(value, dict) else value
+        if entity in refs.TARGETS and isinstance(record_id, int):
+            return entity, record_id
+    return None
+
+
 def _still_true(finding: dict) -> bool:
     probe = _RECHECK.get(finding["rule_id"])
     if probe is None:
@@ -255,6 +266,7 @@ def interventions(
     The findings arm is the one unscoped read. `findings` carries no visibility
     column (001_baseline.sql) - a tier filter there would filter on nothing.
     """
+    from . import policy_context
     from .insights import list_findings
     from .portfolio import engagement_health
     from .work import downstream
@@ -381,6 +393,17 @@ def interventions(
         and f["rule_id"] not in _SYSTEM_AUDIENCE
         and _still_true(f)
     ]
+    if resource_filter is not None:
+        # The filter at the end of this function judges the finding. The text
+        # belongs to the record, so a rule that denies the record decides too.
+        quoted = {f["id"]: _quoted_record(f) for f in fresh}
+        contexts = policy_context.resource_contexts([q for q in quoted.values() if q], viewer)
+        fresh = [
+            f
+            for f in fresh
+            if (record := quoted[f["id"]]) is None
+            or (record in contexts and resource_filter(*record, contexts[record]))
+        ]
     for f in fresh[:30]:
         kind = f"finding_{f['severity']}"
         out.append(
@@ -459,8 +482,6 @@ def interventions(
         )
 
     if resource_filter is not None:
-        from . import policy_context
-
         contexts = policy_context.resource_contexts(
             [(str(row["entity"]), int(row["entity_id"])) for row in out],
             viewer,
