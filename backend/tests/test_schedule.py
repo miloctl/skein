@@ -312,8 +312,9 @@ def test_from_date_is_a_day_on_the_teams_clock(fresh_db, monkeypatch, zone, in_d
     ):
         schedule.schedule_event(title, start, actor="ava")
     assert {e["title"] for e in schedule.list_events("2026-10-01")} == {"in", "all day"}
-    # A time is on the team's clock too, as in starts_at.
-    assert [e["title"] for e in schedule.list_events(in_day)] == ["in"]
+    # A time is on the team's clock too, as in starts_at. An event with no time
+    # lasts the whole day, so it is not over yet.
+    assert {e["title"] for e in schedule.list_events(in_day)} == {"in", "all day"}
 
 
 def test_a_bad_time_part_on_from_date_is_refused(fresh_db):

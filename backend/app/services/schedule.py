@@ -370,7 +370,7 @@ def list_events(
             f"SELECT * FROM events WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
             " AND starts_at >= CASE WHEN length(starts_at) > 10 THEN ? ELSE ? END"
             " ORDER BY starts_at LIMIT ?",
-            (*vp, start, from_date, limit),
+            (*vp, start, from_date[:10], limit),
         )
     else:
         rows = db.query(
