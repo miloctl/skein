@@ -165,8 +165,12 @@ def _without_hidden_links(rows: list[dict], viewer: scope.Viewer) -> list[dict]:
             )
         }
         for row in rows:
-            if row.get(column) not in readable and column in row:
+            if row.get(column) and row[column] not in readable:
                 row[column] = None
+                if column == "engagement_id" and "project" in row:
+                    # The engagement's name: update_engagement copies each
+                    # rename onto its milestones.
+                    row["project"] = ""
     return rows
 
 

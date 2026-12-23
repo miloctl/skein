@@ -336,3 +336,25 @@ def test_a_private_record_stays_yours_when_you_leave_the_crew_above_it(client):
     # an id alone still names the hidden record
     assert [(r["title"], r["milestone_id"]) for r in records["tasks"]] == [("mine", None)]
     assert [(r["title"], r["task_id"]) for r in records["blockers"]] == [("stuck", None)]
+
+
+def test_the_export_does_not_name_a_project_you_can_no_longer_read(client):
+    """A milestone carries its engagement's name, and a rename copies the new
+    one onto it. Without its id alone, the export still tells the new name."""
+    from app.services import crews, engagements, users, work
+
+    for name in ("ava", "bo"):
+        users.ensure_human_identity(name)
+    ava = _strong(client, "ava")
+    crew = crews.create_crew("Ops", actor="bo")["id"]
+    crews.add_member(crew, "ava", actor="bo")
+    eng = engagements.create_engagement("Atlas", actor="bo", visibility="crew", crew_id=crew)["id"]
+    work.create_milestone("mine", project="Atlas", actor="ava", visibility="private")
+    work.create_milestone("own label", project="Garden", actor="ava", visibility="private")
+    crews.remove_member(crew, "ava", actor="bo")
+    engagements.update_engagement(eng, name="Buy Acme", actor="bo")
+    records = client.get("/api/my-data/export", headers=ava).json()["records"]
+    assert [(r["title"], r["engagement_id"], r["project"]) for r in records["milestones"]] == [
+        ("mine", None, ""),
+        ("own label", None, "Garden"),
+    ]
