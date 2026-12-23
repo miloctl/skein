@@ -65,7 +65,7 @@ describe("quick capture and the promise label", () => {
   it.each([
     "note: fb: dana - late again",
     "/remember fb: dana - late again",
-    // The server counts this mark as a word, so it files the line for the team.
+    // The server counts this mark as a word, so it can file the line for the team.
     "\ufeff Notes from last meeting fb: dana - late again",
   ])("does not send %s, which the preview says will not file", (value) => {
     render(<CapturePalette />);
