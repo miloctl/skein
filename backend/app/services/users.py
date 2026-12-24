@@ -639,13 +639,24 @@ def get_theme(name: str) -> str:
     return row["theme"] if row else ""
 
 
-def is_delegatable_agent_identity(name: str, owner: str) -> bool:
+def delegatable_content() -> set[str]:
+    """Folded content names that can hold a delegated task. No flock: the
+    runner knows personas only, so a flock's turn runs a generic agent under
+    the name of the group."""
+    from . import personas
+
+    return {fold(slug) for slug in personas.delegate_slugs()}
+
+
+def is_delegatable_agent_identity(name: str, owner: str, content: set[str] | None = None) -> bool:
+    """`content` is delegatable_content(), for a caller in a loop: without it
+    each content agent reads all persona files again."""
     if owner in ("", GENERIC_AGENT_OWNER):
         return True
     if owner == "core":
         return name in ROSTER_CORE_AGENT_SUBJECTS
     if owner == CONTENT_OWNER:
-        return fold(name) in _accepted_content_machine_claims()
+        return fold(name) in (delegatable_content() if content is None else content)
     return False
 
 
@@ -1458,12 +1469,15 @@ def set_active(name: str, active: bool, *, actor: str = "system") -> dict:
                 )
                 # The unattended queue too: a wake left pending would run after
                 # the identity is gone.
-                db.execute(
+                from .agent_wakeups import tell_sponsor
+
+                for wake in db.query(
                     "UPDATE agent_wakeups SET status = 'refused', finished_at = ?,"
                     " rerun_requested = 0, reason = 'agent_unavailable'"
-                    " WHERE agent = ? AND status = 'pending'",
+                    " WHERE agent = ? AND status = 'pending' RETURNING *",
                     (db.now(), name),
-                )
+                ):
+                    tell_sponsor(wake)
             else:
                 db.execute(
                     "UPDATE chat_agent_runs SET status = 'refused', finished_at = ?,"

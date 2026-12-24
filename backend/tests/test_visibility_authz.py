@@ -969,6 +969,12 @@ _UNFILTERED_READS = {
     ),
     # --- aggregates and counts: no row's own text leaves the function ---
     "delegation.py::mission_control": "COUNT per agent, plus a MAX(created_at)",
+    "agent_runner.py::sweep": "the names of the agents that hold open work, never a task's text",
+    "delegation.py::sponsor_to_tell": (
+        "keyed on the task and its delegated_agent. It answers with the task's"
+        " own sponsor, and only when scope.can_read says that the sponsor reads"
+        " the row. No title or description leaves it"
+    ),
     "onboarding.py::checklist": "COUNT per entity, to decide which step is done",
     "comments.py::list_comments": (
         "the delegation door only: tasks.delegated_agent for the one task the"

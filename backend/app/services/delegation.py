@@ -10,6 +10,7 @@ from .. import config, db
 from ..agents.identity import refuse_when_consultative
 from . import scope
 from .users import (
+    delegatable_content,
     ensure_agent_identity,
     fold,
     is_active,
@@ -30,6 +31,13 @@ TRUST_STREAK = 5  # consecutive approvals before we suggest promotion
 # (docs/intent/routines.md D11). trust_scores and review.season_readout must
 # split on this one join, or the two surfaces disagree.
 ROUTINE_JOIN = "LEFT JOIN tasks rt ON p.entity = 'task_completion' AND rt.id = p.entity_id"
+
+# A column of a query on `tasks`: the work is handed in and the next act is the
+# sponsor's.
+_AWAITING = (
+    "EXISTS (SELECT 1 FROM pending_changes p WHERE p.entity = 'task_completion'"
+    " AND p.entity_id = tasks.id AND p.status = 'pending') AS awaiting_acceptance"
+)
 
 
 def delegate_task(
@@ -928,11 +936,30 @@ def review_authority(*, actor: str = "scheduler", auth_mode: str = "") -> dict:
     return {"filed": len(filed), "proposals": filed}
 
 
+def sponsor_to_tell(task_id: int, agent: str) -> dict | None:
+    """`sponsor` and `awaiting_acceptance` of the open task `agent` holds, or
+    None when there is nobody to tell. A notice quotes the title, so a sponsor
+    who left the task's crew gets none."""
+    task = db.query_one(
+        f"SELECT sponsor, visibility, crew_id, created_by, {_AWAITING} FROM tasks"  # noqa: S608 - _AWAITING is a module constant
+        " WHERE id = ? AND delegated_agent = ? AND status NOT IN ('done', 'void')",
+        (task_id, agent),
+    )
+    if not task or not task["sponsor"]:
+        return None
+    reader = scope.Viewer.for_actor(task["sponsor"])
+    if not scope.can_read(task["visibility"], task["crew_id"], reader, task["created_by"]):
+        return None
+    return task
+
+
 def mission_control() -> list[dict]:
     """One row per agent identity: what it holds, what it's waiting on."""
     agents = db.query(
         "SELECT name, identity_owner FROM users WHERE kind = 'agent' AND active = 1 ORDER BY name"
     )
+    # Once per request and never kept: persona files are read live.
+    content = delegatable_content()
     out = []
     for a in agents:
         name = a["name"]
@@ -950,7 +977,7 @@ def mission_control() -> list[dict]:
             {
                 "agent": name,
                 "identity_owner": a["identity_owner"],
-                "delegatable": is_delegatable_agent_identity(name, a["identity_owner"]),
+                "delegatable": is_delegatable_agent_identity(name, a["identity_owner"], content),
                 "open_tasks": open_tasks["n"] if open_tasks else 0,
                 "pending_proposals": pending["n"] if pending else 0,
                 "last_seen": last["ts"] if last else None,
@@ -994,7 +1021,7 @@ def agent_inbox(
     tasks = db.query(
         "SELECT id, title, description, status, priority, sponsor, due_date,"  # noqa: S608 - scope.visible_filter emits only bound marks
         " acceptance_criteria, check_in_at,"
-        " milestone_id, engagement_id FROM tasks"
+        f" milestone_id, engagement_id, {_AWAITING} FROM tasks"
         f" WHERE delegated_agent = ? AND status NOT IN ('done', 'void') AND {tfrag}"
         " ORDER BY CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1"
         " WHEN 'medium' THEN 2 ELSE 3 END, id",

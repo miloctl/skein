@@ -12,7 +12,7 @@ Chat is a retry and follow-up surface. The task worklog, blocker register, and a
 
 A delegation with `origin=human` or `origin=agent_verified` queues a wake request. An autonomous agent delegation does not queue another agent turn. A person's comment that names the delegate with `@` on its open task queues one too (`services/comments.py`). A routine firing is a human delegation by standing consent: the routine's owner is the sponsor and `requested_by` (`services/routines.py`). A routine never wakes unfinished work again: if its last task is still open, it skips that time.
 
-The wake request starts one agent turn. It does not create an automatic continuation loop. The daily allowlisted runner can resume unfinished work.
+The wake request starts one agent turn. It does not create an automatic continuation loop. The daily allowlisted runner can resume unfinished work. It starts no turn for an agent whose open tasks all wait for a verdict.
 
 A human delegation is the explicit trigger for the first turn. This turn does not require membership in `SKEIN_AGENT_RUNNER`.
 
@@ -122,6 +122,8 @@ The allowed write tools are:
 - `submit_for_acceptance`
 - `raise_blocker`.
 
+A blocker from an agent can wait for review, and an agent cannot file one on a crew task. In both cases the sponsor sees no blocker yet. The wake prompt tells a blocked agent to also say what it needs with `post_comment` on its own task, which tells the sponsor at once. The `raise_blocker` answer repeats this as `next_step` when the blocker was queued or refused.
+
 The allowed read tools cover the inbox, worklog, comment threads (`read_comments`), findings, attention, context pack, workspace search, artifacts, and existing coordination records.
 
 ## Crash contract
@@ -148,7 +150,20 @@ The runner opens a receipt box in the context the worker thread copies, so every
 
 An SDK stop (`limit_turns`, `limit_total_tokens`, `cancelled`) outranks the outcome. `finish` stores only these fixed codes, because the reason reaches every reader of the trigger task. The daily run reports the same codes in its `outcomes` job detail.
 
-The wake prompt states the per-run step and token limits, so the agent can record progress before the SDK stops the turn.
+The wake prompt states the per-run step and token limits, so the agent can record progress before the SDK stops the turn. The prompt also tells the agent to do no more work on a task whose inbox row has `awaiting_acceptance` true, and only to answer a new comment on it.
+
+## Sponsor notice
+
+`tell_sponsor` sends one digest notice to the sponsor of the trigger task when a wake ends in any way but a clean finish: a reason code on a `completed` row, or the state `refused`, `failed` or `completion_unknown`. It runs in the transaction that settles the row, in `finish`, `reclaim_expired` and `users.set_active`, so one wake sends at most one notice. The notice says what happened and the next step. The link opens the task.
+
+No notice goes out when:
+
+- The turn finished cleanly, or the row went back to `pending` (a pause, or a rerun)
+- The agent no longer holds the task, or the task is closed
+- The sponsor can no longer read the task
+- The turn ran and the task already waits for the sponsor's verdict.
+
+Coalesced delegations share one turn, and only the newest trigger task gets the notice. The morning sweep (`agent_runner.sweep`) covers the others: it reads each agent that holds an open delegated task, with or without `SKEIN_AGENT_RUNNER`, and skips a task that waits for a verdict.
 
 ## Tool safety
 

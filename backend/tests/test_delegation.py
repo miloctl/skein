@@ -540,6 +540,105 @@ def test_mission_control_marks_machine_owned_identities_not_delegatable(client):
     assert row["identity_owner"] == "mcp" and row["delegatable"] is False
 
 
+def test_mission_control_reads_the_content_files_once_for_all_agents(client, fresh_db, monkeypatch):
+    """One read of the persona folder costs about 20 ms, and the task panel
+    loads this list. A read for each agent makes the panel wait a second."""
+    from app.services import delegation, personas, users
+
+    scans = []
+    real = personas._persona_files
+    monkeypatch.setattr(personas, "_persona_files", lambda: scans.append(1) or real())
+
+    rows = delegation.mission_control()
+    whole_bench = len(scans)
+    assert sum(row["identity_owner"] == "content" for row in rows) > 20
+    # the shared set answers as a lookup of one name does
+    assert all(
+        row["delegatable"]
+        == users.is_delegatable_agent_identity(row["agent"], row["identity_owner"])
+        for row in rows
+    )
+
+    fresh_db.execute(
+        "UPDATE users SET active = 0 WHERE identity_owner = 'content' AND name <> 'code-reviewer'"
+    )
+    scans.clear()
+    assert len(delegation.mission_control()) < len(rows)
+    assert len(scans) == whole_bench
+
+
+def test_a_name_that_cannot_do_the_work_is_not_a_delegate(client, fresh_db):
+    """A flock is a group with no prompt of its own, so its turn runs a
+    generic agent under the group's name. bosun holds the field guide only, so
+    its turn can take nothing and hand in nothing."""
+    from app.services import delegation, flocks, personas, users, work
+
+    flag = {r["agent"]: r["delegatable"] for r in client.get("/api/agents").json()}
+    groups = {f["slug"] for f in flocks.list_flocks()}
+    assert groups and not any(flag[name] for name in groups)
+    assert flag["bosun"] is False
+    assert all(flag[name] for name in personas.bench_slugs() - {"bosun"})
+    assert flag["agent"] is True
+
+    users.ensure_user("mira")
+    task = work.create_task("draft the runbook", actor="mira")["id"]
+    for name in ("bosun", "shiproom"):
+        with pytest.raises(ValueError, match="cannot be delegated to"):
+            delegation.delegate_task(task, name, "mira", actor="mira")
+
+
+@pytest.mark.parametrize(
+    ("front", "pack", "expected"),
+    [
+        ("", "", True),
+        ("tools: my_agent_inbox, claim_delegated_task, submit_for_acceptance", "", True),
+        ("tools: claim_delegated_task, submit_for_acceptance", "", False),
+        ("tools: my_agent_inbox, submit_for_acceptance", "", False),
+        ("tools: my_agent_inbox, claim_delegated_task", "", False),
+        # a pack default restricts each persona that has no line of its own
+        ("", '{"defaults": {"tools": ["field_guide"]}}', False),
+        # a file that does not parse still reserves its name, and no agent
+        # can be built from it
+        ("schema_version: 9", "", False),
+    ],
+)
+def test_a_persona_file_decides_what_its_agent_can_hold(
+    client, monkeypatch, tmp_path, front, pack, expected
+):
+    from app import config
+    from app.services import users
+
+    (tmp_path / "technical-writer.md").write_text(
+        f"---\nname: Writer\ndescription: Writes the team's documents\n{front}\n---\nWrite."
+    )
+    if pack:
+        (tmp_path / "pack.json").write_text(pack)
+    monkeypatch.setattr(config, "PERSONAS_OVERLAY", tmp_path)
+    assert users.is_delegatable_agent_identity("technical-writer", "content") is expected
+
+
+def test_a_task_its_agent_can_no_longer_take_still_ends(client, fresh_db, monkeypatch, tmp_path):
+    """Persona files are read live, so an edit can remove the tools of an
+    agent that holds a task. The sponsor must be able to take that task back
+    and give it to another agent."""
+    from app import config
+    from app.services import delegation, users, work
+
+    users.ensure_user("mira")
+    task = work.create_task("draft the runbook", actor="mira")["id"]
+    delegation.delegate_task(task, "technical-writer", "mira", actor="mira")
+    (tmp_path / "technical-writer.md").write_text(
+        "---\nname: Writer\ndescription: Reads only\ntools: field_guide\n---\nRead."
+    )
+    monkeypatch.setattr(config, "PERSONAS_OVERLAY", tmp_path)
+    assert not users.is_delegatable_agent_identity("technical-writer", "content")
+
+    work.update_task(task, assignee="mira", actor="mira")
+    delegation.delegate_task(task, "code-reviewer", "mira", actor="mira")
+    row = fresh_db.query_row("SELECT delegated_agent, sponsor FROM tasks WHERE id = ?", (task,))
+    assert row == {"delegated_agent": "code-reviewer", "sponsor": "mira"}
+
+
 def test_reassign_ends_delegation(client, fresh_db):
     # the roster rule on assignees (services/work.py): a task is assigned only to a teammate
     from app.services import users as _roster

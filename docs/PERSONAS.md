@@ -180,7 +180,9 @@ Frontmatter can add three optional fields; pack-wide defaults live in
   (and its planner) is built with exactly those tools, so the model never
   sees the rest. Extra/MCP tools cannot be allowlisted by name. A pack-wide
   `tools` default restricts every persona and no persona can override it
-  back to unrestricted - keep pack defaults minimal.
+  back to unrestricted - keep pack defaults minimal. A persona can hold a
+  delegated task or a routine only if its list has `my_agent_inbox`,
+  `claim_delegated_task` and `submit_for_acceptance`, or if it has no list.
 
 ## Flock eligibility
 
