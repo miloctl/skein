@@ -1077,7 +1077,7 @@ async def _flock_stream(
             yield _sse(
                 {
                     "type": "error",
-                    "message": "No member of the flock answered. Read /health for a"
+                    "message": "No member of the flock answered. Read /api/health for a"
                     " provider error.",
                 }
             )

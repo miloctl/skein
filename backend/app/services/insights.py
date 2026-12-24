@@ -1472,7 +1472,7 @@ def digest_findings(limit: int = 3) -> list[dict]:
         merged = dict(stale[0])
         merged["message"] = (
             f"{len(stale)} scheduled jobs have not succeeded within twice"
-            f" their period: {names} - see /health."
+            f" their period: {names} - see /api/health."
         )
         rows = [merged if r is stale[0] else r for r in rows if r is stale[0] or r not in stale]
     return rows[:limit]

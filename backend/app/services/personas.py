@@ -423,7 +423,7 @@ def validate_all() -> list[str]:
 
 def unlisted_model_warnings() -> list[str]:
     """Persona model overrides the model menu does not list - a soft runtime
-    warning on /health, NEVER a lint error: SKEIN_MODELS is env, and
+    warning on /api/health, NEVER a lint error: SKEIN_MODELS is env, and
     validating against an env that CI does not share would make lint results
     depend on deployment (the _known_tool_names rule). Empty when no menu is
     configured, because an absent menu constrains nothing. Names the persona

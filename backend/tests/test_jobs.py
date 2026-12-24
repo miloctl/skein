@@ -65,6 +65,24 @@ def test_job_stale_finding_fires(fresh_db, monkeypatch):
     assert len(stale) == 1 and stale[0]["subject"] == "daily-digest"
 
 
+def test_several_stale_jobs_point_the_digest_reader_at_the_job_list(fresh_db, monkeypatch):
+    """The open /health carries no job list, so a reader sent there finds nothing."""
+    from app import config
+    from app.services.insights import digest_findings, run_findings
+
+    monkeypatch.setattr(config, "SCHEDULER_ENABLED", True)
+    for job in ("daily-digest", "daily-backup"):
+        fresh_db.execute(
+            "INSERT INTO job_outcomes (job, status, detail, duration_ms, created_at)"
+            " VALUES (?, 'ok', '', 0, ?)",
+            (job, _iso_hours_ago(100)),
+        )
+    run_findings(actor="tester")
+    (line,) = [f["message"] for f in digest_findings() if f["rule_id"] == "job_stale"]
+    assert line.startswith("2 scheduled jobs")
+    assert line.endswith("see /api/health.")
+
+
 def test_job_stale_finding_suppressed_when_scheduler_off(fresh_db, monkeypatch):
     from app import config
     from app.services.insights import run_findings

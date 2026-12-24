@@ -1,5 +1,5 @@
 """Job registry: the single JOBS tuple drives the cron schedule, the startup
-catch-ups, the /health surface, and the job_stale findings rule. Job bodies
+catch-ups, the /api/health surface, and the job_stale findings rule. Job bodies
 resolve their service lazily so this module imports nothing that could cycle
 back into it (insights reads the registry for staleness periods)."""
 

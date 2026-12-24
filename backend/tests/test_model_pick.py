@@ -127,7 +127,7 @@ def test_a_faulted_menu_refuses_the_pick(fresh_db, monkeypatch):
     monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "anthropic")
     monkeypatch.setattr(config, "MODELS", {})
     monkeypatch.setattr(config, "MODELS_ERROR", "SKEIN_MODELS is unusable: x.")
-    with pytest.raises(ValueError, match="registry"):
+    with pytest.raises(ValueError, match=r"registry first \(/api/health says why\)"):
         settings.set_model_pick("opus", actor="admin")
 
 

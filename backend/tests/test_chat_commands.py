@@ -153,7 +153,7 @@ def test_help_names_the_right_reason_for_mock(monkeypatch):
 
     monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "SKEIN_MAX_TOKENS is not a number")
     out = commands.help_text()
-    assert "unavailable" in out
+    assert "unavailable - /api/health names the fault" in out
     assert "no API key" not in out
 
 

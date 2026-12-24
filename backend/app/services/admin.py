@@ -313,6 +313,29 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _stderr_tail(stderr: bytes | None) -> str:
+    """The end of a client's error output, on one log line."""
+    lines = (stderr or b"").decode(errors="replace").splitlines()[-20:]
+    return " | ".join(line[:300] for line in lines) or "no error output"
+
+
+def _run_client(argv: list[str], env: dict[str, str] | None = None) -> None:
+    """Run pg_dump or cp. A failure logs its stderr, which the exception omits."""
+    try:
+        subprocess.run(  # noqa: S603 - fixed argv, no shell, values are not caller input
+            argv,
+            env=env,
+            check=True,
+            capture_output=True,
+            timeout=_BACKUP_RUN_TIMEOUT_SECONDS,
+        )
+    except subprocess.CalledProcessError as exc:
+        # In the log only: job_outcomes is in every dump, and each signed-in
+        # person can read /api/health.
+        log.error("%s failed: %s", Path(argv[0]).name, _stderr_tail(exc.stderr))
+        raise
+
+
 def _backup_one(args: list[str], dest: Path, prefix: str = "") -> None:
     """One pg_dump into dest, then prune that prefix's older copies.
 
@@ -335,7 +358,7 @@ def _backup_one(args: list[str], dest: Path, prefix: str = "") -> None:
         # No password in argv. The timeout kills a client that hangs, or it
         # holds every later backup behind the workflow lock.
         try:
-            subprocess.run(  # noqa: S603 - fixed argv, no shell, values are not caller input
+            _run_client(
                 [
                     binary,
                     "--dbname",
@@ -349,9 +372,6 @@ def _backup_one(args: list[str], dest: Path, prefix: str = "") -> None:
                     *args,
                 ],
                 env=_pg_env(),
-                check=True,
-                capture_output=True,
-                timeout=_BACKUP_RUN_TIMEOUT_SECONDS,
             )
         except subprocess.TimeoutExpired as exc:
             raise LockNotAvailable("The database backup command timed out.") from exc
@@ -533,12 +553,7 @@ def _mirror(dest: Path, mdir: Path) -> str | None:
         copy = shutil.which("cp")
         if copy is None:
             raise RuntimeError("cp is not installed. Install the core file utilities.")
-        subprocess.run(  # noqa: S603 - fixed argv, no shell
-            [copy, "-p", "--", str(dest), str(tmp)],
-            check=True,
-            capture_output=True,
-            timeout=_BACKUP_RUN_TIMEOUT_SECONDS,
-        )
+        _run_client([copy, "-p", "--", str(dest), str(tmp)])
         tmp.chmod(0o600)
         _sync_file(tmp)
         os.replace(tmp, mirrored)
