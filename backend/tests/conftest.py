@@ -378,13 +378,14 @@ _LOOP_EXCEPTIONS = {
     "_close_turn": "a stopped stream: an await in a cancelled task raises, and the answer is lost",
     "_release_turn": "the same stopped stream, and the lock would stay held",
     "_record_spend_sync": "a closed generator cannot await, and the spend is lost",
+    "database_ready": "it waits 10 ms at most, and busy workers must not fail the probe",
 }
 
 
 @pytest.fixture(scope="session", autouse=True)
 def _loop_queries():
     """The database calls that application code makes on an event loop, as call
-    chains. A coroutine of a test that calls a service is not such a call.
+    chains. A call by a function of a test is not such a call.
     It sees db.pool() only: not a query on a transaction that is already open,
     and no other blocking call."""
     from app import db
@@ -396,11 +397,11 @@ def _loop_queries():
             asyncio.get_running_loop()
             stack = [f for f, _ in traceback.walk_stack(sys._getframe(1))]
             on_loop = inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-            caller = next((f for f in stack if f.f_code.co_flags & on_loop), None)
+            # up to the coroutine that made the call
+            end = next((i for i, f in enumerate(stack) if f.f_code.co_flags & on_loop), len(stack))
+            of_a_test = any("/tests/" in f.f_code.co_filename for f in stack[: end + 1])
             chain = [f.f_code for f in reversed(stack) if "/app/" in f.f_code.co_filename]
-            if not (caller and "/tests/" in caller.f_code.co_filename) and not (
-                _LOOP_EXCEPTIONS.keys() & {code.co_name for code in chain}
-            ):
+            if not of_a_test and not _LOOP_EXCEPTIONS.keys() & {c.co_name for c in chain}:
                 seen.append(" > ".join(f"{Path(c.co_filename).name}:{c.co_name}" for c in chain))
         return real()
 
