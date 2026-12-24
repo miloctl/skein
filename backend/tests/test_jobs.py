@@ -400,6 +400,11 @@ def test_an_interval_job_keys_on_its_interval_and_not_on_its_stale_limit():
         _key({"trigger": "interval", "minutes": 10}, at + timedelta(minutes=m)) for m in (0, 10)
     ]
     assert ticks[0] != ticks[1]
+    # two workers that started at different times, in one interval of 2.5 seconds
+    short = {"trigger": "interval", "seconds": 2.5}
+    noon = datetime(2026, 9, 7, 12, tzinfo=UTC)
+    assert _key(short, noon + timedelta(seconds=2.6)) == _key(short, noon + timedelta(seconds=4.6))
+    assert _key(short, noon + timedelta(seconds=2.4)) != _key(short, noon + timedelta(seconds=2.6))
 
 
 def test_a_daily_job_runs_once_in_the_hour_that_autumn_repeats():
@@ -411,6 +416,8 @@ def test_a_daily_job_runs_once_in_the_hour_that_autumn_repeats():
     for hours in ("*", "0-23"):
         often = {"trigger": "cron", "hour": hours, "minute": 30}
         assert _key(often, first, 1) != _key(often, second, 1)
+    odd_hours = {"trigger": "cron", "hour": "1-23/2", "minute": 30}
+    assert _key(odd_hours, first, 2) == _key(odd_hours, second, 2)
 
 
 def test_a_job_that_starts_after_the_shutdown_writes_nothing(fresh_db, monkeypatch):

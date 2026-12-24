@@ -913,8 +913,8 @@ def claim_job(job: str, run_key: str, *, lease_seconds: int = 0) -> str | bool:
     """A permanent receipt, or a unique token for one leased acquisition."""
     from .services import leases
 
-    # The token first: it refuses after the shutdown, and until() then opens the
-    # closed pool again.
+    # The token first, because it refuses after the shutdown. until() asks the
+    # database, and that opens the closed pool again.
     token = leases.new_token() if lease_seconds else ""
     lease = leases.until(lease_seconds) if lease_seconds else ""
     owner = leases.PROCESS_ID if lease_seconds else ""

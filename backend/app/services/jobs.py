@@ -406,7 +406,7 @@ def fire_key(spec: JobSpec, now: datetime | None = None) -> str:
     units = ("weeks", "days", "hours", "minutes", "seconds")
     every = timedelta(**{unit: spec.trigger[unit] for unit in units if unit in spec.trigger})
     window = every or timedelta(hours=spec.period_hours)
-    return str(int(now.timestamp()) // max(int(window.total_seconds()), 1))
+    return str(timedelta(seconds=now.timestamp()) // window)
 
 
 def run_job(spec: JobSpec) -> None:
