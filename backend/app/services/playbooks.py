@@ -141,6 +141,25 @@ def _playbook_files() -> dict[str, Path]:
     return files
 
 
+def approval_actions() -> set[str]:
+    """The policy action of each approval step. The author picks the name."""
+    actions: set[str] = set()
+    for path in _playbook_files().values():
+        try:
+            data = yaml.safe_load(path.read_text())
+        except (OSError, yaml.YAMLError):
+            continue
+        pending = [data.get("workflow")] if isinstance(data, dict) else []
+        while pending:
+            step = pending.pop()
+            if isinstance(step, list):
+                pending.extend(step)
+            elif isinstance(step, dict):
+                actions.add(str(step.get("action") or ""))
+                pending.extend((step.get("then"), step.get("otherwise")))
+    return actions
+
+
 def list_playbooks() -> list[dict]:
     """Lenient the way the persona loader is: one malformed overlay file drops
     off the roster instead of taking down every playbook surface - the stock

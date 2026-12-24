@@ -327,6 +327,9 @@ async def lifespan(app: FastAPI):
     )
     if content_errors:
         raise RuntimeError("invalid playbook content: " + "; ".join(content_errors))
+    from .extensions.action_names import warn_about_rules
+
+    warn_about_rules(registry)
     from .extensions.registry import validate_machine_identity_ownership
 
     # A private package with a bad machine name stops the boot. A bad

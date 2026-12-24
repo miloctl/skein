@@ -25,6 +25,13 @@ Authenticated core REST mutations, agent tools, classified MCP tools,
 workflow steps, contributed routes, and frontend capability checks use the
 composed policy boundary. A workplace permit cannot override a core denial.
 
+At startup, the server log has one warning for each action name in a policy rule
+that core owns and does not use, and one for each rule that declares no actions
+(`extensions/action_names.py`). The known names come from the composed routes,
+tools, jobs, MCP entries, playbooks and code. `docs/EXTENSIONS.md` lists the names
+of the public commands and the agent writes, and
+`tests/test_policy_action_names.py` compares them with the code.
+
 Public task commands preserve the existing service write path, provenance,
 and activity chain. That shared path writes versioned domain events to a
 durable database outbox for human, agent, and integration callers.

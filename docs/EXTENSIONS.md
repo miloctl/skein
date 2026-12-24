@@ -229,6 +229,81 @@ For example, `PATCH /api/tasks/{task_id}` is
 `skein.rest.patch.tasks`. A policy rule can return `permit`, `deny`, or
 `review`. A deny returns `POLICY_DENIED`.
 
+One change has a different action at each door, and a rule sees only the
+actions that it names. For example, a new task is `skein.rest.post.tasks` from a page,
+`skein.rest.post.capture` from quick capture, `task.create` from an agent, and
+`work.task.create` from a package. A rule that must cover these four doors names
+all four. This is the action of each public command:
+
+| Action | `WorkItems` method |
+|---|---|
+| `work.task.read` | `get_task` |
+| `work.task.create` | `create_task` |
+| `work.task.update` | `update_task` |
+| `work.blocker.read` | `get_blocker` |
+| `work.blocker.create` | `create_blocker` |
+| `work.blocker.update` | `update_blocker` |
+| `work.promise.read` | `get_promise` |
+| `work.promise.create` | `create_promise` |
+| `work.promise.update` | `update_promise` |
+
+This is the action of each agent write that goes through the review gate. The
+MCP tools of Skein use the same actions:
+
+| Action | Agent tool |
+|---|---|
+| `absence.create` | `add_absence` |
+| `blocker.create` | `raise_blocker` |
+| `blocker.update` | `resolve_blocker` |
+| `blocker_edit.update` | `edit_blocker` |
+| `comment.create` | `post_comment` |
+| `decision.create` | `record_decision` |
+| `decision.update` | `supersede_decision` |
+| `delegation.create` | `delegate_task` |
+| `document.create` | `create_document` |
+| `document_edit.update` | `edit_document` |
+| `engagement.update` | `update_engagement` |
+| `event.create` | `schedule_event` |
+| `event_cancel.update` | `cancel_event` |
+| `event_edit.update` | `update_event` |
+| `intake.create` | `submit_intake_request` |
+| `intake_edit.update` | `edit_intake_request` |
+| `lesson.create` | `record_lesson` |
+| `memory.create` | `remember` |
+| `memory_forget.update` | `forget_memory` |
+| `milestone.create` | `create_milestone` |
+| `milestone.update` | `update_milestone` |
+| `note.create` | `save_note` |
+| `note_delete.update` | `delete_note` |
+| `note_edit.update` | `edit_note` |
+| `playbook.create` | `start_engagement_from_playbook` |
+| `promise.create` | `add_promise` |
+| `promise_edit.update` | `edit_promise` |
+| `promise_settle.update` | `mark_promise` |
+| `question.create` | `ask_question` |
+| `question.update` | `answer_question` |
+| `question_assign.update` | `assign_question` |
+| `standup.create` | `post_standup` |
+| `task.create` | `create_task` |
+| `task.update` | `update_task` |
+
+The other actions have these forms:
+
+| Caller | Action |
+|---|---|
+| An agent tool that reads, and the five writers with their own rules | `skein.tool.<tool-name>` |
+| An MCP tool of Skein that reads, or that works on a delegated task | `skein.mcp.<subject>.<verb>` |
+| A scheduled job of Skein | `skein.job.<job-name>` |
+| The `/briefing`, `/delta` and `/search` chat commands | `skein.chat.<subject>.read` |
+| A shared MCP server's tool | The `policy_action` of its entry |
+| A personal MCP server's tool | `mcp:read` or `mcp:write` |
+
+At startup, Skein compares the actions of each rule with the names that the
+application uses. If a name matches nothing, and it starts with `skein.` or has
+the form of a public command or an agent write, the server log has a warning
+with the rule and the name. Skein does not warn about any other unknown name,
+because a frontend or another package can use it.
+
 Where a review goes next depends on what the rule named. A rule on a **public
 work command** holds the command: Skein stores it, answers
 `REVIEW_REQUIRED` with the `review_id` that a human can approve, and runs the
@@ -269,8 +344,9 @@ The existing strong-identity, administrator, visibility, authority, and review
 checks still run. A workplace permit cannot remove a core denial. Deny is
 stronger than review, and review is stronger than permit.
 
-Declare the stable actions that a policy rule can inspect. Put an `actions`
-tuple on the callable rule object. Keep the `PolicyContribution(name, rule)`
+Declare the stable actions that a policy rule can inspect. Put a
+`skein_policy_actions` tuple on the callable rule object. Skein ignores an
+attribute with the name `actions`. Keep the `PolicyContribution(name, rule)`
 constructor compatible with extension API 1.0 cores. The reference Atlas
 package uses this form:
 
@@ -298,7 +374,11 @@ A callable with no `skein_policy_actions` tuple keeps the extension API 1.0
 behavior. It can inspect every action. The namespaced attribute does not
 reinterpret an existing callable's unrelated `actions` member. Skein treats
 unclassified free-form text as unsafe when an applicable workplace rule
-exists. A scoped rule does not disable unrelated core readouts.
+exists. A rule with no tuple applies to every action, so it closes each readout
+that Skein cannot judge row by row, also when the rule returns `None`. Examples
+are the week, planning, Insights, Activity, and portfolio forecast pages, and the
+digest. Skein writes a warning for such a rule at startup. A scoped rule does not
+disable unrelated core readouts.
 
 Auth bootstrap endpoints keep their specialized gates. Signed forge requests
 first pass signature checks. Skein then evaluates

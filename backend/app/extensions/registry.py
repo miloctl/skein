@@ -245,6 +245,22 @@ class ExtensionRegistry:
             refresh_required=subject.refresh_required,
         )
 
+    def declared_actions(self) -> set[str]:
+        """Every policy action that a composed contribution asks about."""
+        actions: set[str] = set()
+        for route in self.routes:
+            actions.update(operation.policy_action for operation in route.operations)
+        for declared in (
+            self.jobs,
+            self.contexts,
+            self.tools,
+            self.events,
+            self.workflow_actions,
+        ):
+            actions.update(contribution.policy_action for contribution in declared)
+        actions.discard("")
+        return actions
+
     def action_catalog(self) -> frozenset[str]:
         """Every policy action a composed contribution declares or inspects.
 
@@ -253,22 +269,9 @@ class ExtensionRegistry:
         from the composition, otherwise fell through to the human-origin
         default and came back `permit`.
         """
-        actions: set[str] = set()
-        for route in self.routes:
-            actions.update(operation.policy_action for operation in route.operations)
-        for job in self.jobs:
-            actions.add(job.policy_action)
-        for context in self.contexts:
-            actions.add(context.policy_action)
-        for tool in self.tools:
-            actions.add(tool.policy_action)
-        for event in self.events:
-            actions.add(event.policy_action)
-        for action in self.workflow_actions:
-            actions.add(action.policy_action)
+        actions = self.declared_actions()
         for policy in self.policies:
             actions.update(_policy_actions(policy))
-        actions.discard("")
         return frozenset(actions)
 
     def module_summaries(self) -> tuple[dict[str, str], ...]:

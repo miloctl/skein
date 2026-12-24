@@ -286,22 +286,29 @@ def _policy_input(
     )
 
 
-def _route_policy_action(request: Request) -> tuple[str, str, str]:
-    """Return a stable action, resource type, and resource identifier."""
-    route = request.scope.get("route")
-    template = str(getattr(route, "path", request.url.path))
-    literals = [
+def _literals(template: str) -> list[str]:
+    return [
         segment
         for segment in template.strip("/").split("/")
         if segment and segment != "api" and not segment.startswith("{")
     ]
-    resource_type = literals[0] if literals else "api"
-    if request.method == "POST" and template == "/api/playbooks/instantiate":
+
+
+def route_action(method: str, template: str) -> str:
+    """The stable policy action of one REST route."""
+    if method == "POST" and template == "/api/playbooks/instantiate":
         # Use the same domain action as deterministic chat and agent tools.
-        # The resource context below supplies the definition's project class.
-        action = "playbook.create"
-    else:
-        action = ".".join(("skein", "rest", request.method.lower(), *literals))
+        # The resource context supplies the definition's project class.
+        return "playbook.create"
+    return ".".join(("skein", "rest", method.lower(), *_literals(template)))
+
+
+def _route_policy_action(request: Request) -> tuple[str, str, str]:
+    """Return a stable action, resource type, and resource identifier."""
+    route = request.scope.get("route")
+    template = str(getattr(route, "path", request.url.path))
+    resource_type = next(iter(_literals(template)), "api")
+    action = route_action(request.method, template)
     resource_id = next(
         (str(value) for value in request.path_params.values() if value is not None),
         "",

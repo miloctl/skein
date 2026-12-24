@@ -1092,6 +1092,17 @@ def _server_entries() -> list[tuple[str, dict]]:
 _PERSONAL_KEYS = frozenset({"derive", "tier"})
 
 
+def declared_actions() -> set[str]:
+    """The policy action of each tool in the env list, connected or not."""
+    return {
+        str(tool.get("policy_action") or "").strip()
+        for _, server in _server_entries()
+        if isinstance(server.get("tools"), dict)
+        for tool in server["tools"].values()
+        if isinstance(tool, dict)
+    }
+
+
 def _composed_tools(connections) -> list:
     tools = [tool for connection in connections for tool in connection.tools]
     counts: dict[str, int] = {}
