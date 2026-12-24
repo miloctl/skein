@@ -581,3 +581,44 @@ def test_who_is_in_a_crew_is_shared_inside_it(client, fresh_db, monkeypatch):
     assert members("ops") == (2, ["ava", "bo"])
     assert members("cy") == (2, [])
     assert members("cy", f"/api/crews/{crew['id']}") == (2, [])
+
+
+def test_a_person_who_left_a_crew_keeps_the_pages(client):
+    """They keep the task they wrote, and it now names an engagement that they
+    cannot read. With no workplace rule installed, that is no reason to refuse
+    a page, and no page can show them the engagement."""
+    from app.services import engagements, work
+
+    strong = {name: _key(client, name) for name in ("owner", "mira")}
+    crew = crews.create_crew("Platform", actor="owner")["id"]
+    crews.add_member(crew, "mira", actor="owner")
+    hidden = engagements.create_engagement(
+        "Hidden heron", actor="owner", visibility="crew", crew_id=crew
+    )["id"]
+    work.create_task(
+        "Written by mira", engagement_id=hidden, actor="mira", visibility="crew", crew_id=crew
+    )
+    crews.remove_member(crew, "mira", actor="owner")
+    pages = [
+        "/api/activity",
+        "/api/activity/feed",
+        "/api/capacity",
+        "/api/attention",
+        "/api/pulse",
+        "/api/portfolio/conflicts",
+        "/api/portfolio/flow",
+        "/api/portfolio/forecast",
+        "/api/week",
+        "/api/week/draft",
+        "/api/review/stats",
+        "/api/adoption",
+        "/api/insights",
+        "/api/findings",
+        "/api/usage",
+        "/api/interventions",
+        "/api/delta",
+        "/api/briefing",
+    ]
+    replies = {page: client.get(page, headers=strong["mira"]) for page in pages}
+    assert {page: r.status_code for page, r in replies.items() if r.status_code != 200} == {}
+    assert [page for page, r in replies.items() if "Hidden heron" in r.text] == []

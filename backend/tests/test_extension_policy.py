@@ -257,8 +257,8 @@ def test_opaque_project_policy_does_not_resolve_every_historical_row(fresh_db, m
         work.create_task(f"Historical row {index}")
 
     @dataclass(frozen=True)
-    class UnrelatedPolicy:
-        skein_policy_actions: tuple[str, ...] = ("acme.release.approve",)
+    class SilentPolicy:
+        skein_policy_actions: tuple[str, ...] = ("skein.rest.get.notifications",)
 
         def __call__(self, _request: PolicyInput):
             return None
@@ -271,8 +271,8 @@ def test_opaque_project_policy_does_not_resolve_every_historical_row(fresh_db, m
         maximum_core_exclusive="0.7.0",
         policies=(
             PolicyContribution(
-                "acme.workplace.unrelated-policy",
-                UnrelatedPolicy(),
+                "acme.workplace.silent-policy",
+                SilentPolicy(),
             ),
         ),
     )
@@ -306,7 +306,6 @@ def test_opaque_project_policy_does_not_resolve_every_historical_row(fresh_db, m
     )
 
     assert policy.allows_all_projects()
-    assert policy.allows_unclassified()
     task_queries = [sql for sql in queries if "FROM tasks" in sql]
     assert task_queries
     assert all("LIMIT 1" in sql and "task.*" not in sql for sql in task_queries)

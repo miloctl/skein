@@ -88,6 +88,10 @@ class ProjectionPolicy:
         synthetic task that no row of the aggregate contains. A caller that
         names its real inputs is only refused for rules that can reach them.
         """
+        # A person who left a crew keeps the task they wrote there, and that
+        # link then conflicts. Without a rule, nothing is there to protect.
+        if self.allows_unclassified():
+            return True
         if policy_context.has_visible_relationship_conflict(self.viewer):
             return False
         return all(
