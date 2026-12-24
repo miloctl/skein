@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from typing import Any
@@ -61,6 +62,16 @@ async def _await_handler_result(result: Awaitable[Any]) -> Any:
     return await result
 
 
+async def _finish_off_loop(
+    contribution: ToolContribution, context: ToolCallContext, execution: ToolExecution
+) -> ToolExecution:
+    from .. import db
+
+    # Not to_thread(): a stop takes a row that waits for a free worker out of
+    # the queue, and a tool that ran then has no ledger row.
+    return await db._transaction_io(copy_context(), _finish, contribution, context, execution)
+
+
 async def execute_tool(
     contribution: ToolContribution,
     arguments: dict[str, Any],
@@ -75,20 +86,28 @@ async def execute_tool(
     from ..public._owner_work import log_private_fault, run_bounded_work_handler
 
     if contribution.allowed_agents and context.agent not in contribution.allowed_agents:
-        return _finish(contribution, context, _refused(contribution, "deny", "agent_not_allowed"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "agent_not_allowed")
+        )
     missing = sorted(set(contribution.required_capabilities) - set(context.subject.capabilities))
     if missing:
-        return _finish(contribution, context, _refused(contribution, "deny", "capability_required"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "capability_required")
+        )
     try:
         validated = contribution.input_schema.model_validate(arguments)
     except ValidationError:
-        return _finish(contribution, context, _refused(contribution, "deny", "invalid_input"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "invalid_input")
+        )
 
     try:
         resource = contribution.resource(validated) if contribution.resource else context.resource
     except (TypeError, ValueError) as exc:
         log_private_fault("tool", contribution.name, exc)
-        return _finish(contribution, context, _refused(contribution, "deny", "invalid_resource"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "invalid_resource")
+        )
 
     policy_input = PolicyInput(
         subject=context.subject,
@@ -100,7 +119,11 @@ async def execute_tool(
         tool_effect=contribution.effect,
         tool_risk=contribution.risk,
     )
-    decision = _approved_decision or policy.decide(policy_input)
+    # The event loop carries every open chat stream, so each database call here
+    # runs on a worker thread.
+    decision = _approved_decision
+    if decision is None:
+        decision = await asyncio.to_thread(policy.decide, policy_input)
     fingerprint = approval_fingerprint(
         policy_input,
         decision,
@@ -119,13 +142,13 @@ async def execute_tool(
         "approver_capabilities": list(decision.approver_capabilities),
     }
     if _approved_decision is not None and _approved_fingerprint != fingerprint:
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status="refused", error_code="approval_stale", **common),
         )
     if decision.effect == PolicyEffect.DENY:
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status="refused", error_code="policy_denied", **common),
@@ -146,7 +169,8 @@ async def execute_tool(
             if contribution.review_preview is not None
             else {}
         )
-        proposal = review.propose_extension_invocation(
+        proposal = await asyncio.to_thread(
+            review.propose_extension_invocation,
             "tool",
             {
                 "tool": contribution.name,
@@ -180,7 +204,7 @@ async def execute_tool(
             review_owner=context.subject.name,
             policy_input=policy_input,
         )
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(
@@ -262,7 +286,7 @@ async def execute_tool(
         output = contribution.output_schema.model_validate(raw)
     except TimeoutError:
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code="deadline_exceeded", **common),
@@ -270,7 +294,7 @@ async def execute_tool(
     except (ExtensionToolError, PublicError) as exc:
         code = exc.code if exc.code in contribution.error_codes else "tool_error"
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code=code, detail=exc.detail, **common),
@@ -278,7 +302,7 @@ async def execute_tool(
     except (TypeError, ValueError, ValidationError) as exc:
         log_private_fault("tool", contribution.name, exc)
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code="invalid_output", **common),
@@ -286,12 +310,12 @@ async def execute_tool(
     except Exception as exc:
         log_private_fault("tool", contribution.name, exc)
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code="internal_error", **common),
         )
-    return _finish(
+    return await _finish_off_loop(
         contribution,
         context,
         ToolExecution(status="completed", output=output.model_dump(mode="json"), **common),

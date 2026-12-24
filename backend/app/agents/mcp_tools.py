@@ -488,8 +488,7 @@ class GovernedMCPTool(AgentTool):
             # have run leaves no receipt and no ledger row.
             if self.metadata.effect == "write":
                 record("failed", self.tool_name, "completion unknown", actor=actor)
-                # sync: an await in a cancelled task raises, and the row is lost
-                _audit_mcp(actor, self.tool_name, "completion_unknown", "cancelled")
+                await _audit_off_loop(actor, self.tool_name, "completion_unknown", "cancelled")
             raise
         except Exception as exc:
             declared = str(getattr(exc, "code", ""))

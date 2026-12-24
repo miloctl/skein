@@ -19,6 +19,9 @@ keeps its existing `minimum_core` and needs no change.
 ### Contracts
 
 - `JobExecutionContext.run_id` is now different for each scheduled run. Before, it ended in the number of a UTC time window, so two runs could have the same value (see Behavior). It is an idempotency key: use it as it is, and do not parse it. Extension API 1.0.0 is unchanged.
+- `app.extensions.run_job(app, name)` runs one contributed job in a test, with the policy check, service identity and deadline of the scheduler, and a new `run_id` for each call. It refuses a core job. Before, a package test needed the private `app.main._job_specs`. A package that uses it needs `minimum_core` 0.6.21.
+- `dispatch_events` now waits between tries. A second call still tries a first failure again at once, but later tries wait. A package test that calls it until an event is dead must set `max_attempts` to 1 or 2.
+- `create_app` now refuses a job trigger that the scheduler refuses, also with `SKEIN_SCHEDULER=0`. Before, the server failed at the first start with the scheduler on. A job with no trigger writes a warning.
 
 ### Behavior
 
@@ -31,7 +34,7 @@ keeps its existing `minimum_core` and needs no change.
 - An interval job of a private package now runs at each interval. Before, one that did not set `period_hours` ran one time in 24 hours, because Skein counted the runs by that value.
 - If two workers run a private cron job that has a random delay (`jitter`), it runs one time and not two. A cron job with two runs in one minute runs two times and not one.
 - A scheduled job that has not claimed its run when the server stops does not run. Before, it could run after the shutdown had ended all other work. The next start runs it if the job catches up.
-- A chat message no longer makes other open chat replies wait while Skein reads a limit or a lease from the database. The same applies to a call to a remote tool, while Skein checks the rules and records the call.
+- A chat message no longer makes other open chat replies wait while Skein reads a limit or a lease from the database. The same applies to a call to a remote tool or a private tool, while Skein checks the rules and records the call.
 - A report that names a meeting (`event #3`) now links it for a reader who can open the meeting.
 - `create_app(settings)` now uses the `thread_pool` and `tool_threads` of those settings. Before, it used the environment's values.
 - If `SKEIN_MAX_TOKENS` is not a whole number, the message now says that no model runs until you correct it. Before, it said that a default of 4096 was in use.
@@ -56,6 +59,9 @@ keeps its existing `minimum_core` and needs no change.
 - My Day tasks show the due date, or "overdue". Before, a late task was first in the list with no reason given.
 - Quick capture says when nobody else can act on a question or a request. At "only you", one button makes that one record visible to the roster, and the remembered choice does not change. A question that the server refuses now previews as "will not file" with the reason. The receipt names the audience.
 - You can mark your promise kept or missed on My Day. "Missed" takes a second press, also on Plan the week, because the verdict is final. Before, a promise that was due soon needed Work → Health with Management view on.
+- A failed extension event is tried again after one minute, then after about 4, 16 and 64 minutes, so the default of five tries covers about 85 minutes. Before, an outage of about five minutes lost the event. While an event waits, later events of the same resource wait behind it for that subscriber, so the other system never goes back to an older state.
+- The `extension-events` job on `/api/health` stays an error while an event waits, and for one day after an event is dead. Before, it turned green one minute after the loss.
+- A private cron job that also sets an option of the scheduler, such as `misfire_grace_time`, now runs. Before, each run failed before it started.
 
 ### Operations
 
@@ -68,6 +74,8 @@ keeps its existing `minimum_core` and needs no change.
 - `deploy/k8s/maintenance-pod.yaml` is the pod for a restore and for a coordinated backup. Before, the operator had to write it. Do not add it to a kustomization.
 - The operator card now says that the mirror keeps 14 dumps. It said 30.
 - On the first morning after the upgrade, sponsors can get one notice for each old open delegation. `SKEIN_AGENT_RUNNER` still limits only the daily run, which costs money.
+- At startup, the server log warns about each policy rule action that Skein owns and does not use, and about each rule with no `skein_policy_actions`. Before, a rule with a wrong name never ran, and nothing showed it.
+- A fault in a private tool or workflow action now reaches the server log with its name, class and traceback. An omitted MCP tool names its first wrong field, never the value. Before, the log had no cause.
 
 ## 0.6.20 - 2026-12-23
 

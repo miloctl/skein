@@ -401,6 +401,14 @@ def test_a_random_delay_does_not_give_two_workers_two_firings():
     assert {_key(trigger, at) for _ in range(20)} == {"2026-09-07T07:00-04:00"}
 
 
+def test_an_option_of_the_scheduler_is_not_a_part_of_the_schedule():
+    """add_job takes it, so composition accepts it. In the key it raised, and
+    the job then never ran."""
+    at = datetime(2026, 9, 7, 11, 0, 5, tzinfo=UTC)
+    trigger = {"trigger": "cron", "hour": 7, "misfire_grace_time": 60}
+    assert _key(trigger, at) == "2026-09-07T07:00-04:00"
+
+
 def test_two_firings_in_one_minute_have_two_keys():
     at = datetime(2026, 9, 7, 11, 0, tzinfo=UTC)
     trigger = {"trigger": "cron", "minute": "*", "second": "*/30"}

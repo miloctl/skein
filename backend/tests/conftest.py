@@ -372,13 +372,15 @@ def _empty_every_table(db):
         conn.execute(f"TRUNCATE {names} RESTART IDENTITY CASCADE")
 
 
-# Function -> why it can wait for the database on the event loop.
+# Part of a call chain -> why it can wait for the database on the event loop.
 _LOOP_EXCEPTIONS = {
-    "lifespan": "the boot and the shutdown serve no request",
-    "_close_turn": "a stopped stream: an await in a cancelled task raises, and the answer is lost",
-    "_release_turn": "the same stopped stream, and the lock would stay held",
-    "_record_spend_sync": "a closed generator cannot await, and the spend is lost",
-    "database_ready": "it waits 10 ms at most, and busy workers must not fail the probe",
+    "main.py:lifespan": "the boot and the shutdown serve no request",
+    "chat.py:_close_turn": "a stopped stream cannot await, and the answer is lost",
+    "chat.py:_release_turn": "the same stopped stream, and the lock would stay held",
+    "chat.py:_run_member > usage.py": "a stopped member cannot await, and the spend is lost",
+    "team_agent.py:_record_spend_sync": "the same for a consult whose generator is closed",
+    ":execute_reviewed_": "routes/api.py gives an approval a loop of its own",
+    "readiness.py:database_ready": "it waits 10 ms at most, and busy workers must not fail it",
 }
 
 
@@ -400,9 +402,18 @@ def _loop_queries():
             # up to the coroutine that made the call
             end = next((i for i, f in enumerate(stack) if f.f_code.co_flags & on_loop), len(stack))
             of_a_test = any("/tests/" in f.f_code.co_filename for f in stack[: end + 1])
-            chain = [f.f_code for f in reversed(stack) if "/app/" in f.f_code.co_filename]
-            if not of_a_test and not _LOOP_EXCEPTIONS.keys() & {c.co_name for c in chain}:
-                seen.append(" > ".join(f"{Path(c.co_filename).name}:{c.co_name}" for c in chain))
+            # asyncio.run() by application code is a loop of its own on a worker
+            # thread, and no chat stream is on it.
+            files = [f.f_code.co_filename for f in stack]
+            run = next((i for i, f in enumerate(files) if f.endswith("asyncio/runners.py")), None)
+            own_loop = run is not None and any("/app/" in f for f in files[run:])
+            chain = " > ".join(
+                f"{Path(f.f_code.co_filename).name}:{f.f_code.co_name}"
+                for f in reversed(stack)
+                if "/app/" in f.f_code.co_filename
+            )
+            if not (of_a_test or own_loop or any(part in chain for part in _LOOP_EXCEPTIONS)):
+                seen.append(chain)
         return real()
 
     db.pool = pool

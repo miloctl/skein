@@ -378,9 +378,11 @@ def fire_key(spec: JobSpec, now: datetime | None = None) -> str:
     if spec.trigger.get("trigger") == "cron":
         from apscheduler.triggers.cron import CronTrigger
 
-        # Without jitter: APScheduler draws it again for each trigger, so two
-        # processes get two keys for one firing, and both run it.
-        fields = {k: v for k, v in spec.trigger.items() if k not in ("trigger", "jitter")}
+        # Not `jitter`: APScheduler draws it again for each trigger, so two
+        # processes get two keys for one firing, and both run it. Not an option
+        # of add_job, such as misfire_grace_time: CronTrigger refuses it.
+        names = (*CronTrigger.FIELD_NAMES, "start_date", "end_date", "timezone")
+        fields = {k: v for k, v in spec.trigger.items() if k in names}
         fields.setdefault("timezone", spec.timezone or config.TZ_NAME)
         trigger = CronTrigger(**fields)
         # Two periods back: at 06:00, a 07:00-and-15:00 job last fired 15 hours
