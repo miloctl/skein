@@ -13,6 +13,42 @@ from . import chat_threads, notifications, review, scope, wording
 from .schedule import team_day_events
 from .scope import WORKSPACE_ONLY
 
+RowFilter = Callable[[str, list[dict]], list[dict]]
+
+
+def _keep_all(_entity: str, rows: list[dict]) -> list[dict]:
+    return rows
+
+
+# One read each for the page and the count, so the two cannot disagree. `keep` is
+# the policy filter. The author test is on top of the tier: a crew-mate's
+# promise is readable, and it is not the reader's to keep.
+def _own_promises(user: str, viewer: scope.Viewer, week: str, keep: RowFilter) -> list[dict]:
+    """The reader's own open promises due by `week`. A received one is not
+    theirs to keep, and the cockpit lists it."""
+    frag, params = scope.visible_filter(viewer, "promises")
+    return keep(
+        "promise",
+        db.query(
+            f"SELECT id, promise, due_date, audience FROM promises WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
+            " AND status = 'open' AND direction = 'given' AND created_by = ?"
+            " AND due_date IS NOT NULL AND due_date <= ? ORDER BY due_date",
+            (*params, user, week),
+        ),
+    )
+
+
+def _own_stale_decisions(user: str, viewer: scope.Viewer, keep: RowFilter) -> list[dict]:
+    """The reader's own calls past review-by: nobody else can say that one
+    still holds. The manager queue lists the team's (intervention.py)."""
+    frag, params = scope.visible_filter(viewer, "decisions")
+    rows = db.query(
+        f"SELECT id, title FROM decisions WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
+        " AND status = 'stale' AND decided_by = ? ORDER BY id",
+        (*params, user),
+    )
+    return keep("decision", rows)[:5]
+
 
 # Groups, in display order: decide (needs a call), unblock (stuck), commit
 # (promised), review (awaits a verdict), notice (worth knowing).
@@ -20,7 +56,9 @@ from .scope import WORKSPACE_ONLY
 # `audience` is "you" for a row addressed to this reader and "team" for a
 # shared queue. Shared rows under a "needs you" heading teach the reader to
 # skip the page.
-def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
+def _attention(
+    user: str, needs: dict, today: str, week: str, viewer: scope.Viewer, keep: RowFilter
+) -> list[dict]:
     items = []
     for ev in needs.get("meetings_awaiting_outcome", []):
         items.append(
@@ -101,14 +139,7 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
                 "link": "/intake",
             }
         )
-    for d in db.query(
-        # The reader's own calls only, as in rituals.week_open: nobody else can
-        # say that one still holds. The manager queue lists the team's
-        # (intervention.py).
-        f"SELECT id, title FROM decisions WHERE status = 'stale' AND {WORKSPACE_ONLY}"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
-        " AND decided_by = ? ORDER BY id LIMIT 5",
-        (user,),
-    ):
+    for d in _own_stale_decisions(user, viewer, keep):
         items.append(
             {
                 "kind": "decision",
@@ -122,15 +153,7 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
                 "link": f"/charter#charter-entry-{d['id']}",
             }
         )
-    for c in db.query(
-        # The reader's own promises only, as in rituals.week_open. A received
-        # one is not theirs to keep, and the cockpit lists it.
-        f"SELECT id, promise, due_date, audience FROM promises"  # noqa: S608 - scope filters emit only bound marks
-        f" WHERE status = 'open' AND direction = 'given' AND {WORKSPACE_ONLY}"
-        " AND created_by = ? AND due_date IS NOT NULL AND due_date <= ?"
-        " ORDER BY due_date NULLS FIRST",
-        (user, week),
-    ):
+    for c in _own_promises(user, viewer, week, keep):
         overdue = c["due_date"] < today
         items.append(
             {
@@ -275,7 +298,7 @@ def _with_linked(
 def my_day(
     user: str,
     viewer: scope.Viewer = scope.NOBODY,
-    row_filter: Callable[[str, list[dict]], list[dict]] | None = None,
+    row_filter: RowFilter | None = None,
     mixed_filter: Callable[[list[dict]], list[dict]] | None = None,
     allow_unclassified: bool = True,
     resource_filter: Callable[[str, int, dict[str, str]], bool] | None = None,
@@ -360,9 +383,9 @@ def my_day(
         # record, and each person reads it for themselves (notification_reads).
         #
         # A notice about a blocker the reader owns repeats the blocker row. It
-        # is dropped here and not in _attention, because the route strips
-        # source_entity (notifications._public_row) before _attention runs
-        # again. {b_f} is the filter of `your_blockers`: a reader who does not
+        # is dropped here and not in _attention, because the policy filter strips
+        # source_entity (notifications._public_row) before _attention runs.
+        # {b_f} is the filter of `your_blockers`: a reader who does not
         # get the row keeps the notice.
         "notifications": db.query(
             f"SELECT * FROM notifications WHERE {notifications.UNREAD_FOR}"  # noqa: S608 - module constant with bound marks
@@ -373,7 +396,7 @@ def my_day(
         ),
     }
     # One notice per source row, the newest. Here for the same reason: the
-    # route strips source_entity before _attention runs again.
+    # policy filter strips source_entity before _attention runs.
     seen_sources: set[tuple[str, int]] = set()
     deduped_notifications = []
     for n in needs_you["notifications"]:  # ORDER BY id DESC: newest first
@@ -384,22 +407,15 @@ def my_day(
             seen_sources.add(key)
         deduped_notifications.append(n)
     needs_you["notifications"] = deduped_notifications
-    attention = _attention(user, needs_you, today, week)
     result: dict[str, Any] = {
         "user": user,
         "date": today,
         "needs_you": needs_you,
-        # The header reads this number, and attention_count gives the same one
-        # to the tab and the CLI (test_attention_count_matches_the_page).
-        "attention_total": sum(
-            1 for a in attention if a["audience"] == "you" and a["group"] != "notice"
-        ),
         # The full count, because the list has a LIMIT.
         "pending_reviews_total": pending_total,
         # Sent, so the browser does not compute an ISO week in its own time
         # zone.
         "this_week": this_week,
-        "attention": attention,
         "your_work": {
             # Urgent or overdue work leads, because it changes the plan. Then
             # this week's commitment, then work already started, then priority
@@ -483,13 +499,13 @@ def my_day(
         result["team"]["recent_activity"] = (
             row_filter("activity", result["team"]["recent_activity"]) if allow_unclassified else []
         )
-        filtered_attention = _attention(user, needs, today, week)
-        result["attention"] = filtered_attention
-        result["attention_total"] = sum(
-            1
-            for item in filtered_attention
-            if item["audience"] == "you" and item["group"] != "notice"
-        )
+    attention = _attention(user, needs_you, today, week, viewer, row_filter or _keep_all)
+    result["attention"] = attention
+    # The header reads this number, and attention_count gives the same one to
+    # the tab and the CLI (test_attention_count_matches_the_page).
+    result["attention_total"] = sum(
+        1 for a in attention if a["audience"] == "you" and a["group"] != "notice"
+    )
     return result
 
 
@@ -498,7 +514,7 @@ def attention_count(
     viewer: scope.Viewer = scope.NOBODY,
     review_filter: Callable[[str, int, dict[str, str]], bool] | None = None,
     review_allow_unclassified: bool = True,
-    row_filter: Callable[[str, list[dict]], list[dict]] | None = None,
+    row_filter: RowFilter | None = None,
 ) -> dict:
     """Two numbers, because two readers ask two different questions.
 
@@ -531,9 +547,9 @@ def attention_count(
     `inbox` counts the readable FIFO queue behind Approvals. My Day uses the
     same count, so denied rows cannot make the badge promise work the page omits.
 
-    `row_filter` is the policy filter my_day applies to questions, blockers
-    and intake. The rows it can hide are counted as rows, not as COUNT(*),
-    or the tab counts what the page withholds.
+    `row_filter` is the policy filter my_day applies to questions, blockers,
+    promises, decisions and intake. The rows it can hide are counted as rows,
+    not as COUNT(*), or the tab counts what the page withholds.
     """
     local_today = db.today()
     week = (local_today + timedelta(days=7)).isoformat()
@@ -547,8 +563,10 @@ def attention_count(
         allow_unclassified=review_allow_unclassified,
     )
     own_reviews = sum(1 for row in pending if review.waits_on(row, user))
-    keep = row_filter or (lambda _entity, rows: rows)
-    filtered = len(
+    keep = row_filter or _keep_all
+    filtered = len(_own_promises(user, viewer, week, keep))
+    filtered += len(_own_stale_decisions(user, viewer, keep))
+    filtered += len(
         keep(
             "question",
             db.query(
@@ -575,23 +593,11 @@ def attention_count(
             ),
         )
     )
-    row = db.query_one(
-        "SELECT"  # noqa: S608 - scope.WORKSPACE_ONLY is a module constant
-        # Notifications are in neither arm: My Day's header leaves out the
-        # `notice` group, and this number must equal it.
-        " (SELECT COUNT(*) FROM promises WHERE status = 'open' AND direction = 'given'"
-        f"    AND {WORKSPACE_ONLY} AND created_by = ?"
-        "     AND due_date IS NOT NULL AND due_date <= ?)"
-        # The cap mirrors the LIMIT 5 in _attention.
-        f" + (SELECT LEAST(COUNT(*), 5) FROM decisions WHERE status = 'stale' AND {WORKSPACE_ONLY}"
-        "     AND decided_by = ?)"
-        " AS yours",
-        (user, week, user),
-    )
-    # `chats` is in neither arm, because a chat message is on neither page.
+    # Notifications and `chats` are in neither arm: My Day's header leaves out
+    # the `notice` group, and a chat message is on neither page.
     # viewer.name is "" for a weak identity, which cannot open a shared chat.
     return {
         "inbox": pending_total + intake,
-        "yours": own_reviews + filtered + (row["yours"] if row else 0),
+        "yours": own_reviews + filtered,
         "chats": chat_threads.unread_shared_count(viewer.name),
     }

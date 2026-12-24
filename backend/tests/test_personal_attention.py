@@ -108,17 +108,16 @@ def test_attention_count_matches_the_page(client):
     client.post("/api/intake", json={"title": "somebody else's queue"})
     review.propose_change("note", "create", {"topic": "u", "content": "d"}, actor="agent-x")
 
-    # six stale decisions, to catch a count that does not honor _attention's cap
+    # six stale decisions, one more than the page lists
     for i in range(6):
         collab.record_decision(
             f"call {i}", "we did", review_by="2020-01-01", decided_by="tester", actor="tester"
         )
     collab.sweep_stale_decisions()
 
-    assert (
-        client.get("/api/attention").json()["yours"]
-        == client.get("/api/briefing").json()["attention_total"]
-    )
+    b = client.get("/api/briefing").json()
+    assert len(_audience(b, "decision")) == 5
+    assert client.get("/api/attention").json()["yours"] == b["attention_total"]
 
 
 def test_a_row_the_viewer_cannot_read_is_counted_by_neither(client, fresh_db):
@@ -232,8 +231,7 @@ def test_attention_count_honors_the_row_filter_my_day_applies(client, fresh_db):
 
 def test_a_notice_is_not_something_waiting_on_you(fresh_db):
     """The header says "waiting on you", and a notice asks nothing. Counted,
-    it puts a number over a page with nothing to act on. The total is computed
-    twice, with and without a policy filter."""
+    it puts a number over a page with nothing to act on."""
     from app.services import briefing, notifications, scope
 
     notifications.notify("tester", "The build is green", link="/")
@@ -324,3 +322,64 @@ def test_the_acceptance_notice_opens_its_own_proposal(client):
     pid = _submitted()
     day = client.get("/api/briefing").json()
     assert [n["link"] for n in day["needs_you"]["notifications"]] == [f"/review?id={pid}"]
+
+
+def _own_rows(client, headers) -> set[tuple[str, int]]:
+    day = client.get("/api/briefing", headers=headers).json()
+    rows = [a for a in day["attention"] if a["group"] != "notice"]
+    counts = client.get("/api/attention", headers=headers).json()
+    assert counts["yours"] == day["attention_total"] == len(rows)
+    return {(a["kind"], a["ref_id"]) for a in rows}
+
+
+def test_a_promise_and_a_decision_kept_to_yourself_are_on_your_day(client, fresh_db):
+    """A capture by a signed-in person starts at "only you", so a read at the
+    team tier leaves out most of the promises a person makes."""
+    from conftest import _strong
+
+    from app.services import collab, crews, promises, users
+
+    for name in ("tester", "mira"):
+        users.ensure_user(name)
+    tester, mira = _strong(client), _strong(client, "mira")
+    crew = crews.create_crew("ops", actor="tester")["id"]
+    crews.add_member(crew, "mira", actor="tester")
+    filed = client.post(
+        "/api/capture", json={"text": f"promised: the deck by {_soon()}"}, headers=tester
+    ).json()
+    shared = promises.add_promise(
+        "ship it", due_date=_soon(), actor="tester", visibility="crew", crew_id=crew
+    )
+    call = client.post(
+        "/api/capture",
+        json={"text": "decision: SVG only - review by 2020-01-01"},
+        headers=tester,
+    ).json()
+    collab.sweep_stale_decisions()
+
+    mine = {("promise", filed["id"]), ("promise", shared["id"]), ("decision", call["id"])}
+    assert _own_rows(client, tester) == mine
+    # Mira reads the crew promise, and it is still not hers to keep.
+    assert _own_rows(client, mira) == set()
+    # A typed name proves nothing, so it reads the roster tier alone.
+    assert _own_rows(client, {"X-User": "tester"}) == set()
+
+
+def test_a_workplace_rule_hides_an_own_promise_from_the_page_and_the_count(client, fresh_db):
+    from app.services import briefing, collab, promises, scope
+
+    promises.add_promise("ship it", due_date=_soon(), actor="tester")
+    collab.record_decision(
+        "SVG", "SVG only", decided_by="tester", review_by="2020-01-01", actor="tester"
+    )
+    collab.sweep_stale_decisions()
+    viewer = scope.Viewer("tester", strong=True)
+    for hidden, left in (("promise", "decision"), ("decision", "promise")):
+
+        def keep(entity, rows, hidden=hidden):
+            return [] if entity == hidden else rows
+
+        day = briefing.my_day("tester", viewer, keep)
+        assert [a["kind"] for a in day["attention"] if a["group"] != "notice"] == [left]
+        assert day["attention_total"] == 1
+        assert briefing.attention_count("tester", viewer, row_filter=keep)["yours"] == 1
