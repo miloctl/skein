@@ -1468,7 +1468,7 @@ The public packages export the surfaces these tests need:
   service identity, the deadline, and a new `run_id` for each call. It does not
   claim a scheduled run or record a job outcome. It refuses the name of a core
   job. A `JobExecutionContext` that a test builds cannot write. This surface
-  requires core `0.6.21` or later.
+  requires the core release that added it (`CHANGELOG.md`).
 - `app.public.dispatch_events` delivers pending outbox events to the
   contributions you pass it, and returns the delivery counts.
 

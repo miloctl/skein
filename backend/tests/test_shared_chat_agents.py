@@ -1133,7 +1133,8 @@ def test_a_room_poll_reads_only_the_newest_run_of_each_agent(client, monkeypatch
 
     def query(sql, params=()):
         rows = real(sql, params)
-        if "FROM chat_agent_runs" in sql:
+        # the columns of this route: the drain worker still reads the table
+        if "batch_id, trigger_message_id" in sql:
             returned.append(len(rows))
         return rows
 
