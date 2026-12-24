@@ -422,6 +422,8 @@ def test_a_second_process_waits_for_the_first_one_to_migrate(fresh_db):
     """Two replicas that boot together must not both apply one file."""
     import threading
 
+    from conftest import wait_for_lock_waiter
+
     booted = threading.Event()
 
     def boot():
@@ -432,6 +434,7 @@ def test_a_second_process_waits_for_the_first_one_to_migrate(fresh_db):
         fresh_db._advisory(first, fresh_db._MIGRATION_LOCK, xact=False)
         second = threading.Thread(target=boot)
         second.start()
-        assert not booted.wait(0.5)
+        wait_for_lock_waiter()
+        assert not booted.is_set()
     assert booted.wait(10)
     second.join(10)

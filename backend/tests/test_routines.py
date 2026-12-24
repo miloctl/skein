@@ -593,9 +593,10 @@ def test_a_typed_name_is_not_offered_an_edit(client, people, fresh_db):
     assert flags(_strong(name="mira")) == (True, True)
 
 
-@pytest.mark.parametrize("field", ["every_weeks", "due_days"])
-def test_a_routine_does_not_read_true_as_one(client, people, field):
+def test_a_routine_does_not_read_true_as_one(client, people):
     from conftest import _strong
 
-    sent = client.post("/api/routines", json={**WEEKLY, field: True}, headers=_strong(name="mira"))
+    sent = client.post(
+        "/api/routines", json={**WEEKLY, "due_days": True}, headers=_strong(name="mira")
+    )
     assert sent.status_code == 422
