@@ -261,3 +261,66 @@ def test_the_review_policy_alone_filters_the_proposals(fresh_db):
         review_filter=lambda *_: True,
     )
     assert len(day["needs_you"]["pending_reviews"]) == day["pending_reviews_total"] == 1
+
+
+def _submitted(requested_by: str = "") -> int:
+    from app.services import delegation, users, work
+
+    users.ensure_user("tester")
+    users.ensure_user("scout", kind="agent")
+    task = work.create_task(title="build the probe", actor="tester")["id"]
+    delegation.delegate_task(task, "scout", "tester", actor="tester")
+    delegation.claim_task(task, actor="scout")
+    out = delegation.submit_completion(task, "done", actor="scout", requested_by=requested_by)
+    return out["proposal_id"]
+
+
+def _proposals(client, user: str) -> list[dict]:
+    day = client.get("/api/briefing", headers={"X-User": user}).json()
+    rows = [a for a in day["attention"] if a["kind"] == "proposal"]
+    counts = client.get("/api/attention", headers={"X-User": user}).json()
+    mine = sum(a["audience"] == "you" for a in rows)
+    assert counts["count"] == counts["yours"] == day["attention_total"] == mine
+    return rows
+
+
+def test_an_acceptance_waits_on_the_sponsor_of_the_task(client):
+    """Only the sponsor's verdict counts, and the agent stops until it comes.
+    Over MCP nobody requested the row, so the request alone names no one."""
+    pid = _submitted()
+
+    (row,) = _proposals(client, "tester")
+    assert (row["ref_id"], row["audience"]) == (pid, "you")
+    assert row["reason"].startswith("you sponsor this task")
+
+    (row,) = _proposals(client, "mira")
+    assert row["audience"] == "team"
+
+
+def test_a_sponsor_who_also_requested_the_work_has_one_row(client):
+    _submitted(requested_by="tester")
+    (row,) = _proposals(client, "tester")
+    assert row["reason"].startswith("you sponsor this task")
+
+
+def test_a_row_for_the_reader_is_on_the_page_behind_a_full_queue(client):
+    from app.services import review
+
+    for i in range(review.REVIEW_PAGE_LIMIT):
+        review.propose_change(
+            "note", "create", {"topic": f"t{i}", "content": "c"}, actor="agent-x", notify_team=False
+        )
+    pid = _submitted()
+    asked = review.propose_change(
+        "note", "create", {"topic": "t", "content": "c"}, actor="agent-x", requested_by="tester"
+    )["id"]
+
+    mine = [r["ref_id"] for r in _proposals(client, "tester") if r["audience"] == "you"]
+    assert mine == [pid, asked]
+    assert len(_proposals(client, "mira")) == review.REVIEW_PAGE_LIMIT
+
+
+def test_the_acceptance_notice_opens_its_own_proposal(client):
+    pid = _submitted()
+    day = client.get("/api/briefing").json()
+    assert [n["link"] for n in day["needs_you"]["notifications"]] == [f"/review?id={pid}"]

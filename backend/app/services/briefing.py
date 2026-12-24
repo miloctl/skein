@@ -73,14 +73,19 @@ def _attention(user: str, needs: dict, today: str, week: str) -> list[dict]:
             }
         )
     for p in needs["pending_reviews"]:
+        sponsored = p["sponsor"] == user
         items.append(
             {
                 "kind": "proposal",
                 "ref_id": p["id"],
                 "group": "review",
-                "audience": "you" if p.get("requested_by") == user else "team",
+                "audience": "you" if review.waits_on(p, user) else "team",
                 "label": f"proposal #{p['id']}: {p['summary']}",
-                "reason": f"proposed by {p['proposed_by']} - applies only after a human verdict",
+                "reason": (
+                    f"you sponsor this task - {p['proposed_by']} waits for your verdict"
+                    if sponsored
+                    else f"proposed by {p['proposed_by']} - applies only after a human verdict"
+                ),
                 "link": f"/review?id={p['id']}",
             }
         )
@@ -305,6 +310,7 @@ def my_day(
     pending_rows, pending_total = review.pending_changes_summary(
         viewer,
         limit=review.REVIEW_PAGE_LIMIT,
+        person=user,
         resource_filter=review_filter,
         allow_unclassified=review_allow_unclassified,
     )
@@ -319,6 +325,7 @@ def my_day(
                 "summary",
                 "proposed_by",
                 "requested_by",
+                "sponsor",
                 "created_at",
                 "review_visibility",
                 "review_crew_id",
@@ -336,7 +343,8 @@ def my_day(
             " ORDER BY id",
             (user, *q_p),
         ),
-        # The first page of the queue that Approvals reads.
+        # The first page of the queue that Approvals reads, then the later
+        # rows that wait on this reader.
         "pending_reviews": pending_reviews,
         "your_blockers": db.query(
             f"SELECT * FROM blockers WHERE status != 'resolved' AND owner = ? AND {b_f}"  # noqa: S608 - scope.visible_filter emits only bound marks
@@ -501,14 +509,15 @@ def attention_count(
 
     `yours` is what is addressed to this person BY NAME and asks something of
     them: assigned open questions, owned unresolved blockers, own promises due
-    inside a week, own stale decisions, and proposals they asked for. It is
-    what the tab title and `skein attention` carry, and both of those say
-    "waiting on you" - a sentence the Inbox number cannot honestly make.
+    inside a week, own stale decisions, proposals they asked for, and
+    acceptances of tasks they sponsor. It is what the tab title and
+    `skein attention` carry, and both of those say "waiting on you" - a
+    sentence the Inbox number cannot honestly make.
 
     It MUST equal `my_day`'s `attention_total`, which the header prints: the
     two are read side by side, on a tab and the page that tab opens. Every arm
     below therefore mirrors an arm of `_attention` - the same predicate AND the
-    same cap - with one stated exception on the proposal arm below.
+    same cap.
     `test_attention_count_matches_the_page` holds the pair together.
 
     `yours` takes the VIEWER as well as the name, because keying on the
@@ -533,10 +542,11 @@ def attention_count(
     pending, pending_total = review.pending_changes_summary(
         viewer,
         limit=review.REVIEW_PAGE_LIMIT,
+        person=user,
         resource_filter=review_filter,
         allow_unclassified=review_allow_unclassified,
     )
-    requested_reviews = sum(1 for row in pending if row.get("requested_by") == user)
+    own_reviews = sum(1 for row in pending if review.waits_on(row, user))
     keep = row_filter or (lambda _entity, rows: rows)
     filtered = len(
         keep(
@@ -582,6 +592,6 @@ def attention_count(
     # viewer.name is "" for a weak identity, which cannot open a shared chat.
     return {
         "inbox": pending_total + intake,
-        "yours": requested_reviews + filtered + (row["yours"] if row else 0),
+        "yours": own_reviews + filtered + (row["yours"] if row else 0),
         "chats": chat_threads.unread_shared_count(viewer.name),
     }

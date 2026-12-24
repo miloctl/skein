@@ -2479,14 +2479,23 @@ def pending_changes_page(
     return visible[:limit]
 
 
+def waits_on(row: dict, person: str) -> bool:
+    """Whether a pending_changes_summary row waits on this person by name: they
+    asked for it, or they sponsor the task that it finishes."""
+    return bool(person) and person in (row["requested_by"], row["sponsor"])
+
+
 def pending_changes_summary(
     viewer: scope.Viewer = scope.NOBODY,
     *,
     limit: int = REVIEW_PAGE_LIMIT,
+    person: str = "",
     resource_filter: Callable[[str, int, dict[str, str]], bool] | None = None,
     allow_unclassified: bool = True,
 ) -> tuple[list[dict], int]:
-    """The first visible page and exact total from one queue scan.
+    """The first visible page and exact total from one queue scan. Each later
+    row that waits on `person` follows the page: behind a full queue, the
+    sponsor whose verdict an agent waits for would read that nothing waits.
 
     shortcut: the total is exact, so the scan reads and policy-filters EVERY
     pending row and its cost grows with queue depth, on the two hottest polled
@@ -2500,7 +2509,10 @@ def pending_changes_summary(
     scan_after = 0
     while True:
         rows = db.query(
-            "SELECT * FROM pending_changes WHERE status = 'pending' AND id > ? ORDER BY id LIMIT ?",
+            # The current sponsor, as _sponsor_of reads it for the verdict.
+            "SELECT p.*, COALESCE(t.sponsor, '') AS sponsor FROM pending_changes p"
+            " LEFT JOIN tasks t ON p.entity = 'task_completion' AND t.id = p.entity_id"
+            " WHERE p.status = 'pending' AND p.id > ? ORDER BY p.id LIMIT ?",
             (scan_after, _REVIEW_SCAN_BATCH),
         )
         if not rows:
@@ -2514,8 +2526,9 @@ def pending_changes_summary(
                 viewer=viewer,
             )
         total += len(visible)
-        if len(first) < limit:
-            first.extend(visible[: limit - len(first)])
+        for row in visible:
+            if len(first) < limit or waits_on(row, person):
+                first.append(row)
         if len(rows) < _REVIEW_SCAN_BATCH:
             return first, total
         scan_after = int(rows[-1]["id"])

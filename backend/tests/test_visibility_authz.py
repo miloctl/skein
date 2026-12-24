@@ -1033,6 +1033,9 @@ _UNFILTERED_READS = {
     ),
     # --- the row's OWN reader: this is the person or agent the row is for ---
     "review.py::_sponsor_of": "reads the one column that names who reviews it",
+    "review.py::pending_changes_summary": (
+        "joins the same one column, for the rows that _readable then filters"
+    ),
     "review.py::_send_back_target": (
         "reads the status and delegate of the task a judged proposal names, to"
         " decide a wake; the reviewer passed _assert_judgeable, and no text of"

@@ -497,7 +497,7 @@ def submit_completion(task_id: int, summary: str, *, actor: str, requested_by: s
                     f" acceptance (proposal #{p['id']})."
                 ),
                 tier="immediate",
-                link="/review",
+                link=f"/review?id={p['id']}",
                 source_entity="task",
                 source_id=task_id,
             )
