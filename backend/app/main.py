@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from . import config, db, ratelimit
-from .extensions import AppSettings, ExtensionRegistry, SkeinModule
+from .extensions import AppSettings, ExtensionRegistry, ExtensionValidationError, SkeinModule
 from .extensions.contracts import (
     CORE_VERSION_IS_INSTALLED,
     SKEIN_CORE_VERSION,
@@ -240,6 +240,24 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
     return tuple(specs)
 
 
+def _build_scheduler(specs: Sequence[JobSpec], timezone: str | None):
+    """A scheduler that holds the jobs and does not run. Composition builds one
+    too, so a wrong trigger stops there and not at the first production start."""
+    from apscheduler.schedulers.background import (
+        BackgroundScheduler,
+    )
+
+    scheduler = BackgroundScheduler(daemon=True, timezone=timezone or config.TZ_NAME)
+    for spec in specs:
+        try:
+            scheduler.add_job(lambda spec=spec: run_job(spec), id=spec.name, **spec.trigger)
+        except Exception as exc:
+            raise ExtensionValidationError(
+                f"job {spec.name!r} has a trigger that the scheduler refuses: {exc}"
+            ) from exc
+    return scheduler
+
+
 def _start_scheduler(
     specs: Sequence[JobSpec] = JOBS,
     timezone: str | None = None,
@@ -252,13 +270,7 @@ def _start_scheduler(
     The hours in JOBS are the hours a person experiences: the 07:00 digest is
     07:00 where the team works. APScheduler resolves the DST edges - a job at
     an hour that a spring-forward skips runs once, not zero times."""
-    from apscheduler.schedulers.background import (
-        BackgroundScheduler,
-    )
-
-    scheduler = BackgroundScheduler(daemon=True, timezone=timezone or config.TZ_NAME)
-    for spec in specs:
-        scheduler.add_job(lambda spec=spec: run_job(spec), id=spec.name, **spec.trigger)
+    scheduler = _build_scheduler(specs, timezone)
     scheduler.start()
     return scheduler
 
@@ -1135,6 +1147,17 @@ def create_app(
         | {"plan_project"},
     )
     specs = _job_specs(registry, selected_settings)
+    # _job_specs takes the prefix off a core name, so only private jobs match.
+    private_names = {job.name for job in registry.jobs}
+    private_jobs = [spec for spec in specs if spec.name in private_names]
+    _build_scheduler(private_jobs, selected_settings.timezone)
+    for spec in private_jobs:
+        if not spec.trigger:
+            log.warning(
+                "job %r has no trigger. It runs one time when the scheduler starts, and"
+                " never again. Add a trigger to its JobContribution.",
+                spec.name,
+            )
 
     # These paths are outside /api, so the perimeter does not protect them.
     application = FastAPI(

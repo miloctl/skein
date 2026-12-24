@@ -17,6 +17,10 @@ hook: a bare lifecycle callback would run trusted code with no declared
 identity, policy action, or timeout, so private setup happens lazily from a
 route, job, subscriber, or migration.
 
+Composition gives each private job's trigger to the scheduler that will run it
+(`main.py::_build_scheduler`), also with `SKEIN_SCHEDULER=0`. A trigger that it
+refuses stops the start and names the job. A job with no trigger gets a warning.
+
 Authenticated core REST mutations, agent tools, classified MCP tools,
 workflow steps, contributed routes, and frontend capability checks use the
 composed policy boundary. A workplace permit cannot override a core denial.

@@ -170,6 +170,70 @@ def test_scheduler_setting_controls_composed_catch_up_jobs(
         assert "acme.workplace.sync" in names
 
 
+def _scheduled(trigger: dict) -> SkeinModule:
+    return _module(
+        jobs=(
+            JobContribution(
+                "acme.workplace.sync",
+                lambda _context: {"synced": 1},
+                service_identity="acme-sync",
+                policy_action="acme.sync",
+                effect="write",
+                risk="medium",
+                trigger=trigger,
+            ),
+        ),
+        service_identities=(
+            ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    (
+        {"trigger": "interval", "minuts": 15},
+        {"trigger": "intervall", "minutes": 15},
+        {"trigger": "cron", "hour": 25},
+        {"minutes": 15},
+    ),
+)
+def test_a_trigger_that_the_scheduler_refuses_stops_composition(trigger):
+    """Every contract script sets SKEIN_SCHEDULER=0. Without this check the
+    first reader of the trigger is the production start."""
+    settings = replace(AppSettings.from_config(), scheduler_enabled=False)
+    with pytest.raises(ExtensionValidationError, match=r"job 'acme\.workplace\.sync'"):
+        create_app(settings, (_scheduled(trigger),))
+
+
+def test_composition_reads_a_trigger_in_the_zone_of_the_deployment(monkeypatch):
+    """With another zone, the check and the scheduler can disagree."""
+    import apscheduler.schedulers.background as background
+
+    zones = []
+    real = background.BackgroundScheduler
+
+    def recording(**options):
+        zones.append(options["timezone"])
+        return real(**options)
+
+    monkeypatch.setattr(background, "BackgroundScheduler", recording)
+    settings = replace(
+        AppSettings.from_config(), scheduler_enabled=False, timezone="America/New_York"
+    )
+    create_app(settings, (_scheduled({"trigger": "cron", "hour": 7}),))
+    assert zones == ["America/New_York"]
+
+
+@pytest.mark.parametrize(
+    ("trigger", "warned"), (({}, True), ({"trigger": "interval", "minutes": 15}, False))
+)
+def test_a_job_without_a_trigger_warns_and_composes(caplog, trigger, warned):
+    create_app(modules=(_scheduled(trigger),))
+    lines = [item.getMessage() for item in caplog.records if "no trigger" in item.getMessage()]
+    assert ["'acme.workplace.sync'" in line for line in lines] == ([True] if warned else [])
+
+
 def test_configured_mcp_identity_collision_disables_only_mcp(fresh_db, caplog):
     module = _module(
         routes=(),

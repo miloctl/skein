@@ -848,6 +848,31 @@ unsupported for a scheduled job. Use `JobExecutionContext.run_id` as the
 idempotency key for external writes in that run. Each scheduled run has its own
 value. Do not parse it.
 
+```python
+from app.extensions import JobContribution
+
+JobContribution(
+    "atlas.workplace.sync",
+    import_work,
+    service_identity="atlas-sync",
+    policy_action="atlas.integration.sync",
+    effect="write",
+    risk="high",
+    trigger={"trigger": "cron", "hour": 6, "minute": 30},
+    period_hours=24,
+    timeout_seconds=300,
+)
+```
+
+`trigger` holds the arguments of the APScheduler `add_job` method. Use
+`{"trigger": "interval", "minutes": 15}` for a fixed interval. Skein reads a
+cron time in the time zone of the deployment. `period_hours` is the time that
+you expect between two runs, and the health page uses it to find a late job.
+Skein reads each trigger when it composes the application, also with
+`SKEIN_SCHEDULER=0`. If the scheduler refuses the trigger, the application does
+not start, and the error names the job. A job with no trigger runs one time when
+the scheduler starts and never again. Skein writes a warning for it.
+
 A random delay (`jitter`) does not change which run it is. An interval job runs
 at most one time in each interval, for all workers together. In the hour that
 autumn repeats, a cron job that runs at each hour of the day runs in both
