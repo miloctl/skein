@@ -1236,10 +1236,6 @@ CONTEXT_PIN_FIRST = _ctx_num("SKEIN_CONTEXT_PIN_FIRST", 0, int, low=0, high=1000
 # is what makes this fire correctly on a small local model.
 CONTEXT_PROACTIVE = _flag("SKEIN_CONTEXT_PROACTIVE", False)
 
-# joined with a space, not a semicolon: every fault terminates itself, and
-# user-visible functional text carries no semicolons (CLAUDE.md wording rules)
-CONTEXT_STRATEGY_ERROR = " ".join(_CONTEXT_FAULTS)
-
 CORS_ORIGINS = [
     o.strip()
     for o in os.getenv("SKEIN_CORS_ORIGINS", "http://localhost:3000").split(",")
@@ -1362,6 +1358,8 @@ OFFLOAD_PREVIEW_TOKENS = _ctx_num("SKEIN_OFFLOAD_PREVIEW_TOKENS", 1000, int, low
 # without an aggregate cap one authenticated loop converts delegations into
 # an unbounded provider bill. 0 removes the cap.
 AGENT_WAKES_PER_DAY = _ctx_num("SKEIN_AGENT_WAKES_PER_DAY", 24, int, low=0, high=10000)
+# After the last _ctx_num: a fault from a later call is reported nowhere.
+CONTEXT_STRATEGY_ERROR = " ".join(_CONTEXT_FAULTS)
 # Agents the runner may wake, comma-separated. Empty = the runner is OFF.
 # An allowlist, never "every agent with open work": a runner that discovers
 # its own fleet grows one every time somebody delegates to a new name.

@@ -424,7 +424,7 @@ export default function Agents() {
           )}
           {status.context_error && (
             <span className="text-danger">
-              {`Long-chat settings: ${status.context_error} Correct the SKEIN_CONTEXT_* values in .env, then restart the server.`}
+              {`Agent settings: ${status.context_error} Correct each value in .env, then restart the server.`}
             </span>
           )}
         </div>
