@@ -163,7 +163,7 @@ if (typeof window !== "undefined") {
   });
 }
 
-function useCrewName(crewId?: number): string {
+export function useCrewName(crewId?: number): string {
   const [name, setName] = useState("");
   // `tick` re-runs the effect on an INVALIDATION, so a badge that is already
   // mounted picks up a renamed crew instead of holding the old name for the

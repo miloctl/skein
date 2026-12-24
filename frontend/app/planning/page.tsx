@@ -854,7 +854,7 @@ export default function Planning() {
             Skein chases an overdue one once a day. If two chases get no
             answer, it tells the team once, and it names nobody. Capture one
             with &quot;awaiting: acme corp - the signed SOW by
-            YYYY-MM-DD&quot;.
+            Friday&quot;, or by YYYY-MM-DD.
           </p>
         </SupportingSection>
       ) : null}

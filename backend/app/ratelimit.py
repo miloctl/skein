@@ -67,6 +67,9 @@ WINDOW_SECONDS = 60.0
 LIMITS = {
     "capture": 30,
     "ingest": 6,
+    # the palette asks at each pause in the typing, and those reads must not
+    # spend the budget that files the line
+    "capture_preview": 120,
     "keys_request": 3,
     "feedback": 12,
     "delete": 20,
@@ -149,6 +152,7 @@ PER = {
 # for keys_request is 3 per minute." A surface with no entry here reads
 # acceptably as itself (chat, write, capture, ingest, memory, delete, private).
 NAMED = {
+    "capture_preview": "capture previews",
     "keys_request": "key requests",
     "forge_addr": "webhook deliveries",
     "signin": "sign-ins",

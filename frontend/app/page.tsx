@@ -19,6 +19,7 @@ import { startFirstWatch } from "@/lib/first-watch";
 import { GuideHint } from "@/components/guide-hint";
 import { emptyState, loadingLine } from "@/lib/whimsy";
 import { Card } from "@/components/card";
+import { DueDate } from "@/components/due-date";
 import { RecentChanges } from "@/components/recent-changes";
 import { PeekLink } from "@/components/task-peek";
 import { PersonInput } from "@/components/person-input";
@@ -1177,6 +1178,12 @@ export default function MyDay() {
                   </PeekLink>{" "}
                   <span className="text-xs text-ink-3">
                     [{t.priority}/{t.status}]
+                    {t.due_date ? (
+                      <>
+                        {" "}
+                        <DueDate due={String(t.due_date)} today={b.date} />
+                      </>
+                    ) : null}
                   </span>
                   {/* The list is ordered by commitment before priority
                       (services/briefing.py), and an unexplained order teaches
@@ -1249,7 +1256,8 @@ export default function MyDay() {
                     {i > 0 ? " · " : ""}
                     <PeekLink taskId={Number(t.id)}>
                       #{t.id} {t.title}
-                    </PeekLink>
+                    </PeekLink>{" "}
+                    (<DueDate due={String(t.due_date)} today={b.date} />)
                   </span>
                 ))}
               </li>

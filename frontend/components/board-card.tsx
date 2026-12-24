@@ -1,5 +1,6 @@
 "use client";
 
+import { DueDate } from "@/components/due-date";
 import { MenuPanel } from "@/components/menu-panel";
 import { RaiseBlockerForm } from "@/components/raise-blocker-form";
 import { PeekLink } from "@/components/task-peek";
@@ -52,7 +53,6 @@ export type Moves = {
  *  per-person totals, because a Done column beside names is a leaderboard
  *  (docs/intent/board-view.md D9). */
 export function BoardCard({ task, today, moves }: { task: BoardTask; today: string; moves: Moves }) {
-  const overdue = task.status !== "done" && !!task.due_date && task.due_date < today;
   const extra = task.blockers.length - SHOWN_BLOCKERS;
   const open = moves.panel?.id === task.id ? moves.panel.mode : null;
   const busy = moves.moving === task.id;
@@ -67,10 +67,7 @@ export function BoardCard({ task, today, moves }: { task: BoardTask; today: stri
         {task.due_date ? (
           <>
             {" · "}
-            <span className={overdue ? "text-weld" : ""}>
-              due {task.due_date}
-              {overdue ? " · overdue" : ""}
-            </span>
+            <DueDate due={task.due_date} today={today} done={task.status === "done"} />
           </>
         ) : null}
         {task.committed_week ? (
