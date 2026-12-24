@@ -817,6 +817,7 @@ def get_attention() -> str:
             policy.allows_unclassified(),
             policy.permits,
         )["attention"]
-    if any(item.get("visibility", scope.WORKSPACE) != scope.WORKSPACE for item in items):
+    # An item with no stated tier counts as scoped.
+    if any(item.get("visibility") != scope.WORKSPACE for item in items):
         note_scoped_read()
     return json.dumps(items)

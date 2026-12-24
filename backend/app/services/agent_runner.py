@@ -44,7 +44,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from .. import config, db
-from . import delegation, leases, usage, users, wording
+from . import delegation, leases, policy_context, projection_policy, scope, usage, users, wording
 
 if TYPE_CHECKING:
     from ..extensions import ExtensionRegistry, PolicyEngine
@@ -121,13 +121,10 @@ def _release(agent: str, *, explicit_key: str = "") -> None:
     )
 
 
-def _due(agent: str, policy: PolicyEngine | None = None) -> list[dict]:
-    """The agent's open delegated tasks. The inbox's own view, so the runner
-    and the agent agree about what is outstanding."""
+def _task_policy(agent: str, policy: PolicyEngine | None) -> projection_policy.ProjectionPolicy:
     from ..extensions.policy import PolicySubject, current_policy_engine
-    from . import projection_policy, scope
 
-    task_policy = projection_policy.ProjectionPolicy(
+    return projection_policy.ProjectionPolicy(
         policy or current_policy_engine(),
         PolicySubject(agent, kind="agent", strong=True, source="agent-runner"),
         "skein.job.agent-run",
@@ -136,12 +133,15 @@ def _due(agent: str, policy: PolicyEngine | None = None) -> list[dict]:
         agent=agent,
         tool="skein.core.agent-run",
     )
+
+
+def _due(agent: str, policy: PolicyEngine | None = None) -> list[dict]:
+    """The agent's open delegated tasks. The inbox's own view, so the runner
+    and the agent agree about what is outstanding."""
+    permits = _task_policy(agent, policy).permits
     with db.read_transaction():
         return delegation.agent_inbox(
-            agent,
-            task_filter=lambda task_id, attributes: task_policy.permits(
-                "task", task_id, attributes
-            ),
+            agent, task_filter=lambda task_id, attributes: permits("task", task_id, attributes)
         )["delegated_tasks"]
 
 
@@ -165,8 +165,6 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
     Not bound to SKEIN_AGENT_RUNNER: that list limits what costs money, and a
     delegation wakes an agent without it.
     """
-    from . import policy_context
-
     touched = 0
     agents = [
         str(row["agent"])
@@ -176,13 +174,16 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
         )
     ]
     for agent in agents:
+        permits = _task_policy(agent, policy).permits
         for listed in _due(agent, policy):
             task_id = int(listed["id"])
             with db.transaction():
                 # The task first, the order of delegate_task. The list is a plain
-                # read: a handover or a submission since then tells the wrong
-                # person, and the claim below spends the date.
+                # read: after a handover, a submission or a move to another
+                # engagement, it tells the wrong person and spends the claim.
                 policy_context.hold_resource("task", task_id)
+                if not permits("task", task_id, policy_context.existing("task", task_id)):
+                    continue
                 task = delegation.sponsor_to_tell(task_id, agent)
                 # Handed-in work waits for the sponsor, so a notice about it
                 # blames the agent for the sponsor's time.

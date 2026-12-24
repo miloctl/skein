@@ -1,5 +1,7 @@
 """Notes: keyword filter, patch bounds, edit, delete, and deindex."""
 
+from datetime import timedelta
+
 import pytest
 
 
@@ -367,7 +369,27 @@ def test_a_wildcard_character_in_the_keyword_matches_itself(client):
     assert [n["topic"] for n in client.get("/api/notes", params={"q": "_"}).json()] == ["path"]
 
 
-@pytest.mark.parametrize("kind", ["promise", "blocker"])
+def _on_my_day(kind, day, scoped):
+    """One record per kind, as the product writes it, with ZZTAINT in its text."""
+    from app import db
+    from app.services import blockers, delegation, promises, schedule, users, work
+
+    if kind == "promise":
+        promises.add_promise("ZZTAINT", due_date=day.isoformat(), **scoped)
+    elif kind == "blocker":
+        blockers.raise_blocker("ZZTAINT", owner="ava", **scoped)
+    elif kind == "meeting":
+        past = (day - timedelta(days=1)).isoformat() + "T10:00"
+        event = schedule.schedule_event("Sync", past, agenda="ZZTAINT", **scoped)["id"]
+        # My Day asks only about a meeting that was planned before it started
+        db.execute("UPDATE events SET created_at = '2000-01-01' WHERE id = ?", (event,))
+    else:
+        users.ensure_user("scout", kind="agent")
+        task = work.create_task("ZZTAINT", **scoped)["id"]
+        delegation.delegate_task(task, agent="scout", sponsor="ava", actor="ava")
+
+
+@pytest.mark.parametrize("kind", ["promise", "blocker", "meeting", "notice"])
 @pytest.mark.parametrize("tier", ["private", "crew", "workspace"])
 def test_my_day_in_a_turn_marks_what_only_the_person_can_read(fresh_db, kind, tier):
     """get_attention hands the model these texts. Unmarked, the next remote
@@ -375,16 +397,54 @@ def test_my_day_in_a_turn_marks_what_only_the_person_can_read(fresh_db, kind, ti
     from conftest import _turn
 
     from app.agents import identity
-    from app.services import blockers, crews, promises, users
+    from app.services import crews, users
     from app.tools.portfolio import get_attention
 
+    if (kind, tier) == ("notice", "private"):
+        pytest.skip("a private task takes no delegate")
     users.ensure_user("ava")
     crew = crews.create_crew("Ops", actor="ava")["id"] if tier == "crew" else 0
-    scoped = {"visibility": tier, "crew_id": crew, "actor": "ava"}
-    if kind == "promise":
-        promises.add_promise("ZZTAINT", due_date=fresh_db.today().isoformat(), **scoped)
-    else:
-        blockers.raise_blocker("ZZTAINT", owner="ava", **scoped)
+    _on_my_day(kind, fresh_db.today(), {"visibility": tier, "crew_id": crew, "actor": "ava"})
     with _turn("ava"):
         assert "ZZTAINT" in get_attention()
         assert identity.read_scoped_this_turn() is (tier != "workspace")
+
+
+def test_every_item_of_my_day_states_its_audience(fresh_db):
+    """get_attention treats an item with none as private, and a new kind that
+    forgets it stops the agent's next write for no reason."""
+    from app.services import briefing, collab, intake, notifications, review, scope, users
+
+    users.ensure_user("ava")
+    _on_my_day("promise", fresh_db.today(), {"actor": "ava"})
+    _on_my_day("blocker", fresh_db.today(), {"actor": "ava"})
+    _on_my_day("meeting", fresh_db.today(), {"actor": "ava"})
+    _on_my_day("notice", fresh_db.today(), {"actor": "ava"})
+    collab.ask_question("ready?", asked_by="mira", assigned_to="ava", actor="mira")
+    intake.submit_request("a laptop", actor="mira")
+    review.propose_change("task", "create", {"title": "x"}, actor="scout")
+    collab.record_decision("d", "d", decided_by="ava", actor="ava")
+    fresh_db.execute("UPDATE decisions SET status = 'stale'")
+    notifications.notify("team", "A release is out.")
+    items = briefing.my_day("ava", scope.Viewer("ava", True))["attention"]
+    kinds = {"meeting", "question", "blocker", "proposal", "intake", "decision", "promise"}
+    assert {item["kind"] for item in items} == kinds | {"notification"}
+    assert {item["visibility"] for item in items} == {"workspace"}
+
+
+@pytest.mark.parametrize("told", [False, True])
+def test_an_item_with_no_known_audience_counts_as_private(fresh_db, monkeypatch, told):
+    from conftest import _turn
+
+    from app.agents import identity
+    from app.services import briefing, notifications, users
+    from app.tools.portfolio import get_attention
+
+    users.ensure_user("ava")
+    if told:  # a notice that names no record
+        notifications.notify("ava", "Your pairing code was used.")
+    else:  # a kind that a later change adds
+        monkeypatch.setattr(briefing, "my_day", lambda *_a: {"attention": [{"kind": "new"}]})
+    with _turn("ava"):
+        get_attention()
+        assert identity.read_scoped_this_turn() is True

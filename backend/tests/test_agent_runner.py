@@ -1359,13 +1359,8 @@ def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, 
             paused["value"] = True
             policy_entered.set()
             assert writer_attempted.wait(5)
-            # The relink is allowed to COMMIT here. What the sweep guarantees
-            # is that the decision and the work it authorizes come from ONE
-            # read: agent_runner._due resolves each task's policy attributes
-            # once, at the top, and the run acts on those. (Not a read
-            # snapshot - sweep() wraps _due in db.transaction(), and
-            # read_transaction joins an ambient one rather than raising its
-            # isolation.) `swept == 1` at the bottom is that guarantee.
+            # The relink can commit here. The sweep reads its list without a
+            # lock, so it must ask the rule again under the task's lock.
             sleep(0.05)
         return None
 
@@ -1389,7 +1384,9 @@ def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, 
     result = agent_runner.sweep(PolicyEngine((deny_regulated,)))
     writer.join(5)
 
-    assert result["swept"] == 1
+    assert result["swept"] == 0
+    assert _told("sponsor") == []
+    assert db.query("SELECT 1 FROM job_runs WHERE job LIKE 'sweep-%'") == []
     assert writer_done.is_set()
     assert fresh_db.query_one("SELECT engagement_id FROM tasks WHERE id = ?", (task_id,)) == {
         "engagement_id": regulated

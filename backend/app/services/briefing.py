@@ -3,6 +3,7 @@ in one call. Items are grouped by the kind of judgment required (decide /
 unblock / commit / review / notice) and each carries a "why you're seeing
 this" reason. An LLM narrative can be layered on top later (see digest.py)."""
 
+import json
 import re
 from collections.abc import Callable
 from datetime import timedelta
@@ -65,6 +66,7 @@ def _attention(
             {
                 "kind": "meeting",
                 "ref_id": ev["id"],
+                "visibility": ev["visibility"],
                 "group": "notice",
                 # "you", though no column names the reader: the two buttons
                 # that answer the question are on this card (app/page.tsx).
@@ -135,6 +137,7 @@ def _attention(
             {
                 "kind": "intake",
                 "ref_id": r["id"],
+                "visibility": scope.WORKSPACE,
                 "group": "decide",
                 "audience": "team",
                 "label": f"intake #{r['id']}: {r['title']}",
@@ -185,6 +188,7 @@ def _attention(
             {
                 "kind": "notification",
                 "ref_id": n["id"],
+                "visibility": n["visibility"],
                 "group": "notice",
                 "audience": "you" if n["user"] != "team" else "team",
                 "label": _ellipsize(n["message"], 100)
@@ -410,7 +414,11 @@ def my_day(
             if key in seen_sources:
                 continue
             seen_sources.add(key)
-        deduped_notifications.append(n)
+        # The tier of the record that the text quotes, as it was when the notice
+        # was written. "": the notice names no such record.
+        source = json.loads(n["source_policy_context"] or "{}")
+        tier = scope.WORKSPACE if n["user"] == "team" else source.get("classification", "")
+        deduped_notifications.append({**n, "visibility": tier})
     needs_you["notifications"] = deduped_notifications
     result: dict[str, Any] = {
         "user": user,
