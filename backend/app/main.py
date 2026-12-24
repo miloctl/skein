@@ -724,6 +724,7 @@ async def _perimeter_auth(request: Request, call_next):
         agent_on_signin,
         content_on_signin,
         is_shared_token,
+        request_roster,
     )
     from .services.api_keys import PREFIX, verify_key
     from .services.users import (
@@ -748,7 +749,8 @@ async def _perimeter_auth(request: Request, call_next):
             return JSONResponse(status_code=401, content={"detail": INVALID_KEY})
         # The walls of routes/deps.py, which repeats them. Here they come
         # before any handler and before a body is read.
-        if await run_in_threadpool(is_agent, owner):
+        roster = await run_in_threadpool(request_roster, request)
+        if await run_in_threadpool(is_agent, owner, roster):
             from . import mcp_server
 
             detail = (
@@ -757,13 +759,13 @@ async def _perimeter_auth(request: Request, call_next):
                 else agent_on_rest(owner)
             )
             return JSONResponse(status_code=403, content={"detail": detail})
-        collision = await run_in_threadpool(identity_collision_refusal, owner)
+        collision = await run_in_threadpool(identity_collision_refusal, owner, roster)
         if collision:
             return JSONResponse(status_code=403, content={"detail": collision})
         reserved = await run_in_threadpool(reserved_refusal, owner)
         if reserved:
             return JSONResponse(status_code=403, content={"detail": reserved})
-        if not await run_in_threadpool(is_active, owner):
+        if not await run_in_threadpool(is_active, owner, roster):
             return JSONResponse(status_code=403, content={"detail": INACTIVE})
         request.state.auth_key_owner = owner
         return await call_next(request)
@@ -804,10 +806,11 @@ async def _perimeter_auth(request: Request, call_next):
         name = human["name"]
         # By the bound identity, not the name in the token: a changed name must
         # not open another person's rows.
-        collision = await run_in_threadpool(identity_collision_refusal, name)
+        roster = await run_in_threadpool(request_roster, request)
+        collision = await run_in_threadpool(identity_collision_refusal, name, roster)
         if collision:
             return JSONResponse(status_code=403, content={"detail": collision})
-        if await run_in_threadpool(is_agent, name):
+        if await run_in_threadpool(is_agent, name, roster):
             if await run_in_threadpool(is_content_identity, name):
                 return JSONResponse(
                     status_code=403,
@@ -817,7 +820,7 @@ async def _perimeter_auth(request: Request, call_next):
         reserved = await run_in_threadpool(reserved_refusal, name)
         if reserved:
             return JSONResponse(status_code=403, content={"detail": reserved})
-        if not await run_in_threadpool(is_active, name):
+        if not await run_in_threadpool(is_active, name, roster):
             return JSONResponse(status_code=403, content={"detail": INACTIVE})
         request.state.auth_claims = claims
         request.state.auth_human_owner = name

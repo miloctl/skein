@@ -1479,21 +1479,28 @@ def delete_shared_message(thread_id: str, person: str, message_id: int) -> dict:
 
 
 def list_shared_agent_runs(thread_id: str, person: str, *, after: int = 0) -> list[dict]:
+    """The runs that answer the messages past `after`, or without it the newest
+    run of each agent."""
     _require_member(thread_id, person)
-    select = (
-        "SELECT turn_id, batch_id, trigger_message_id, response_message_id, agent, requested_by,"
+    columns = (
+        "turn_id, batch_id, trigger_message_id, response_message_id, agent, requested_by,"
         " status, requested_at, started_at, finished_at, error_code, partial_text"
-        " FROM chat_agent_runs WHERE thread_id = ? AND trigger_message_id > ?"
     )
     if after:
         return db.query(
-            f"{select} ORDER BY trigger_message_id, turn_id LIMIT ?",
+            f"SELECT {columns} FROM chat_agent_runs"  # noqa: S608 - a constant column list
+            " WHERE thread_id = ? AND trigger_message_id > ?"
+            " ORDER BY trigger_message_id, turn_id LIMIT ?",
             (thread_id, after, MESSAGE_LIMIT),
         )
+    # An open room polls this every 2 seconds and shows one run for each agent
+    # (components/shared-chat.tsx), so the whole history here costs each poll.
     return db.query(
-        f"{select} ORDER BY trigger_message_id DESC, turn_id DESC LIMIT ?",
-        (thread_id, 0, MESSAGE_LIMIT),
-    )[::-1]
+        f"SELECT * FROM (SELECT DISTINCT ON (agent) {columns} FROM chat_agent_runs"  # noqa: S608 - a constant column list
+        " WHERE thread_id = ? ORDER BY agent, trigger_message_id DESC) newest"
+        " ORDER BY trigger_message_id, turn_id",
+        (thread_id,),
+    )
 
 
 def mark_shared_chat_read(thread_id: str, person: str, message_id: int) -> dict:

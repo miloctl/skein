@@ -12,7 +12,9 @@ import {
   type SharedChatSummary,
 } from "@/lib/shared-chats";
 
-const POLL_MS = 5_000;
+// As slow as the nav badge (nav.tsx), which counts the same unread messages and
+// invitations. This list is on every chat page, also with no room open.
+const POLL_MS = 30_000;
 
 export function SharedChatList({
   activeId,
@@ -29,25 +31,23 @@ export function SharedChatList({
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);
-  const resolvedUser = useRef<string | null>(null);
+  // Set until the identity changes, so a refresh does not ask again.
+  const knownStrong = useRef(false);
 
   const load = useCallback(async () => {
     const current = ++generation.current;
     try {
-      const identity = await api<{ user: string; strong: boolean }>("/api/whoami");
-      if (current !== generation.current) return;
-      if (resolvedUser.current !== null && resolvedUser.current !== identity.user) {
-        setRooms([]);
-        setInvitations([]);
-        setError("");
-      }
-      resolvedUser.current = identity.user;
-      setStrong(identity.strong);
-      if (!identity.strong) {
-        setRooms([]);
-        setInvitations([]);
-        setError("");
-        return;
+      if (!knownStrong.current) {
+        const identity = await api<{ strong: boolean }>("/api/whoami");
+        if (current !== generation.current) return;
+        knownStrong.current = identity.strong;
+        setStrong(identity.strong);
+        if (!identity.strong) {
+          setRooms([]);
+          setInvitations([]);
+          setError("");
+          return;
+        }
       }
       const [nextRooms, nextInvitations] = await Promise.all([
         api<SharedChatSummary[]>("/api/shared-chats", { cache: "no-store" }),
@@ -72,6 +72,7 @@ export function SharedChatList({
     const onIdentity = (event: Event) => {
       if (!isIdentityEvent(event)) return;
       generation.current += 1;
+      knownStrong.current = false;
       setStrong(null);
       setRooms([]);
       setInvitations([]);
@@ -91,10 +92,15 @@ export function SharedChatList({
 
   useEffect(() => {
     if (!strong) return;
-    const timer = window.setInterval(() => {
+    const refresh = () => {
       if (document.visibilityState !== "hidden") load();
-    }, POLL_MS);
-    return () => window.clearInterval(timer);
+    };
+    const timer = window.setInterval(refresh, POLL_MS);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [load, strong]);
 
   const create = async () => {

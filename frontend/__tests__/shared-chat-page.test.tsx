@@ -110,9 +110,14 @@ describe("Chat page thread kinds", () => {
     render(<ChatPage />);
     expect(await screen.findByText("Shared transcript shared-room")).toBeTruthy();
 
+    // the sidebar list polls slowly, and must drop the room now
+    const listRefresh = vi.fn();
+    window.addEventListener("skein-shared-chat-activity", listRefresh);
     act(() => {
       fireEvent.click(screen.getByRole("button", { name: "Lose shared access" }));
     });
+    window.removeEventListener("skein-shared-chat-activity", listRefresh);
+    expect(listRefresh).toHaveBeenCalledTimes(1);
 
     expect(screen.getByRole("alert").textContent).toContain(
       "This private shared chat is no longer available. Select another chat.",

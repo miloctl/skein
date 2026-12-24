@@ -217,13 +217,17 @@ def engagement_health(
     from .work import consistent_task_rows, redact_task_relationships
 
     all_waits: list[dict] = []
+    # Finished engagements keep their tasks, so a read of every task grows for
+    # good. Both links, because either one puts a task on an engagement.
+    shown = [eng["id"] for eng in engagements]
     task_rows = db.query(
         "SELECT t.id, t.title, t.assignee, t.status, t.updated_at,"  # noqa: S608 - scope.visible_filter emits only bound marks
         " t.waiting_on_type, t.waiting_on_id,"
         " t.engagement_id AS t_eng, m.engagement_id AS m_eng"
         " FROM tasks t LEFT JOIN milestones m ON m.id = t.milestone_id"
-        f" WHERE {tfrag} ORDER BY t.id",
-        tuple(tp),
+        f" WHERE {tfrag} AND (t.engagement_id = ANY(?) OR m.engagement_id = ANY(?))"
+        " ORDER BY t.id",
+        (*tp, shown, shown),
     )
     task_rows = consistent_task_rows(task_rows, viewer)
     task_rows = policy_context.filter_resource_rows("task", task_rows, viewer, resource_filter)

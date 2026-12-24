@@ -8,6 +8,7 @@ auth config, and the StrongUser/AdminUser split.
 
 import json
 import os
+import re
 import subprocess
 import sys
 from contextlib import suppress
@@ -549,8 +550,8 @@ def test_oidc_read_is_refused_when_machine_reservation_wins(fresh_db, monkeypatc
     results: dict[str, dict] = {}
     errors: dict[str, BaseException] = {}
 
-    def pause_machine_after_collision_check(name: str, *, ignore: str = "") -> None:
-        original_refuse_fold_collision(name, ignore=ignore)
+    def pause_machine_after_collision_check(name: str, **kwargs) -> None:
+        original_refuse_fold_collision(name, **kwargs)
         if current_thread().name == "machine-reservation":
             machine_checked.set()
             assert oidc_attempted.wait(timeout=2)
@@ -610,9 +611,9 @@ def test_oidc_read_reservation_blocks_a_concurrent_folded_machine_claim(fresh_db
     errors: dict[str, BaseException] = {}
     oidc_checks = 0
 
-    def pause_oidc_after_collision_check(name: str, *, ignore: str = "") -> None:
+    def pause_oidc_after_collision_check(name: str, **kwargs) -> None:
         nonlocal oidc_checks
-        original_refuse_fold_collision(name, ignore=ignore)
+        original_refuse_fold_collision(name, **kwargs)
         if current_thread().name == "oidc-read":
             oidc_checks += 1
         if current_thread().name == "oidc-read" and oidc_checks == 1:
@@ -1063,3 +1064,85 @@ def test_a_browser_can_read_the_refusal_of_another_origin(client, monkeypatch):
     refused = client.get("/api/tasks", headers=origin)
     assert refused.status_code == 401
     assert refused.headers["access-control-allow-origin"] == origin["Origin"]
+
+
+def _roster_reads(monkeypatch):
+    """The SQL of each query that reads the whole roster."""
+    from app import db
+
+    reads = []
+    real = db.query
+
+    def query(sql, params=()):
+        if re.search(r"FROM users(?! WHERE (name|id) =)", sql):
+            reads.append(sql)
+        return real(sql, params)
+
+    monkeypatch.setattr(db, "query", query)
+    return reads
+
+
+# StrongUser and ViewerDep on one route, so the walls run three times: in the
+# perimeter and in two dependencies.
+WALLED = "/api/shared-chats/invitations"
+
+
+@pytest.mark.parametrize("door", ["api-key", "oidc", "name-picker"])
+def test_the_identity_checks_of_one_read_share_one_roster_read(client, monkeypatch, door):
+    from app import config
+    from app.services.users import ensure_user
+
+    path, headers = WALLED, {"Authorization": "Bearer tok"}
+    if door == "api-key":
+        ensure_user("ava")
+        headers = _key("ava")
+        monkeypatch.setattr(config, "AUTH_MODE", "api-key")
+    elif door == "oidc":
+        _oidc(monkeypatch, {"tok": {"preferred_username": "ava"}})
+        assert client.get(path, headers=headers).status_code == 200  # the first one binds
+    else:
+        ensure_user("ava")
+        path, headers = "/api/attention", {"X-User": "ava"}
+    reads = _roster_reads(monkeypatch)
+    assert client.get(path, headers=headers).status_code == 200
+    assert len(reads) == 1, reads
+    assert client.get(path, headers=headers).status_code == 200
+    assert len(reads) == 2, "the next request must read the roster again"
+
+
+def test_a_read_that_holds_its_body_open_gets_no_answer_after_a_deactivation(client, fresh_db):
+    """main.py::BodyCap reads the body after the perimeter let the caller in. A
+    person who opens a request and sends the last byte after the offboarding
+    must meet the wall of routes/deps.py with today's roster."""
+    from app.routes.deps import INACTIVE
+    from app.services.users import ensure_user, set_active
+
+    ensure_user("ava")
+    key = _key("ava")
+
+    def held():
+        yield b"{"
+        set_active("ava", False, actor="ops")
+        yield b"}"
+
+    refused = client.request("GET", WALLED, headers=key, content=held())
+    assert (refused.status_code, refused.json()["detail"]) == (403, INACTIVE)
+
+
+def test_a_write_reads_the_roster_again_in_the_route(client, fresh_db, monkeypatch):
+    from app.routes import deps
+    from app.services.users import ensure_user, set_active
+
+    ensure_user("ava")
+    key = _key("ava")
+    real = deps.browser_identity
+
+    # The first step of the route's own checks, so the perimeter is behind it.
+    def offboard(*args):
+        set_active("ava", False, actor="ops")
+        return real(*args)
+
+    monkeypatch.setattr(deps, "browser_identity", offboard)
+    # DELETE sends no content-length, so only the method keeps the rows apart.
+    refused = client.delete("/api/keys/999999", headers=key)
+    assert (refused.status_code, refused.json()["detail"]) == (403, deps.INACTIVE)
