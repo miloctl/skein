@@ -155,9 +155,8 @@ artifact_files.publish = publish
 jobs.JOBS = (
     replace(
         jobs.JOBS[0],
-        fn=lambda: remote("/effect/job", {"pid": os.getpid()}),
+        fn=lambda: remote("/effect/job", {"pid": os.getpid(), "firing": jobs.current_firing()}),
         trigger={"trigger": "interval", "seconds": 5},
-        period_hours=24,
         catch_up=False,
         retry_safe=False,
     ),

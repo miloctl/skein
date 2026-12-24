@@ -625,17 +625,24 @@ class Harness:
         self.save()
         print(json.dumps({"drill": name, **self.results[name]}), flush=True)
 
+    def one_effect_per_firing(self):
+        firings = [effect["firing"] for effect in self.events("effect/job")]
+        assert len(firings) == len(set(firings)), firings
+        return len(firings)
+
     def job_exclusion(self):
-        wait(lambda: self.events("effect/job"), seconds=20, description="scheduled job effect")
-        count = len(self.events("effect/job"))
-        assert count == 1
-        # Observe more than two configured firing intervals, not just boot's
-        # first winner. Both actual APScheduler instances are serving throughout.
-        time.sleep(11)
-        assert len(self.events("effect/job")) == 1
-        rows = self.sql("SELECT job, status FROM job_outcomes")
-        assert len(rows) == 1 and rows[0]["status"] == "ok", rows
-        return {"upstream_effects": 1, "outcomes": rows}
+        # Three firings, not only boot's first winner. Both actual APScheduler
+        # instances are serving throughout.
+        wait(
+            lambda: len(self.events("effect/job")) >= 3,
+            seconds=40,
+            description="three scheduled job effects",
+        )
+        count = self.one_effect_per_firing()
+        # the latest run can still be open, and its row then says "error"
+        rows = self.sql("SELECT status FROM job_outcomes ORDER BY id")[: count - 1]
+        assert len(rows) == count - 1 and {row["status"] for row in rows} == {"ok"}, rows
+        return {"firings": count, "finished": len(rows)}
 
     def shared_session_revocation(self):
         base = self.pods["a"]["url"]
@@ -1029,7 +1036,7 @@ class Harness:
             for task in ids:
                 assert self.api("proxy", f"/api/tasks/{task}")[1]["id"] == task
             assert self.api("c", f"/api/files/{self.artifact}/download")[0] == 200
-            assert len(self.events("effect/job")) == 1
+            self.one_effect_per_firing()
         finally:
             docker("start", self.pods["a"]["name"])
             wait(

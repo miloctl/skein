@@ -913,9 +913,11 @@ def claim_job(job: str, run_key: str, *, lease_seconds: int = 0) -> str | bool:
     """A permanent receipt, or a unique token for one leased acquisition."""
     from .services import leases
 
+    # The token first: it refuses after the shutdown, and until() then opens the
+    # closed pool again.
+    token = leases.new_token() if lease_seconds else ""
     lease = leases.until(lease_seconds) if lease_seconds else ""
     owner = leases.PROCESS_ID if lease_seconds else ""
-    token = leases.new_token() if lease_seconds else ""
     claimed = (
         execute_rowcount(
             "INSERT INTO job_runs (job, run_key, created_at, lease_owner, lease_until, lease_token)"

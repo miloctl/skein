@@ -393,12 +393,16 @@ def fire_key(spec: JobSpec, now: datetime | None = None) -> str:
             # firing forever.
             cursor = fire.astimezone(UTC) + timedelta(seconds=1)
         if latest is not None:
-            # Autumn repeats an hour. A job at a fixed hour has one firing
-            # there, and a job at each hour ("*") has two.
-            hours = next(str(f) for f in trigger.fields if f.name == "hour")
-            if latest.fold and "*" not in hours:
+            at = {f.name: f for f in trigger.fields}
+            # Autumn repeats an hour. A job at each hour of the day has two
+            # firings there, and any other job has one.
+            hourly = all(at["hour"].get_next_value(latest.replace(hour=h)) == h for h in range(24))
+            if latest.fold and not hourly:
                 latest = latest.replace(fold=0)
-            return latest.isoformat(timespec="seconds" if latest.second else "minutes")
+            # The first firing of a minute has no seconds in its name, as in
+            # 0.6.20: with another name, an old and a new server both run it.
+            first = at["second"].get_next_value(latest.replace(second=0))
+            return latest.isoformat(timespec="minutes" if latest.second == first else "seconds")
     units = ("weeks", "days", "hours", "minutes", "seconds")
     every = timedelta(**{unit: spec.trigger[unit] for unit in units if unit in spec.trigger})
     window = every or timedelta(hours=spec.period_hours)
@@ -427,8 +431,8 @@ def run_job(spec: JobSpec) -> None:
             else:
                 _run_once(spec, key)
     except leases.Closed:
-        # The next start runs this firing if the job catches up. An outcome
-        # row here opens the database pool again after the shutdown.
+        # No outcome row: it opens the closed pool again. The next start runs
+        # this firing if the job catches up.
         log.info("job %s: skipped, the server is stopping", spec.name)
     except Exception as exc:
         with contextlib.suppress(Exception):

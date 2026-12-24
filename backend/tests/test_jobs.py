@@ -388,6 +388,9 @@ def test_two_firings_in_one_minute_have_two_keys():
     trigger = {"trigger": "cron", "minute": "*", "second": "*/30"}
     keys = [_key(trigger, at + timedelta(seconds=s), 1 / 120) for s in (0, 29, 30)]
     assert keys == ["2026-09-07T07:00-04:00", "2026-09-07T07:00-04:00", "2026-09-07T07:00:30-04:00"]
+    # 0.6.20 names the first firing of a minute without its seconds. Another
+    # name for it, and an old and a new server both run it during an upgrade.
+    assert _key({"trigger": "cron", "hour": 7, "second": 30}, at + timedelta(seconds=40)) == keys[0]
 
 
 def test_an_interval_job_keys_on_its_interval_and_not_on_its_stale_limit():
@@ -405,8 +408,9 @@ def test_a_daily_job_runs_once_in_the_hour_that_autumn_repeats():
     daily = {"trigger": "cron", "hour": 1, "minute": 30}
     first, second = (datetime(2026, 11, 1, h, 30, 5, tzinfo=UTC) for h in (5, 6))
     assert _key(daily, first) == _key(daily, second) == "2026-11-01T01:30-04:00"
-    often = {"trigger": "cron", "minute": "*/30"}
-    assert _key(often, first, 0.5) != _key(often, second, 0.5)
+    for hours in ("*", "0-23"):
+        often = {"trigger": "cron", "hour": hours, "minute": 30}
+        assert _key(often, first, 1) != _key(often, second, 1)
 
 
 def test_a_job_that_starts_after_the_shutdown_writes_nothing(fresh_db, monkeypatch):
@@ -418,7 +422,10 @@ def test_a_job_that_starts_after_the_shutdown_writes_nothing(fresh_db, monkeypat
     spec = jobs.JobSpec("late", lambda: ran.append(1), {"trigger": "interval", "hours": 1}, 1)
     leases.start(wake_kicks=False, recover=False)
     leases.stop()
-    jobs.run_job(spec)
+    with monkeypatch.context() as patched:
+        # a connection here opens the pool again after the shutdown closed it
+        patched.setattr(fresh_db, "pool", lambda: ran.append("pool"))
+        jobs.run_job(spec)
     assert ran == []
     assert fresh_db.query("SELECT 1 FROM job_runs WHERE job LIKE '%late'") == []
     assert fresh_db.query("SELECT 1 FROM job_outcomes WHERE job = 'late'") == []
