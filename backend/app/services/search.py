@@ -8,10 +8,11 @@ openai_compatible, or ollama): vectors are stored alongside and blended into
 results; otherwise hybrid search degrades cleanly to full-text-only.
 """
 
+import heapq
 import json
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from .. import config, db
 from . import scope
@@ -513,24 +514,17 @@ def embed_missing(limit: int = 0, on_error=None) -> tuple[int, int]:
                 return done, failed
 
 
+# The vectors that one search holds at a time. One of 1,536 numbers is about
+# 30 KB of JSON text.
+_VECTOR_BATCH = 200
+
+
 def semantic_search(q: str, limit: int = 10, entity: str = "") -> list[dict]:
     """Cosine-similarity search over stored vectors; empty without embeddings.
     Only vectors from the CURRENT model are compared - similarity across two
     embedding spaces is noise, so a model change invalidates rather than
     poisons (stale rows are re-embedded on the record's next write)."""
     if not config.EMBED_READY:
-        return []
-    try:
-        qv = _embed(q)
-        # shortcut: every vector of this model is parsed and scored in Python
-        # per request, because pgvector is not installed. Add a cached matrix
-        # or a candidate bound when embeddings are on at scale.
-        rows = db.query(
-            "SELECT entity, entity_id, vector FROM embeddings WHERE model = ?"  # noqa: S608 - a fixed fragment; the entity is bound
-            + (" AND entity = ?" if entity else ""),
-            (config.EMBED_MODEL, *([entity] if entity else [])),
-        )
-    except Exception:
         return []
 
     def cos(a: list[float], b: list[float]) -> float:
@@ -539,21 +533,34 @@ def semantic_search(q: str, limit: int = 10, entity: str = "") -> list[dict]:
         nb = sum(x * x for x in b) ** 0.5
         return dot / (na * nb) if na and nb else 0.0
 
-    # Inside the loop: JSONDecodeError is a ValueError, which main.py maps to
-    # 400, and one unreadable vector must not stop every search.
-    scored = []
-    for r in rows:
-        try:
-            vector = json.loads(r["vector"])
-        except (json.JSONDecodeError, TypeError):
-            logging.getLogger("skein").warning(
-                "embeddings: unreadable vector for %s #%s", r["entity"], r["entity_id"]
-            )
-            continue
-        score = cos(qv, vector)
-        # Without a floor every query fills the page, because sorting always
-        # yields rows (config.EMBED_MIN_SCORE).
-        if score < config.EMBED_MIN_SCORE:
-            continue
-        scored.append({"entity": r["entity"], "entity_id": r["entity_id"], "score": score})
-    return sorted(scored, key=lambda r: -r["score"])[:limit]
+    def scored(qv: list[float]) -> Iterator[dict]:
+        for rows in db.query_batches(
+            "SELECT entity, entity_id, vector FROM embeddings WHERE model = ?"  # noqa: S608 - a fixed fragment; the entity is bound
+            + (" AND entity = ?" if entity else ""),
+            (config.EMBED_MODEL, *([entity] if entity else [])),
+            batch_size=_VECTOR_BATCH,
+        ):
+            for r in rows:
+                # One unreadable vector must not stop every search.
+                try:
+                    score = cos(qv, json.loads(r["vector"]))
+                except (json.JSONDecodeError, TypeError):
+                    logging.getLogger("skein").warning(
+                        "embeddings: unreadable vector for %s #%s", r["entity"], r["entity_id"]
+                    )
+                    continue
+                # Without a floor every query fills the page, because sorting
+                # always yields rows (config.EMBED_MIN_SCORE).
+                if score < config.EMBED_MIN_SCORE:
+                    continue
+                yield {"entity": r["entity"], "entity_id": r["entity_id"], "score": score}
+
+    try:
+        qv = _embed(q)
+        # shortcut: the batches bound the memory only. Each search still parses and
+        # scores every vector of this model in Python (seconds of CPU at 16,000) and
+        # holds a connection meanwhile. Use pgvector when embeddings are on at scale.
+        with db.read_transaction():
+            return heapq.nsmallest(limit, scored(qv), key=lambda r: -r["score"])
+    except Exception:
+        return []

@@ -241,6 +241,42 @@ def test_vectors_are_tagged_and_reads_filter_by_model(monkeypatch, fresh_db):
     assert not any(r["entity_id"] == 90001 for r in search.semantic_search("q"))
 
 
+def test_a_search_holds_one_batch_of_vectors_and_keeps_the_best(monkeypatch, fresh_db):
+    """One vector of 1,536 numbers is about 30 KB of JSON text, so a list of
+    every vector passes the memory limit of the pod."""
+    from app.services import work
+
+    vectors = {"query": [1.0, 0.0], "near": [1.0, 0.1], "twin": [0.8, 0.6], "far": [0.7, 0.7]}
+    _embed_ready(monkeypatch)
+    monkeypatch.setattr(search, "_embed", lambda text: vectors[text.split()[0]])
+    ids = [
+        work.create_task(title)["id"]
+        for title in ("far", "twin one", "near", "twin two", "twin three")
+    ]
+    monkeypatch.setattr(search, "_VECTOR_BATCH", 2)
+    held = []
+    query, query_batches = db.query, db.query_batches
+
+    def spied_query(sql, params=()):
+        rows = query(sql, params)
+        if "FROM embeddings" in sql:
+            held.append(len(rows))
+        return rows
+
+    def spied_batches(sql, params=(), **size):
+        for rows in query_batches(sql, params, **size):
+            held.append(len(rows))
+            yield rows
+
+    monkeypatch.setattr(db, "query", spied_query)
+    monkeypatch.setattr(db, "query_batches", spied_batches)
+    best = search.semantic_search("query", 3)
+    # equal scores keep the order in which they are stored
+    assert [hit["entity_id"] for hit in best] == [ids[2], ids[1], ids[3]]
+    assert best[0]["score"] > best[1]["score"] == best[2]["score"]
+    assert held == [2, 2, 1]
+
+
 def test_disabled_embeddings_touch_nothing(monkeypatch):
     monkeypatch.setattr(config, "EMBED_READY", False)
     monkeypatch.setattr("openai.OpenAI", lambda *a, **k: pytest.fail("client built"))
