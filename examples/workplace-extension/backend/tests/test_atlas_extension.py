@@ -1,9 +1,9 @@
 """Prove the Atlas boundary through the public extension surfaces only.
 
-The Atlas source imports only `app.extensions`, `app.public`, and
-`app.main.create_app`. These tests also exercise the installed host error
-wrappers. They cover registration, policy, tool gating, events, provenance,
-data ownership, and extension removal.
+The Atlas source and these tests import only `app.extensions`, `app.public`, and
+`app.main.create_app`. The one exception is `oidc_member.py`. The tests cover
+registration, policy, tool gating, the scheduled job, events, provenance, data
+ownership, and extension removal.
 """
 
 import asyncio
@@ -13,11 +13,11 @@ from pathlib import Path
 import pytest
 from atlas_skein.policy import atlas_directory
 from fastapi.testclient import TestClient
+from oidc_member import sign_in_member
 
 from app.extensions import (
     AppSettings,
     EventExecutionContext,
-    ExtensionRegistry,
     ExtensionStore,
     PolicyEffect,
     PolicyInput,
@@ -27,16 +27,21 @@ from app.extensions import (
     assert_import_boundary,
     execute_tool,
     registry_for,
+    run_job,
 )
 from app.main import create_app
 from app.public import DomainEvent, EventActor, ResourceReference, WorkItems, dispatch_events
 
 AGENT = "atlas.workplace.delivery-specialist"
-ATLAS_SOURCE = Path(__file__).resolve().parents[1] / "src" / "atlas_skein"
+TESTS = Path(__file__).resolve().parent
+ATLAS_SOURCE = TESTS.parent / "src" / "atlas_skein"
 
 
 def test_atlas_imports_only_published_backend_contracts():
     assert_import_boundary(ATLAS_SOURCE)
+    for path in sorted(TESTS.glob("*.py")):
+        if path.name != "oidc_member.py":
+            assert_import_boundary(path)
 
 
 def test_directory_refresh_fails_closed_without_a_private_adapter():
@@ -106,7 +111,6 @@ def test_backend_denies_sync_without_the_integration_capability(atlas):
 def test_sync_route_preserves_remote_failure_contract(
     monkeypatch, failure, status, code, retryable
 ):
-    from app import oidc
     from atlas_skein.integration import (
         AtlasBadResponseError,
         AtlasUnavailableError,
@@ -124,15 +128,7 @@ def test_sync_route_preserves_remote_failure_contract(
         def list_items(self):
             raise error
 
-    monkeypatch.setattr(oidc, "validate", lambda token: {"token": token})
-    monkeypatch.setattr(
-        oidc, "identity", lambda _claims: ("https://idp.test", "subject:nina")
-    )
-    monkeypatch.setattr(
-        oidc,
-        "principal",
-        lambda _claims: ("nina", ["atlas-integrations"]),
-    )
+    sign_in_member(monkeypatch, "nina", ("atlas-integrations",))
     settings = replace(
         AppSettings.from_config(),
         scheduler_enabled=False,
@@ -157,8 +153,19 @@ def test_sync_route_preserves_remote_failure_contract(
     assert "private" not in response.text
 
 
+def test_the_scheduled_job_synchronizes_each_item_one_time(atlas):
+    module, client = atlas
+    app = create_app(modules=(module,))
+    with TestClient(app, headers={"X-User": "mira"}) as api:
+        assert run_job(app, "atlas.workplace.sync") == {"created": 2, "updated": 0}
+        assert run_job(app, "atlas.workplace.sync") == {"created": 0, "updated": 0}
+        link = module.migrations[0].store.query("SELECT skein_task_id FROM work_links")[0]
+        task = api.get(f"/api/tasks/{link['skein_task_id']}").json()
+    assert task["created_by"] == "atlas-sync"
+    assert len(client.updates) == 2
+
+
 def test_sync_job_preserves_remote_failure_code(caplog):
-    from app.main import _job_specs
     from atlas_skein.integration import AtlasUnavailableError, MemoryAtlasClient
     from atlas_skein.module import AtlasSettings, atlas_module
 
@@ -170,13 +177,10 @@ def test_sync_job_preserves_remote_failure_code(caplog):
         AtlasSettings("atlas-job-error"),
         BrokenAtlas(),
     )
-    registry = ExtensionRegistry.build((module,))
-    spec = next(
-        item
-        for item in _job_specs(registry, AppSettings.from_config())
-        if item.name == "atlas.workplace.sync"
-    )
-    assert spec.fn() == {
+    app = create_app(modules=(module,))
+    with TestClient(app):
+        result = run_job(app, "atlas.workplace.sync")
+    assert result == {
         "status": "error",
         "error_code": "ATLAS_UNAVAILABLE",
         "retryable": True,

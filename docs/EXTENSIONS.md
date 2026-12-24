@@ -1360,6 +1360,7 @@ A private extension repository must run these checks:
 - Policy tests for permit, deny, and review
 - Route authorization tests against the composed application
 - Tool gating, schema, timeout, and receipt tests
+- Scheduled job tests for the result, a policy denial, and a remote failure
 - Event retry and idempotency tests
 - Fresh and upgraded extension migration tests
 - Content validation
@@ -1382,8 +1383,18 @@ The public packages export the surfaces these tests need:
   coroutine, so a synchronous test awaits it with `asyncio.run`. Build its
   `ToolCallContext` from `registry_for(app).service_subject(...)` or a
   `PolicySubject`, and inspect the returned `ToolExecution`.
+- `app.extensions.run_job(app, name)` runs one contributed job now and returns
+  its result. It uses the same path as the scheduler: the policy check, the
+  service identity, the deadline, and a new `run_id` for each call. It does not
+  claim a scheduled run or record a job outcome. It refuses the name of a core
+  job. A `JobExecutionContext` that a test builds cannot write. This surface
+  requires core `0.6.21` or later.
 - `app.public.dispatch_events` delivers pending outbox events to the
   contributions you pass it, and returns the delivery counts.
+
+Skein has no public helper that signs in a member of a directory group. The
+reference package keeps that step in one file, `oidc_member.py`, and its
+import-boundary test covers each other test file.
 
 Start the composed application with `TestClient` before a test touches the
 database. The application lifespan applies core and extension migrations.

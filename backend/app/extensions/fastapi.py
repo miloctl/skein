@@ -21,11 +21,11 @@ from .policy import (
     PolicyResource,
     PolicySubject,
 )
+from .registry import ExtensionRegistry, ExtensionValidationError
 
 if TYPE_CHECKING:
     from ..public.work import CommandContext, WorkItems
     from .contracts import RouteContribution
-    from .registry import ExtensionRegistry
 
 
 def registry_for(app: FastAPI) -> ExtensionRegistry:
@@ -36,6 +36,18 @@ def registry_for(app: FastAPI) -> ExtensionRegistry:
     """
     registry: ExtensionRegistry = app.state.skein_registry
     return registry
+
+
+def run_job(app: FastAPI, name: str) -> dict[str, Any]:
+    """Run one contributed job now and return its result.
+
+    The scheduler calls the same function, so the policy check, the service
+    identity and the deadline apply, and each call has its own run_id. No
+    scheduled run is claimed and no job outcome is recorded."""
+    spec = app.state.skein_private_jobs.get(name)
+    if spec is None:
+        raise ExtensionValidationError(f"unknown contributed job {name!r}")
+    return spec.fn()
 
 
 _HANDLER_POLICY = frozenset(

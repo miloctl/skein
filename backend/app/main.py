@@ -1174,6 +1174,7 @@ def create_app(
     application.state.skein_settings = selected_settings
     application.state.skein_explicit_settings = explicit_settings
     application.state.skein_registry = registry
+    application.state.skein_private_jobs = {spec.name: spec for spec in private_jobs}
     # Skein as an MCP server for the team's other agents. Under /api for the
     # perimeter. It checks the identity on each request
     # (mcp_server.remote_app), and the lifespan starts its session manager.

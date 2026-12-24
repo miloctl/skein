@@ -1712,6 +1712,89 @@ def test_timed_out_write_job_reports_unknown_completion(fresh_db):
     assert finished.wait(1)
 
 
+def _job_app(handler, *, rule=None, timeout_seconds: float = 5):
+    return create_app(
+        modules=(
+            _module(
+                jobs=(
+                    JobContribution(
+                        "acme.workplace.sync",
+                        handler,
+                        service_identity="acme-sync",
+                        policy_action="acme.sync",
+                        effect="write",
+                        risk="medium",
+                        trigger={"trigger": "interval", "minutes": 15},
+                        timeout_seconds=timeout_seconds,
+                    ),
+                ),
+                policies=(PolicyContribution("acme.workplace.policy", rule),) if rule else (),
+                service_identities=(
+                    ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+                ),
+            ),
+        )
+    )
+
+
+def test_run_job_runs_a_contributed_job_as_the_scheduler_does(fresh_db):
+    """A JobExecutionContext that a package builds holds no authority, so
+    without this function a package test needs app.main._job_specs."""
+    from app.extensions import run_job
+    from app.public import CreateTaskCommand
+
+    runs: list[str] = []
+
+    def sync(context):
+        runs.append(context.run_id)
+        task = context.work_items.create_task(
+            CreateTaskCommand(title="From Acme"), context.command_context()
+        )
+        return {"task": task.id}
+
+    app = _job_app(sync)
+    with TestClient(app):
+        first, second = run_job(app, "acme.workplace.sync"), run_job(app, "acme.workplace.sync")
+    rows = fresh_db.query("SELECT id, created_by, origin FROM tasks ORDER BY id")
+    assert [row["id"] for row in rows] == [first["task"], second["task"]]
+    assert {(row["created_by"], row["origin"]) for row in rows} == {
+        ("acme-sync", "extension:acme.workplace.sync")
+    }
+    assert len(set(runs)) == 2
+    assert all(run.startswith("acme.workplace.sync:") for run in runs)
+
+
+def test_run_job_keeps_the_policy_check_and_the_deadline(fresh_db):
+    from app.extensions import run_job
+
+    ran = []
+
+    def deny(request):
+        if request.action == "acme.sync":
+            return PolicyDecision(PolicyEffect.DENY, ("Closed.",))
+        return None
+
+    denied = _job_app(lambda _context: ran.append(1) or {}, rule=deny)
+    late = _job_app(lambda _context: sleep(0.05) or {}, timeout_seconds=0.001)
+    assert run_job(denied, "acme.workplace.sync") == {
+        "status": "error",
+        "error_code": "POLICY_DENIED",
+    }
+    assert ran == []
+    assert run_job(late, "acme.workplace.sync")["error_code"] == "COMPLETION_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "name", ("agent-run", "skein.core.agent-run", "extension-events", "acme.workplace.snyc")
+)
+def test_run_job_refuses_a_name_that_no_package_contributed(name):
+    """agent-run spends tokens, and erase-departed deletes data."""
+    from app.extensions import run_job
+
+    with pytest.raises(ExtensionValidationError, match="unknown contributed job"):
+        run_job(_job_app(lambda _context: {}), name)
+
+
 def test_async_background_handlers_are_rejected_during_composition():
     async def async_job(_context):
         return {"synced": 1}

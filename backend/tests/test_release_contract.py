@@ -358,6 +358,7 @@ def test_extension_api_one_exports_exactly_the_documented_surface():
         "assert_import_boundary",
         "execute_tool",
         "registry_for",
+        "run_job",
     }
     for package in (public, extensions):
         assert all(getattr(package, name, None) is not None for name in package.__all__)
