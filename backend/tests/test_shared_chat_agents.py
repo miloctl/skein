@@ -1113,7 +1113,7 @@ def test_real_turn_uses_workspace_tools_and_forces_requester_attributed_review(c
 def test_a_room_poll_reads_only_the_newest_run_of_each_agent(client, monkeypatch):
     """after=0 is the 2-second poll of an open room (components/shared-chat.tsx),
     which shows one run for each agent. The older runs stay behind after=N."""
-    from app.services import chat_threads
+    from app.services import chat_threads, shared_chat_agents
 
     first, second = sorted(personas.bench_slugs())[:2]
     room, mira = create_room(client)
@@ -1124,6 +1124,8 @@ def test_a_room_poll_reads_only_the_newest_run_of_each_agent(client, monkeypatch
             client, room["id"], mira, f"@{agent} look {n}", f"look-{n}", invoke_agent=agent
         )
         wait_for_terminal_run(room["id"])
+    # the last run still changes after its status is final
+    assert shared_chat_agents.wait_for_idle()
     oldest = db.query_row("SELECT MIN(trigger_message_id) AS id FROM chat_agent_runs")["id"]
     every = chat_threads.list_shared_agent_runs(room["id"], "mira", after=oldest - 1)
     assert [run["agent"] for run in every] == [first, second, first, first]
