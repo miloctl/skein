@@ -280,3 +280,60 @@ def test_a_refusal_does_not_quote_the_rejected_value(client, fresh_db):
     for response in refusals:
         assert 400 <= response.status_code < 500, response.text
         assert "zq-echo-pr" not in response.text, response.text
+
+
+def _error_cases():
+    from pydantic import BaseModel, ValidationError
+    from starlette.requests import ClientDisconnect
+
+    from app import db
+    from app.extensions.registry import DirectoryOutage
+    from app.services.handoff import ArtifactUnreadable
+
+    class Sent(BaseModel):
+        count: int
+
+    text = "text of /srv/private"
+    try:
+        Sent(count=text)
+    except ValidationError as exc:
+        invalid = exc  # its own text quotes the rejected value
+    return [
+        (invalid, 400, "count: Input should be a valid integer"),
+        (db.NotFound(text), 404, text),
+        (db.Conflict(text), 409, text),
+        (PermissionError(text), 403, text),
+        (ValueError(text), 400, text),
+        (DirectoryOutage(text), 503, text),
+        # written for the reader, and the three after it are not
+        (ArtifactUnreadable(text), 500, text),
+        (RuntimeError(text), 500, "Something failed on the server"),
+        (OverflowError(text), 400, "value out of range"),
+        (ClientDisconnect(text), 400, "The request body was not received"),
+    ]
+
+
+@pytest.mark.parametrize("case", range(10))
+def test_each_error_class_has_one_answer_and_it_is_json(client, monkeypatch, case):
+    from fastapi.testclient import TestClient
+
+    from app.services import users
+
+    error, status, shown = _error_cases()[case]
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(users, "public_users", fail)
+    quiet = TestClient(client.app, raise_server_exceptions=False, headers={"X-User": "tester"})
+    response = quiet.get("/api/users")
+    assert response.status_code == status
+    assert shown in response.json()["detail"]
+    assert ("/srv/private" in response.text) == ("/srv/private" in shown)
+
+
+def test_a_refused_list_reports_the_first_twenty_faults(client):
+    """One line per item turns a small request into a large answer."""
+    sent = client.post("/api/review/approve-batch", json={"ids": ["x"] * 60})
+    assert sent.status_code == 422
+    assert len(sent.json()["errors"]) == 20

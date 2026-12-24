@@ -998,3 +998,68 @@ def test_a_trusted_header_name_must_be_one_mention_token(client, fresh_db):
     )
     names = {u["name"] for u in fresh_db.query("SELECT name FROM users")}
     assert "../etc" not in names and "a b" not in names and "ava.b-c_1" in names
+
+
+def test_a_busy_database_at_the_perimeter_is_a_retry(client, monkeypatch, fresh_db):
+    """The perimeter runs outside FastAPI's exception handlers."""
+    from psycopg_pool import PoolTimeout
+
+    from app import config
+    from app.services import api_keys
+
+    def busy(_key):
+        raise PoolTimeout("no connection")
+
+    monkeypatch.setattr(config, "AUTH_MODE", "api-key")
+    monkeypatch.setattr(api_keys, "verify_key", busy)
+    sent = client.get("/api/tasks", headers={"Authorization": "Bearer sk-skein-x"})
+    assert (sent.status_code, sent.headers["Retry-After"]) == (503, "5")
+    assert sent.json()["detail"].startswith("The database is busy.")
+
+
+def test_no_api_answer_is_kept_by_a_cache(client, monkeypatch):
+    """A shared browser or a proxy must not show one person's rows to the
+    next one. The refusals too."""
+    from app import config
+
+    assert client.get("/api/tasks").headers["cache-control"] == "no-store"
+    monkeypatch.setattr(config, "AUTH_MODE", "api-key")
+    refused = client.get("/api/tasks")
+    assert (refused.status_code, refused.headers["cache-control"]) == (401, "no-store")
+
+
+def test_only_the_open_paths_answer_without_a_credential(client, monkeypatch):
+    """Each one checks its caller by itself, so its refusal is its own and not
+    the one for a missing key."""
+    from app import config
+    from app.routes.deps import NEED_KEY
+
+    monkeypatch.setattr(config, "AUTH_MODE", "api-key")
+    for off in ("ICS_TOKEN", "FORGE_WEBHOOK_SECRET", "GITLAB_WEBHOOK_TOKEN"):
+        monkeypatch.setattr(config, off, "")
+    own = {
+        ("GET", "/health"): 200,
+        ("GET", "/api/calendar.ics"): 403,
+        ("GET", "/api/auth/config"): 200,
+        ("POST", "/api/webhooks/forge"): 503,
+        ("POST", "/api/webhooks/gitlab"): 503,
+    }
+    for (method, path), status in own.items():
+        sent = client.request(method, path)
+        assert sent.status_code == status, path
+        assert NEED_KEY not in sent.text, path
+    for path in ("/api/tasks", "/api/playbooks", "/api/health"):
+        closed = client.get(path)
+        assert (closed.status_code, closed.json()["detail"]) == (401, NEED_KEY), path
+
+
+def test_a_browser_can_read_the_refusal_of_another_origin(client, monkeypatch):
+    """Without the CORS header on a 401, the browser hides the answer, and the
+    page shows a network fault and no sign-in."""
+    from app import config
+
+    origin = {"Origin": "http://localhost:3000"}
+    monkeypatch.setattr(config, "AUTH_MODE", "api-key")
+    refused = client.get("/api/tasks", headers=origin)
+    assert refused.status_code == 401
+    assert refused.headers["access-control-allow-origin"] == origin["Origin"]

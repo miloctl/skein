@@ -416,3 +416,22 @@ def test_seed_builds_its_demo_team_on_a_fresh_database(fresh_db, capsys):
     # Without it /agents draws its empty state, and the browser tests check no
     # flock diagram.
     assert fresh_db.query_row("SELECT COUNT(*) AS n FROM flock_traces")["n"] == 1
+
+
+def test_a_second_process_waits_for_the_first_one_to_migrate(fresh_db):
+    """Two replicas that boot together must not both apply one file."""
+    import threading
+
+    booted = threading.Event()
+
+    def boot():
+        fresh_db.init_db()
+        booted.set()
+
+    with fresh_db._admin_conn() as first:
+        fresh_db._advisory(first, fresh_db._MIGRATION_LOCK, xact=False)
+        second = threading.Thread(target=boot)
+        second.start()
+        assert not booted.wait(0.5)
+    assert booted.wait(10)
+    second.join(10)

@@ -1652,3 +1652,67 @@ def test_a_legacy_row_with_no_detail_is_adopted(fresh_db):
     activity._put({db.UNCHAINED_FALLBACKS: "1"})
     assert activity.nightly_verify()["adopted"] == 1
     assert activity.verify_chain()["ok"]
+
+
+def test_a_ledger_row_has_the_time_of_the_event_not_of_the_commit(fresh_db, monkeypatch):
+    clock = ["2026-01-05T09:00:00+00:00"]
+    monkeypatch.setattr(db, "now", lambda: clock[0])
+    with db.transaction():
+        db.log_activity("mira", "probe", "at nine")
+        clock[0] = "2026-01-05T09:00:07+00:00"
+    row = fresh_db.query_one("SELECT created_at FROM activity WHERE action = 'probe'")
+    assert row["created_at"] == "2026-01-05T09:00:00+00:00"
+
+
+def test_the_adoption_mark_only_moves_forward_and_only_to_the_tail(fresh_db):
+    db.log_activity("mira", "one")
+    db.log_activity("mira", "two")
+    rows = fresh_db.query("SELECT seq, hash FROM activity ORDER BY seq")
+    first, tail = rows[0], rows[-1]
+    with pytest.raises(db.ActivityChainError, match="did not advance"), db.transaction():
+        db.advance_activity_tip(tail["seq"], tail["hash"])
+    for seq, digest in ((first["seq"], first["hash"]), (tail["seq"], first["hash"])):
+        with pytest.raises(db.ActivityChainError, match="does not match"), db.transaction():
+            db.advance_activity_tip(seq, digest)
+
+
+def test_a_stuck_ledger_lock_does_not_hold_a_finished_write(fresh_db, monkeypatch):
+    """log_activity after a write takes no transaction of the caller, so only
+    its own limit ends the wait."""
+    monkeypatch.setattr(db, "ACTIVITY_LOCK_TIMEOUT", "100ms")
+    done = threading.Event()
+    writer = threading.Thread(target=lambda: (db.log_activity("mira", "probe"), done.set()))
+    with db.transaction():
+        db.hold_activity_chain()
+        writer.start()
+        assert done.wait(3)
+    writer.join(5)
+    row = fresh_db.query_one("SELECT seq FROM activity WHERE action = 'probe'")
+    assert row == {"seq": None}
+
+
+def test_a_fallback_row_waits_for_an_adoption_that_counts_them(fresh_db, monkeypatch):
+    """Without the wait, adoption can take the row before its count, and the
+    late count then explains a row that no fallback wrote."""
+
+    def no_chain(*_args, **_kwargs):
+        raise LockNotAvailable("forced fallback")
+
+    monkeypatch.setattr(db, "_append_activity", no_chain)
+    done = threading.Event()
+    writer = threading.Thread(target=lambda: (db.log_activity("mira", "probe"), done.set()))
+    with db.transaction():
+        db.hold_activity_fallbacks()
+        writer.start()
+        assert not done.wait(0.5)
+    assert done.wait(5)
+    writer.join(5)
+
+
+def test_adoption_refuses_a_chain_whose_tail_was_changed(fresh_db):
+    db.log_activity("mira", "one")
+    fresh_db.execute(
+        "UPDATE app_settings SET value = ? WHERE key = ?", ("0" * 64, db.ACTIVITY_HIGH_HASH)
+    )
+    with pytest.raises(db.ActivityChainError, match="does not match"), db.transaction():
+        db.hold_activity_chain()

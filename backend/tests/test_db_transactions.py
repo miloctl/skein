@@ -86,10 +86,21 @@ def test_a_lock_timeout_surfaces_as_load_not_as_a_rollback_failure(fresh_db):
 
 
 def test_every_database_busy_class_is_json_503(client, monkeypatch):
+    from psycopg import errors
+    from psycopg_pool import PoolTimeout
+
     from app import db
     from app.services import capture
 
-    for error_type in db.BUSY_ERRORS:
+    # named here, or a class that leaves db.BUSY_ERRORS leaves this test too
+    for error_type in (
+        db.ResourceBusy,
+        errors.TransactionRollback,
+        errors.SerializationFailure,
+        errors.DeadlockDetected,
+        errors.LockNotAvailable,
+        PoolTimeout,
+    ):
 
         def busy(*_args, _error=error_type, **_kwargs):
             raise _error("busy")
@@ -549,3 +560,54 @@ def test_a_ledger_row_is_refused_inside_a_read_snapshot(fresh_db):
     with pytest.raises(RuntimeError, match="read snapshot"), db.read_transaction():
         db.log_activity("tester", "probe", "inside a read snapshot")
     assert fresh_db.query("SELECT id FROM activity WHERE action = 'probe'") == []
+
+
+def test_a_name_lock_holds_one_name_in_one_namespace(fresh_db):
+    """Two subsystems that lock the same word must not wait for each other."""
+    import psycopg
+
+    taken: dict[str, bool] = {}
+
+    def try_lock(label, namespace, name):
+        try:
+            with fresh_db.transaction():
+                fresh_db.execute("SET LOCAL lock_timeout = '50ms'")
+                fresh_db.name_lock(namespace, name)
+            taken[label] = True
+        except psycopg.errors.LockNotAvailable:
+            taken[label] = False
+
+    with fresh_db.transaction():
+        fresh_db.name_lock(fresh_db.LOCK_IDENTITY, "mira")
+        for args in (
+            ("same", fresh_db.LOCK_IDENTITY, "mira"),
+            ("other name", fresh_db.LOCK_IDENTITY, "bo"),
+            ("other namespace", fresh_db.LOCK_SESSION, "mira"),
+        ):
+            other = threading.Thread(target=try_lock, args=args)
+            other.start()
+            other.join(10)
+    assert taken == {"same": False, "other name": True, "other namespace": True}
+
+
+def test_a_name_lock_refuses_a_bad_name_and_a_missing_transaction(fresh_db):
+    with pytest.raises(RuntimeError, match="needs an active transaction"):
+        fresh_db.name_lock(fresh_db.LOCK_IDENTITY, "mira")
+    # a person, a thread and a key request are caller text
+    with pytest.raises(ValueError, match="NUL"), fresh_db.transaction():
+        fresh_db.name_lock(fresh_db.LOCK_IDENTITY, "mi\x00ra")
+
+
+def test_an_extension_schema_ends_with_its_block(fresh_db):
+    """The outer transaction goes on, and its next statement means public."""
+
+    class Undo(Exception):
+        pass
+
+    with pytest.raises(Undo), fresh_db.transaction():
+        fresh_db.ensure_owned_schema("scope_probe")
+        with fresh_db.schema_scope("scope_probe"):
+            inside = fresh_db.query_row("SELECT current_schema() AS name")["name"]
+        after = fresh_db.query_row("SELECT current_schema() AS name")["name"]
+        assert (inside, after) == ("scope_probe", "public")
+        raise Undo

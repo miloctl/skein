@@ -252,3 +252,15 @@ def test_solo_model_session_has_one_acquisition_across_callers(fresh_db):
     with pytest.raises(fresh_db.ResourceBusy):
         start_model_turn("same-session", "tester")
     finish_model_turn("same-session", second)
+
+
+def test_a_job_is_released_under_a_parent_that_already_ended(fresh_db):
+    """A worker that timed out still has its parent's lease in its context.
+    Checked here, the delete is refused and the job stays claimed."""
+    from app.services import leases
+
+    parent = fresh_db.claim_job("parent", "k", lease_seconds=60)
+    child = fresh_db.claim_job("child", "k", lease_seconds=60)
+    with leases.held(parent):
+        assert fresh_db.settle_job("parent", "k", parent)
+        assert fresh_db.release_job("child", "k", child)

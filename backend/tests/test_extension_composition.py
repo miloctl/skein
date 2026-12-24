@@ -333,7 +333,8 @@ def test_factory_settings_control_auth_health_and_docs(fresh_db):
     with TestClient(create_app(settings), headers={"X-User": "self-asserted"}) as client:
         assert client.get("/api/tasks").status_code == 401
         assert client.get("/health").json()["auth_mode"] == "api-key"
-        assert client.get("/docs").status_code == 404
+        for path in ("/docs", "/redoc", "/openapi.json"):
+            assert client.get(path).status_code == 404, path
 
 
 @pytest.mark.parametrize(
