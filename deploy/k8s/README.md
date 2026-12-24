@@ -276,9 +276,11 @@ Stop if either reference contains an old or zero digest.
   After a sync has applied migrations, an ArgoCD rollback runs old code
   against a newer schema, and nothing tests that combination. Recovery
   from a bad release is the next version, or a restore from the
-  pre-upgrade backup. The 03:00 daily backup is the rollback point. Before
-  a risky sync, take a manual backup: Settings → "Backups (team)", or
-  `POST /api/admin/backup`.
+  pre-upgrade backup. Before each sync that changes the backend image, take
+  that backup by hand: Settings → "Backups (team)", or
+  `POST /api/admin/backup`. The start applies migrations before it checks
+  the daily backup, and it writes no new one if the backup of that day is
+  complete. Without the manual backup, the rollback point is 03:00.
 
 ## Secrets
 

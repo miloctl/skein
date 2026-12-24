@@ -113,14 +113,21 @@ what any agent is allowed to do.
    ```
 
    Check both application image references against the reviewed registry digests.
-   Stop if either reference contains an old or zero digest. Then commit and sync.
-5. The backend pod stops, restarts on the new version, and applies database
-   migrations. The service is down for one pod restart.
-6. Check `/api/health`, then resume ArgoCD auto-sync.
+   Stop if either reference contains an old or zero digest.
+5. Take a backup now, immediately before the sync: Settings → "Backups (team)" →
+   "Back up now", or `POST /api/admin/backup` (the `curl` command is in
+   "Backups" below). Record the file name that the reply gives. If the backup
+   fails, stop and read the pod log. The new version applies its migrations
+   first, and it writes no new backup if today's daily backup is complete.
+   Without this step, a restore loses everything written since 03:00.
+6. Commit and sync. The backend pod stops, restarts on the new version, and
+   applies database migrations. The service is down for one pod restart. The pod
+   log names each migration that was applied.
+7. Check `/api/health`, then resume ArgoCD auto-sync.
 
 Do not roll back through ArgoCD after a sync has completed. Migrations
 only move forward. If a release is faulty, the maintainer ships the next
-version, or you restore the pre-upgrade backup (`README.md`, restore
+version, or you restore the backup from step 5 (`README.md`, restore
 section) and lose everything written since.
 
 ## Restart a pod
