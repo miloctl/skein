@@ -27,6 +27,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextvars import copy_context
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
@@ -256,9 +257,7 @@ class GovernedMCPTool(AgentTool):
         if self.metadata.allowed_agents and actor not in self.metadata.allowed_agents:
             record("refused", self.tool_name, "agent not allowed", actor=actor)
             if self.metadata.effect == "write":
-                await asyncio.to_thread(
-                    _audit_mcp, actor, self.tool_name, "refused", "agent_not_allowed"
-                )
+                await _audit_off_loop(actor, self.tool_name, "refused", "agent_not_allowed")
             yield _refusal(tool_use, "This agent is not allowed to use the remote tool.")
             return
         if self.tier == PERSONAL and not await asyncio.to_thread(
@@ -276,9 +275,7 @@ class GovernedMCPTool(AgentTool):
         if missing:
             record("refused", self.tool_name, "capability required", actor=actor)
             if self.metadata.effect == "write":
-                await asyncio.to_thread(
-                    _audit_mcp, actor, self.tool_name, "refused", "capability_required"
-                )
+                await _audit_off_loop(actor, self.tool_name, "refused", "capability_required")
             yield _refusal(tool_use, "This identity cannot use the remote tool.")
             return
         policy_input = PolicyInput(
@@ -358,9 +355,7 @@ class GovernedMCPTool(AgentTool):
                 detail = wording.scoped_read_team_review()
                 record("refused", self.tool_name, detail, actor=actor)
                 if self.metadata.effect == "write":
-                    await asyncio.to_thread(
-                        _audit_mcp, actor, self.tool_name, "refused", "scoped_read"
-                    )
+                    await _audit_off_loop(actor, self.tool_name, "refused", "scoped_read")
                 yield _refusal(tool_use, detail)
                 return
             try:
@@ -396,9 +391,7 @@ class GovernedMCPTool(AgentTool):
                 )
             except (TypeError, ValueError):
                 record("refused", self.tool_name, "review state is not serializable", actor=actor)
-                await asyncio.to_thread(
-                    _audit_mcp, actor, self.tool_name, "refused", "review_state_invalid"
-                )
+                await _audit_off_loop(actor, self.tool_name, "refused", "review_state_invalid")
                 yield _refusal(tool_use, "Skein could not store this remote tool review safely.")
                 return
             record(
@@ -409,9 +402,7 @@ class GovernedMCPTool(AgentTool):
                 actor=actor,
             )
             if self.metadata.effect == "write":
-                await asyncio.to_thread(
-                    _audit_mcp, actor, self.tool_name, "review_required", "review_required"
-                )
+                await _audit_off_loop(actor, self.tool_name, "review_required", "review_required")
             yield _refusal(
                 tool_use,
                 f"Skein review #{proposal['id']} is required for this remote tool.",
@@ -422,9 +413,7 @@ class GovernedMCPTool(AgentTool):
             status = "denied"
             record("refused", self.tool_name, status, actor=actor)
             if self.metadata.effect == "write":
-                await asyncio.to_thread(
-                    _audit_mcp, actor, self.tool_name, "refused", decision.effect.value
-                )
+                await _audit_off_loop(actor, self.tool_name, "refused", decision.effect.value)
             yield _refusal(tool_use, "Skein policy denied this remote tool.")
             return
         events = []
@@ -445,9 +434,7 @@ class GovernedMCPTool(AgentTool):
         except TimeoutError:
             status = "completion_unknown" if self.metadata.effect == "write" else "timed_out"
             record("failed", self.tool_name, status.replace("_", " "), actor=actor)
-            await asyncio.to_thread(
-                _audit_mcp, actor, self.tool_name, "completion_unknown", "deadline_exceeded"
-            )
+            await _audit_off_loop(actor, self.tool_name, "completion_unknown", "deadline_exceeded")
             _deadline_strike(self.server_id)
             yield _refusal(
                 tool_use,
@@ -461,9 +448,7 @@ class GovernedMCPTool(AgentTool):
                 "completion_unknown" if self.metadata.effect == "write" else "failed"
             )
             record("failed", self.tool_name, "output too large", actor=actor)
-            await asyncio.to_thread(
-                _audit_mcp, actor, self.tool_name, completion_status, "output_too_large"
-            )
+            await _audit_off_loop(actor, self.tool_name, completion_status, "output_too_large")
             yield _refusal(
                 tool_use,
                 _told("The remote tool returned more data than Skein accepts.", completion_status),
@@ -488,7 +473,7 @@ class GovernedMCPTool(AgentTool):
                     retry_after=int(_RETRY_BASE_SECONDS),
                 ) from exc
             record("failed", self.tool_name, "failed", actor=actor)
-            await asyncio.to_thread(_audit_mcp, actor, self.tool_name, "failed", "session_closed")
+            await _audit_off_loop(actor, self.tool_name, "failed", "session_closed")
             yield _refusal(
                 tool_use,
                 "The connection to the remote tool's server closed, so the call did not"
@@ -512,7 +497,7 @@ class GovernedMCPTool(AgentTool):
                 "completion_unknown" if self.metadata.effect == "write" else "failed"
             )
             record("failed", self.tool_name, completion_status, actor=actor)
-            await asyncio.to_thread(_audit_mcp, actor, self.tool_name, completion_status, code)
+            await _audit_off_loop(actor, self.tool_name, completion_status, code)
             log.warning(
                 "governed MCP tool failed (tool=%s error=%s)",
                 self.tool_name,
@@ -548,9 +533,7 @@ class GovernedMCPTool(AgentTool):
                 "completion_unknown" if self.metadata.effect == "write" else "failed"
             )
             record("failed", self.tool_name, completion_status, actor=actor)
-            await asyncio.to_thread(
-                _audit_mcp, actor, self.tool_name, completion_status, "remote_error"
-            )
+            await _audit_off_loop(actor, self.tool_name, completion_status, "remote_error")
             result["completionStatus"] = completion_status
             # No provider sends completionStatus to the model. It reads only
             # "Tool execution failed", which invites a retry of a write that
@@ -565,9 +548,7 @@ class GovernedMCPTool(AgentTool):
             completion_status = (
                 "completion_unknown" if self.metadata.effect == "write" else "failed"
             )
-            await asyncio.to_thread(
-                _audit_mcp, actor, self.tool_name, completion_status, "invalid_output"
-            )
+            await _audit_off_loop(actor, self.tool_name, completion_status, "invalid_output")
             yield _refusal(
                 tool_use,
                 _told(
@@ -578,7 +559,7 @@ class GovernedMCPTool(AgentTool):
             return
         if self.metadata.effect == "write":
             record("wrote", self.tool_name, "remote write completed", actor=actor)
-            await asyncio.to_thread(_audit_mcp, actor, self.tool_name, "completed")
+            await _audit_off_loop(actor, self.tool_name, "completed")
             if "notify-team" in decision.obligations and self.tier != PERSONAL:
                 # The notify level of the authority card, as in tools/_gate.py.
                 # A remote write leaves no row to source the notice to, so
@@ -1029,6 +1010,14 @@ def _metadata(server: dict, remote_tool) -> MCPToolMetadata | None:
         value["receipt"],
         value["provenance"],
     )
+
+
+async def _audit_off_loop(actor: str, tool: str, status: str, error_code: str = "") -> None:
+    from .. import db
+
+    # Not to_thread(): a stop takes a row that waits for a free worker out of
+    # the queue, and a remote write that ran then has no ledger row.
+    await db._transaction_io(copy_context(), _audit_mcp, actor, tool, status, error_code)
 
 
 def _audit_mcp(actor: str, tool: str, status: str, error_code: str = "") -> None:
