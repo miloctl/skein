@@ -102,7 +102,7 @@ def test_a_finding_about_a_meeting_series_is_judged_by_its_meetings(fresh_db):
 
     from test_policy_axis import CANARY, _app, _engagements
 
-    from app import db
+    from app import config, db
     from app.services import comments, insights, intervention, schedule, scope, work
 
     std, reg = _engagements("mallory")
@@ -133,6 +133,17 @@ def test_a_finding_about_a_meeting_series_is_judged_by_its_meetings(fresh_db):
             return [r["id"] for r in thread.json()[0]["refs"]]
 
     assert linked() == [found["Open sync"]]
+    path = Path(config.DATA_DIR) / "artifacts" / "series.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(words, encoding="utf-8")
+    report = db.execute(
+        "INSERT INTO artifacts (kind, title, path, created_by, created_at, engagement_id)"
+        " VALUES ('digest', 'Series', ?, 'mallory', ?, ?) RETURNING id",
+        (str(path), db.now(), std),
+    )
+    with TestClient(_app(), headers={"X-User": "mallory"}) as c:
+        body = c.get(f"/api/artifacts/{report}").json()
+    assert [t["id"] for t in body["threads"]] == [found["Open sync"]]
     queued = intervention.interventions(
         scope.Viewer("mallory", True),
         resource_filter=lambda _entity, _id, context: context.get("project_type") != "regulated",
@@ -147,6 +158,15 @@ def test_a_finding_about_a_meeting_series_is_judged_by_its_meetings(fresh_db):
         "UPDATE findings SET receipt = ? WHERE id = ?", (json.dumps(old), found["Open sync"])
     )
     assert linked() == []
+
+
+def test_every_target_has_a_destination_in_a_report():
+    """A kind that is missing there is never linked, and neither is a finding
+    that quotes a record of that kind. A proposal has its own filter."""
+    from app.routes.api import _ARTIFACT_THREAD_DESTINATIONS
+    from app.services import refs
+
+    assert set(_ARTIFACT_THREAD_DESTINATIONS) == set(refs.TARGETS) - {"proposal"}
 
 
 def test_every_target_has_a_page_in_the_frontend():
