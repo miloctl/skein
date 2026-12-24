@@ -5,8 +5,10 @@
 #
 # Example: every deployment adds its own rows. A model provider on the
 # cluster network, an internal MCP server, an OIDC issuer, and the
-# OTLP collector each need a `to` entry here or the feature fails closed and
-# /api/health reports it. Private ranges are excluded from the internet rule
+# OTLP collector each need a `to` entry here or the feature fails closed.
+# /api/health does not test these connections. For a blocked OIDC issuer, the
+# sign-in page says that the provider gave no usable answer, and the server log
+# has the reason. Private ranges are excluded from the internet rule
 # on purpose: a personal MCP server on the cluster network is registered by
 # adding its pod or CIDR below, not by widening the rule.
 apiVersion: networking.k8s.io/v1

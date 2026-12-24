@@ -378,6 +378,19 @@ ConfigMap), or mount the CA into the system trust store.
 `REQUESTS_CA_BUNDLE` does nothing here. If the cluster injects a proxy,
 put the IdP host in `NO_PROXY`.
 
+If the backend cannot read the discovery document, the sign-in page shows
+"OIDC discovery failed" with one of three causes. The pod log has the full
+reason, at most one time in 30 seconds:
+
+| The page says | Check |
+|---|---|
+| Skein does not trust the certificate | `SSL_CERT_FILE` and the mounted CA bundle |
+| the host name does not resolve | `SKEIN_OIDC_ISSUER`, the proxy settings, and the DNS rule in the egress policy |
+| the identity provider gave no usable answer | `SKEIN_OIDC_ISSUER`, the egress policy (an IdP on a private range needs its own row in `backend-egress.yaml`), and `NO_PROXY` |
+
+`/ready` stays green in all three cases. A provider outage must not take the
+backend out of the Route.
+
 ## Backups, the mirror, and restore
 
 The daily local recovery unit is `database-<date>-<backup-id>.dump`. It contains the
