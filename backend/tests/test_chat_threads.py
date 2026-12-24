@@ -974,3 +974,15 @@ def test_a_reader_who_left_loses_no_answer_and_holds_no_lock(client, monkeypatch
         assert '"type": "masthead"' in frame
     else:
         assert [row["content"] for row in saved] == ["hello", "the first half"]
+
+
+def test_a_chat_turn_asks_the_database_off_the_event_loop(client, monkeypatch):
+    import threading
+
+    from conftest import watch_loop_queries
+
+    seen = watch_loop_queries(monkeypatch, client.portal.call(threading.get_ident))
+    for message in ("hello", "/flock engineering assess this", "/delta"):
+        sent = client.post("/api/chat", json={"thread_id": "t-loop", "message": message})
+        assert '"type": "error"' not in sent.text
+    assert seen == set()

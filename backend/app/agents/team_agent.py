@@ -619,16 +619,11 @@ def _offloader_plugins(thread_id: str, allowed_tools, beh: dict) -> list:
         return []
     from strands.vended_plugins.context_offloader import ContextOffloader
 
-    result_tokens = config.OFFLOAD_RESULT_TOKENS
-    preview_tokens = config.OFFLOAD_PREVIEW_TOKENS
-    if preview_tokens >= result_tokens:
-        # the plugin refuses this pair, and a bad env value must not stop chat
-        result_tokens, preview_tokens = 2500, 1000
     return [
         ContextOffloader(
             storage=session_store.DbOffloadStorage(thread_id),
-            max_result_tokens=result_tokens,
-            preview_tokens=preview_tokens,
+            max_result_tokens=config.OFFLOAD_RESULT_TOKENS,
+            preview_tokens=config.OFFLOAD_PREVIEW_TOKENS,
             evict_after_cycles=None,
         )
     ]
@@ -1120,7 +1115,7 @@ def build_agent(
             # Charged per call, because the model decides how many there are.
             # RETURNED, never raised: a raise ends a turn that has already
             # spent tokens.
-            ratelimit.check("chat", requester_identity() or user)
+            await run_in_threadpool(ratelimit.check, "chat", requester_identity() or user)
         except ValueError as exc:
             # ValueError only: a wider catch puts the text of any future
             # exception in front of the model
@@ -1238,6 +1233,7 @@ def build_agent(
                             extensions=extensions,
                             policy_subject=current_policy_subject(),
                         )
+                    left = await run_in_threadpool(member_deadline)
                     # isolate() BEFORE the task, because create_task copies the
                     # context. The specialist then records into this box, and
                     # its drains cannot take another agent's receipt. The
@@ -1247,7 +1243,6 @@ def build_agent(
                     # Only the time spent WAITING counts. The time at a yield
                     # belongs to the reader, and a slow client would cut off a
                     # healthy answer.
-                    left = member_deadline()
                     while True:
                         if left <= 0:
                             failure = f"{slug} did not answer before the deadline"

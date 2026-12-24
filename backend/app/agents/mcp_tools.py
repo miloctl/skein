@@ -323,6 +323,8 @@ class GovernedMCPTool(AgentTool):
                 and decision.effect != PolicyEffect.DENY
                 and (
                     self.metadata.effect == "write"
+                    # A wait for a connection on the event loop stops every
+                    # open chat stream.
                     or not await asyncio.to_thread(
                         _first_use_approved, self.server_id, self.tool_name, self.metadata.version
                     )

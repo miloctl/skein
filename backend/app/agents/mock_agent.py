@@ -61,7 +61,7 @@ class MockAgent:
 
         yield {"current_tool_use": {"toolUseId": "mock-capture", "name": "capture"}}
         try:
-            ratelimit.check("capture", self.user)
+            await run_in_threadpool(ratelimit.check, "capture", self.user)
             # The gate decides on the agent, and the content is the person's
             # own words. Attributed to the agent, "q: @mira ..." reaches Mira
             # as a question the agent asked.
