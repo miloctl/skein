@@ -37,6 +37,14 @@ def test_a_bad_zone_degrades_to_utc_and_says_so(monkeypatch):
     assert "Mars/Olympus_Mons" not in cfg.TZ_ERROR
 
 
+def test_a_zone_that_stops_at_the_region_degrades_too(monkeypatch):
+    """tzdata has a directory of that name, for America/Argentina/Buenos_Aires,
+    and reading it raises IsADirectoryError and not a zone error."""
+    cfg = _reload(monkeypatch, "America/Argentina")
+    assert cfg.TZ_NAME == "UTC"
+    assert "spelling" in cfg.TZ_ERROR
+
+
 def test_now_stays_utc_whatever_the_zone(monkeypatch):
     """Storage contract: every stored timestamp is UTC ISO-8601, so a zone
     change never makes yesterday's rows unreadable."""

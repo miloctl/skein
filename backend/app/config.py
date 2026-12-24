@@ -475,7 +475,10 @@ try:
 except ValueError:
     MAX_TOKENS = 4096
     MAX_TOKENS_SOURCE = "fallback"
-    MODEL_PROVIDER_ERROR = "SKEIN_MAX_TOKENS is not an integer - falling back to 4096"
+    MODEL_PROVIDER_ERROR = (
+        "SKEIN_MAX_TOKENS is not a whole number. Correct it, or remove the variable."
+        " Until then, no model runs."
+    )
 
 if MODEL_PROVIDER not in PROVIDERS:
     MODEL_PROVIDER_ERROR = (
@@ -1031,6 +1034,21 @@ EMBED_MODEL = os.getenv("SKEIN_EMBED_MODEL", "")
 EMBED_API_KEY = os.getenv("SKEIN_EMBED_API_KEY", "")
 _embed_base = os.getenv("SKEIN_EMBED_BASE_URL", "")
 
+# Cosine floor a semantic hit must clear. Without one, semantic_search returns
+# the top N vectors by similarity NO MATTER how dissimilar they are, so a
+# nonsense query comes back with a full page of unrelated rows and the "nothing
+# matches those words" answer becomes unreachable - measured on a 35-record
+# corpus, `zzzznotarealterm` scored 0.49 against records it shares no word with.
+#
+# The right value is per model, because each embedding space has its own noise
+# floor: nomic-embed-text puts unrelated text near 0.5 and real matches near
+# 0.65, while text-embedding-3-small runs much lower on both. To retune, embed
+# a deliberate nonsense query, read the top score, and set this above it.
+try:
+    EMBED_MIN_SCORE = float(os.getenv("SKEIN_EMBED_MIN_SCORE", "").strip() or 0.5)
+except ValueError:
+    EMBED_MIN_SCORE = math.nan  # refused by the range check below
+
 EMBEDDINGS_ERROR = ""
 EMBED_BASE_URL = ""
 if EMBEDDINGS_ENABLED:
@@ -1063,6 +1081,11 @@ if EMBEDDINGS_ENABLED:
                 " (or SKEIN_EMBED_API_KEY) - semantic search is off. Keyless option:"
                 " SKEIN_EMBED_PROVIDER=ollama with a pulled embedding model."
             )
+        elif not -1 <= EMBED_MIN_SCORE <= 1:
+            EMBEDDINGS_ERROR = (
+                "SKEIN_EMBED_MIN_SCORE is not a number from -1 to 1. Correct it, or remove"
+                " the variable. Until then, semantic search is off."
+            )
         if not EMBEDDINGS_ERROR:
             if EMBED_PROVIDER == "ollama":
                 EMBED_BASE_URL = OLLAMA_HOST.rstrip("/") + "/v1"
@@ -1071,18 +1094,6 @@ if EMBEDDINGS_ENABLED:
 
 # Ready = enabled and correctly configured. The single gate search.py reads.
 EMBED_READY = EMBEDDINGS_ENABLED and not EMBEDDINGS_ERROR
-
-# Cosine floor a semantic hit must clear. Without one, semantic_search returns
-# the top N vectors by similarity NO MATTER how dissimilar they are, so a
-# nonsense query comes back with a full page of unrelated rows and the "nothing
-# matches those words" answer becomes unreachable - measured on a 35-record
-# corpus, `zzzznotarealterm` scored 0.49 against records it shares no word with.
-#
-# The right value is per model, because each embedding space has its own noise
-# floor: nomic-embed-text puts unrelated text near 0.5 and real matches near
-# 0.65, while text-embedding-3-small runs much lower on both. To retune, embed
-# a deliberate nonsense query, read the top score, and set this above it.
-EMBED_MIN_SCORE = float(os.getenv("SKEIN_EMBED_MIN_SCORE", "0.5") or 0.5)
 
 
 def embed_key() -> str:
@@ -1283,7 +1294,7 @@ except ValueError:
         " daylight time. Skein uses UTC until you correct the value."
     )
     TZ_NAME, TZ = "UTC", UTC
-except (ZoneInfoNotFoundError, KeyError):
+except (ZoneInfoNotFoundError, KeyError, OSError):
     # Two different faults reach here and an operator fixes them differently:
     # a name with no zone data (a typo), and a HOST with no zone data at all
     # (a slim image missing the tzdata package, where every name fails). Say

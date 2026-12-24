@@ -463,7 +463,10 @@ def test_bad_max_tokens_does_not_break_import(monkeypatch, restore_config, bad):
     cfg = _reload_config(monkeypatch, SKEIN_MODEL_PROVIDER="anthropic", SKEIN_MAX_TOKENS=bad)
     assert cfg.MAX_TOKENS == 4096
     if bad.strip():
+        # the fault stops the provider, so it must not say that a default runs
+        assert cfg.EFFECTIVE_PROVIDER == "mock"
         assert "SKEIN_MAX_TOKENS" in cfg.MODEL_PROVIDER_ERROR
+        assert "falling back" not in cfg.MODEL_PROVIDER_ERROR
 
 
 @pytest.mark.parametrize("provider", ["ollama", "bedrock"])
