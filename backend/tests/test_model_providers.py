@@ -463,7 +463,10 @@ def test_bad_max_tokens_does_not_break_import(monkeypatch, restore_config, bad):
     cfg = _reload_config(monkeypatch, SKEIN_MODEL_PROVIDER="anthropic", SKEIN_MAX_TOKENS=bad)
     assert cfg.MAX_TOKENS == 4096
     if bad.strip():
+        # the fault stops the provider, so it must not say that a default runs
+        assert cfg.EFFECTIVE_PROVIDER == "mock"
         assert "SKEIN_MAX_TOKENS" in cfg.MODEL_PROVIDER_ERROR
+        assert "falling back" not in cfg.MODEL_PROVIDER_ERROR
 
 
 @pytest.mark.parametrize("provider", ["ollama", "bedrock"])
@@ -645,6 +648,14 @@ def test_a_level_merges_over_the_entry_params(monkeypatch):
     wire = _request(team_agent._model(reasoning="high"))
     assert wire["thinking"] == {"type": "enabled", "budget_tokens": 4000}
     assert wire["max_tokens"] == 8000
+
+
+def test_a_level_replaces_the_thinking_object_whole():
+    """An adaptive level that inherits a budget_tokens is refused by the
+    models that take adaptive thinking."""
+    entry = {"thinking": {"type": "enabled", "budget_tokens": 4000}}
+    level = {"thinking": {"type": "adaptive"}}
+    assert config.merge_level(entry, level) == level
 
 
 def test_a_level_merges_into_a_transport_envelope_instead_of_replacing_it(monkeypatch):

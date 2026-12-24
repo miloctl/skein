@@ -55,11 +55,11 @@ def test_component_variables_compose_a_quoted_conninfo(monkeypatch):
     monkeypatch.setenv("SKEIN_DB_HOST", "db.example")
     monkeypatch.setenv("SKEIN_DB_PORT", "5433")
     monkeypatch.setenv("SKEIN_DB_USER", "app")
-    monkeypatch.setenv("SKEIN_DB_PASSWORD", "p@ss:w/o%r?d#!")
+    monkeypatch.setenv("SKEIN_DB_PASSWORD", "p@ss:w/o%r?d#! '\\ x")
     monkeypatch.setenv("SKEIN_DB_NAME", "skein")
     info = conninfo_to_dict(config._database_url())
     assert info["host"] == "db.example"
-    assert info["password"] == "p@ss:w/o%r?d#!"
+    assert info["password"] == "p@ss:w/o%r?d#! '\\ x"
     assert info["dbname"] == "skein"
     # a whole URL wins over the components, and neither set means fail closed
     monkeypatch.setenv("SKEIN_DATABASE_URL", "postgresql://x@y/z")
@@ -275,8 +275,77 @@ def test_a_deeply_nested_file_degrades_instead_of_breaking_import(monkeypatch, t
     assert str(path) not in cfg.MODEL_PROVIDER_ERROR
 
 
-def test_a_negative_oidc_leeway_takes_the_default_not_zero(monkeypatch):
+@pytest.mark.parametrize("bad", ["-5", "30s"])
+def test_a_bad_oidc_leeway_takes_the_default_not_zero(monkeypatch, bad):
     """Zero tolerance refuses every fresh token from an IdP whose clock runs
     one second ahead (config.py says why), so a typo must not reach it."""
-    monkeypatch.setenv("SKEIN_OIDC_LEEWAY", "-5")
+    monkeypatch.setenv("SKEIN_OIDC_LEEWAY", bad)
     assert importlib.reload(config).OIDC_LEEWAY == 30
+
+
+@pytest.mark.parametrize(("value", "hops"), [("1", 1), ("-1", 0), ("1.5", 0), ("", 0)])
+def test_a_bad_proxy_count_trusts_no_proxy(monkeypatch, value, hops):
+    """Each hop too many lets a caller choose the address that their rate
+    limit is counted on."""
+    monkeypatch.setenv("SKEIN_TRUST_PROXY_HOPS", value)
+    assert hops == importlib.reload(config).TRUST_PROXY_HOPS
+
+
+@pytest.mark.parametrize(("value", "sizes"), [("1", (2, 2)), ("many", (8, 16)), ("32", (32, 32))])
+def test_a_thread_pool_has_two_threads_or_more(monkeypatch, value, sizes):
+    """With one thread, a tool that waits on the pool never ends."""
+    monkeypatch.setenv("SKEIN_THREAD_POOL", value)
+    monkeypatch.setenv("SKEIN_TOOL_THREADS", value)
+    cfg = importlib.reload(config)
+    assert sizes == (cfg.THREAD_POOL, cfg.TOOL_THREADS)
+
+
+@pytest.mark.parametrize(
+    ("value", "on"), [("", True), ("true", True), ("no", True), ("0", False), (" 0 ", False)]
+)
+def test_only_a_zero_turns_the_review_gate_off(monkeypatch, value, on):
+    monkeypatch.setenv("SKEIN_AGENT_REVIEW", value)
+    assert importlib.reload(config).AGENT_REVIEW is on
+
+
+def test_an_unknown_groups_source_refuses_every_request(monkeypatch):
+    """Read as "token", it drops every group, and with them the admins."""
+    for name, value in {
+        "SKEIN_AUTH_MODE": "oidc",
+        "SKEIN_OIDC_ISSUER": "https://idp.example",
+        "SKEIN_OIDC_AUDIENCE": "skein",
+        "SKEIN_OIDC_GROUPS_SOURCE": "user-info",
+    }.items():
+        monkeypatch.setenv(name, value)
+    assert "SKEIN_OIDC_GROUPS_SOURCE" in importlib.reload(config).AUTH_ERROR
+    monkeypatch.setenv("SKEIN_OIDC_GROUPS_SOURCE", "userinfo")
+    assert importlib.reload(config).AUTH_ERROR == ""
+
+
+def test_an_unattended_turn_always_has_a_limit(monkeypatch):
+    """0 as the wall clock gives up on every turn, and with no wake limit one
+    loop of delegations makes an unlimited bill."""
+    monkeypatch.setenv("SKEIN_AGENT_RUN_SECONDS", "0")
+    monkeypatch.setenv("SKEIN_AGENT_WAKES_PER_DAY", "")
+    cfg = importlib.reload(config)
+    assert cfg.AGENT_RUN_SECONDS == 300
+    assert cfg.AGENT_WAKES_PER_DAY > 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "SKEIN_AGENT_DAILY_TOKENS",
+        "SKEIN_AGENT_RUN_SECONDS",
+        "SKEIN_AGENT_RUN_TURNS",
+        "SKEIN_AGENT_RUN_TOKENS",
+        "SKEIN_OFFLOAD_RESULT_TOKENS",
+        "SKEIN_OFFLOAD_PREVIEW_TOKENS",
+        "SKEIN_AGENT_WAKES_PER_DAY",
+    ],
+)
+def test_a_bad_agent_limit_is_reported(monkeypatch, name):
+    """The default of the daily token limit is no limit, so a typo there
+    removes the limit that the operator set."""
+    monkeypatch.setenv(name, "5O000")
+    assert name in importlib.reload(config).CONTEXT_STRATEGY_ERROR

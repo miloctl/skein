@@ -22,6 +22,7 @@ def _reload_config(monkeypatch, **env):
         "SKEIN_EMBED_MODEL",
         "SKEIN_EMBED_BASE_URL",
         "SKEIN_EMBED_API_KEY",
+        "SKEIN_EMBED_MIN_SCORE",
         "SKEIN_OLLAMA_HOST",
         "OPENAI_API_KEY",
         "OLLAMA_API_KEY",
@@ -43,6 +44,21 @@ def test_off_by_default(monkeypatch, restore_config):
     cfg = _reload_config(monkeypatch)
     assert cfg.EMBED_READY is False
     assert cfg.EMBEDDINGS_ERROR == ""
+
+
+@pytest.mark.parametrize("bad", ["0,6", "nan", "inf", "65"])
+def test_a_bad_similarity_floor_is_reported_and_never_stops_the_server(
+    monkeypatch, restore_config, bad
+):
+    """nan compares false with every score, so it removes the floor. 65 hides
+    every result."""
+    assert _reload_config(monkeypatch, SKEIN_EMBED_MIN_SCORE=bad).EMBEDDINGS_ERROR == ""
+    local = {"SKEIN_EMBED_PROVIDER": "ollama", "SKEIN_EMBED_MODEL": "nomic-embed-text"}
+    cfg = _reload_config(monkeypatch, SKEIN_EMBEDDINGS="1", SKEIN_EMBED_MIN_SCORE=bad, **local)
+    assert "SKEIN_EMBED_MIN_SCORE" in cfg.EMBEDDINGS_ERROR
+    assert cfg.EMBED_READY is False
+    cfg = _reload_config(monkeypatch, SKEIN_EMBEDDINGS="1", SKEIN_EMBED_MIN_SCORE="0.6", **local)
+    assert (cfg.EMBED_READY, cfg.EMBED_MIN_SCORE) == (True, 0.6)
 
 
 def test_openai_without_key_reports_and_disables(monkeypatch, restore_config):

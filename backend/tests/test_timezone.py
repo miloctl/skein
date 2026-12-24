@@ -37,6 +37,14 @@ def test_a_bad_zone_degrades_to_utc_and_says_so(monkeypatch):
     assert "Mars/Olympus_Mons" not in cfg.TZ_ERROR
 
 
+def test_a_zone_that_stops_at_the_region_degrades_too(monkeypatch):
+    """tzdata has a directory of that name, for America/Argentina/Buenos_Aires,
+    and reading it raises IsADirectoryError and not a zone error."""
+    cfg = _reload(monkeypatch, "America/Argentina")
+    assert cfg.TZ_NAME == "UTC"
+    assert "spelling" in cfg.TZ_ERROR
+
+
 def test_now_stays_utc_whatever_the_zone(monkeypatch):
     """Storage contract: every stored timestamp is UTC ISO-8601, so a zone
     change never makes yesterday's rows unreadable."""
@@ -113,6 +121,7 @@ def test_a_fixed_offset_zone_name_is_refused(monkeypatch):
         cfg = _reload(monkeypatch, name)
         assert cfg.TZ_NAME == "UTC", f"{name} was accepted"
         assert "fixed offset" in cfg.TZ_ERROR
+        assert name == cfg.TZ_REJECTED  # for the boot log
 
 
 def test_utc_needs_no_zone_database(monkeypatch):
@@ -124,6 +133,22 @@ def test_utc_needs_no_zone_database(monkeypatch):
     cfg = _reload(monkeypatch, "")
     assert cfg.TZ.utcoffset(datetime(2026, 1, 1)) == timedelta(0)
     assert cfg.TZ is UTC or str(cfg.TZ) == "UTC"
+
+
+def test_a_host_with_no_zone_database_runs_in_utc_and_names_the_package(monkeypatch):
+    """A slim image has no zone data. Every name fails there, "UTC" too, so
+    the fix is not the spelling."""
+    import zoneinfo
+
+    def missing(name):
+        raise zoneinfo.ZoneInfoNotFoundError(name)
+
+    monkeypatch.setattr(zoneinfo, "ZoneInfo", missing)
+    cfg = _reload(monkeypatch, "America/New_York")
+    assert cfg.TZ is UTC
+    assert "tzdata package" in cfg.TZ_ERROR
+    cfg = _reload(monkeypatch, "EST")
+    assert cfg.TZ is UTC
 
 
 def test_a_day_that_starts_without_a_midnight(monkeypatch):
