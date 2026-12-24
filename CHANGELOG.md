@@ -45,6 +45,11 @@ keeps its existing `minimum_core` and needs no change.
 - If Skein cannot read the discovery document of the identity provider, the sign-in page now names one of three causes: the certificate, the host name, or no usable answer. Each names the setting to check, and the server log has the full reason. Before, each cause gave "OIDC discovery failed (URLError). Check SKEIN_OIDC_ISSUER", and the log had nothing.
 - The Operations card in Settings shows the version of the backend and of the frontend. Before, no page showed a version.
 - The digest line about several stale jobs, the message of a flock with no answer, and the messages about a bad model menu or provider now send you to `/api/health`. Before, they named `/health`, which does not have that information.
+- Pages answer faster when many people have a chat open. The identity checks of one read request now share one read of the roster. Before, each check read it again, up to nine times. A deactivated person is still refused on the next request.
+- An open private shared chat now asks only for the newest run of each agent. Before, it received up to 1,000 runs every 2 seconds. `GET /api/shared-chats/{id}/agent-runs` without `after` now returns only those runs. With `after` it is unchanged.
+- The list of private shared chats refreshes every 30 seconds, when you come back to the tab, and after an action in a chat. Before, it refreshed every 5 seconds. A new invitation, or a message in a room that is not open, can take up to 30 seconds to show.
+- Engagement health, the engagement page, the "Needs a call" queue and the context pack read only the tasks of open engagements. Before, they read every task, and the engagement page did it twice. The answers are the same.
+- With embeddings on, a search holds 200 vectors in memory at a time. Before, it loaded all of them, and a large workspace could pass the memory limit of the pod. The results are the same, and a search is not faster.
 
 ### Operations
 
