@@ -7,6 +7,8 @@ import { api, ApiError, loadError } from "@/lib/api";
 import { timeAgo } from "@/lib/time";
 
 type Health = {
+  // absent from an older backend
+  version?: string;
   auth_error: string;
   auth_warnings: string[];
   provider_error: string;
@@ -66,6 +68,8 @@ function isHealth(value: unknown): value is Health {
         (body[field] as unknown[]).every((item) => typeof item === "string"),
     )
   )
+    return false;
+  if (body.version !== undefined && typeof body.version !== "string")
     return false;
   if (!Array.isArray(body.jobs)) return false;
   const jobs = body.jobs as Record<string, unknown>[];
@@ -289,6 +293,10 @@ export function OperationsCard({
           </p>
         </>
       )}
+      <p className="mt-3 text-xs text-ink-3">
+        {h ? `Backend version: ${h.version ?? "not reported"}. ` : ""}
+        {`Frontend version: ${process.env.NEXT_PUBLIC_SKEIN_VERSION}.`}
+      </p>
     </Section>
   );
 }

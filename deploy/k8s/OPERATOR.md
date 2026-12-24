@@ -123,7 +123,11 @@ what any agent is allowed to do.
 6. Commit and sync. The backend pod stops, restarts on the new version, and
    applies database migrations. The service is down for one pod restart. The pod
    log names each migration that was applied.
-7. Check `/api/health`, then resume ArgoCD auto-sync.
+7. Check `/api/health`. `version` must be the Skein release that you installed.
+   An older number means that the backend digest in step 4 is still the old one.
+   Settings → "Operations (team)" shows the same number beside the version of
+   the frontend. Both must be that release. The pod log starts with the version
+   too. Then resume ArgoCD auto-sync.
 
 Do not roll back through ArgoCD after a sync has completed. Migrations
 only move forward. If a release is faulty, the maintainer ships the next
@@ -219,6 +223,8 @@ the cluster. Take a JSON export if needed. Then delete the ArgoCD Application
 and the namespace.
 
 ## Contact the maintainer
+
+Give the two versions from Settings → "Operations (team)" with each report.
 
 - `activity_chain.unverified` is negative, or the Insights page
   (`/insights`, where the daily 06:50 findings surface) reports a ledger

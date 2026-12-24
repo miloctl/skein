@@ -289,6 +289,7 @@ def install_access_log_filter() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     install_access_log_filter()
+    log.info("Skein %s starts", SKEIN_CORE_VERSION)
     settings: AppSettings = app.state.skein_settings
     registry: ExtensionRegistry = app.state.skein_registry
     specs = _job_specs(registry, settings)
@@ -1032,6 +1033,9 @@ def health(specs: Sequence[JobSpec] = JOBS, settings: AppSettings | None = None)
     strategy_override = context_strategy_override()
     return {
         "ok": True,
+        # Never on the open /health or /ready: the version tells an anonymous
+        # caller which known faults to try.
+        "version": SKEIN_CORE_VERSION,
         "auth_mode": _public_auth_mode(selected),
         "auth_error": selected.auth_error,
         # here too, because nobody opens the startup log again

@@ -692,7 +692,7 @@ both-set fault for the three model settings.
 readiness target. It returns 503 when authentication configuration is invalid or the bounded database check fails.
 Liveness does not depend on database availability. Both probes carry
 only `ok`, `auth_mode`, and `auth_error`. `/api/health` is the diagnosis
-surface behind identity. It carries provider, timezone and overlay errors,
+surface behind identity. It carries the running version, provider, timezone and overlay errors,
 per-job last-success with stale flags, database warnings, and activity-chain
 state. `/health` and `/api/health` return 200 when the process and database are
 up, including mock degradation. Alert on their error fields. Logs go to stdout

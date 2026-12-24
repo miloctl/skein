@@ -2,12 +2,17 @@ import path from "node:path";
 
 import type { NextConfig } from "next";
 
+import { version } from "./package.json";
+
 const packagedBuild = Boolean(process.env.SKEIN_FRONTEND_WORKSPACE_ROOT);
 const workspaceRoot = packagedBuild
   ? path.resolve(process.env.SKEIN_FRONTEND_WORKSPACE_ROOT || ".")
   : __dirname;
 
 const nextConfig: NextConfig = {
+  // The Operations card shows it. An import of package.json in a component can
+  // put the whole dependency list in a chunk that anyone can fetch.
+  env: { NEXT_PUBLIC_SKEIN_VERSION: version },
   // Next infers the workspace root by walking UP for a lockfile, so ANY stray
   // package-lock.json in a parent directory silently becomes the root. The
   // packaged build widens this only to the workplace root, where its one lock
