@@ -248,8 +248,12 @@ def interventions(
     viewer: scope.Viewer = scope.NOBODY,
     limit: int = 12,
     resource_filter: Callable[[str, int, dict[str, str]], bool] | None = None,
+    health: list[dict] | None = None,
 ) -> list[dict]:
     """The manager's queue, most consequential first.
+
+    `health` is engagement_health() for the same viewer and filter, when the
+    caller has it. That is the slowest read here.
 
     Viewer-scoped: this composes rows that carry tiers, and a queue assembled
     from rows the caller cannot open would leak both the row and the fact that
@@ -267,7 +271,9 @@ def interventions(
     today = db.today().isoformat()
 
     # 1. Engagement health.
-    for eng in engagement_health(viewer, resource_filter=resource_filter):
+    if health is None:
+        health = engagement_health(viewer, resource_filter=resource_filter)
+    for eng in health:
         if eng["health"] == "green":
             continue
         red = eng["health"] == "red"

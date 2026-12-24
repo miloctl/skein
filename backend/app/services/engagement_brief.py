@@ -61,14 +61,8 @@ def brief(
 
     # The pass that every other surface reads, so there is one definition of
     # red.
-    health = next(
-        (
-            h
-            for h in engagement_health(viewer, resource_filter=resource_filter)
-            if h["id"] == engagement_id
-        ),
-        None,
-    )
+    portfolio_health = engagement_health(viewer, resource_filter=resource_filter)
+    health = next((h for h in portfolio_health if h["id"] == engagement_id), None)
     moved = next(
         (m for m in health_changes([health] if health else []) if m["id"] == engagement_id),
         None,
@@ -196,7 +190,12 @@ def brief(
         # The portfolio queue's own rows, narrowed to this engagement, so the
         # two pages cannot recommend different things.
         "next_actions": _mine(
-            interventions(viewer, limit=QUEUE_SCAN, resource_filter=resource_filter),
+            interventions(
+                viewer,
+                limit=QUEUE_SCAN,
+                resource_filter=resource_filter,
+                health=portfolio_health,
+            ),
             engagement_id,
             {
                 "engagement": {engagement_id},

@@ -243,6 +243,44 @@ def test_health_red_on_two_overdue_with_stale_and_silence_receipts(client, fresh
     assert "no task activity since" in receipts
 
 
+def test_health_reads_only_the_tasks_of_open_engagements(fresh_db, monkeypatch):
+    """Finished engagements keep their tasks for good, so a read of every task
+    costs more each month. A task counts by its own link or by its milestone."""
+    from app.services import engagements, portfolio, work
+
+    open_id = engagements.create_engagement("Atlas")["id"]
+    closed_id = engagements.create_engagement("Archive")["id"]
+    milestone = work.create_milestone("Cutover", project="Atlas")["id"]
+    expected = []
+    for title, link in (
+        ("own link", {"engagement_id": open_id}),
+        ("by milestone", {"milestone_id": milestone}),
+        ("finished engagement", {"engagement_id": closed_id}),
+        ("no engagement", {}),
+    ):
+        blocking = work.create_task(f"before {title}", **link)["id"]
+        task = work.create_task(title, **link)["id"]
+        work.update_task(task, waiting_on=f"task:{blocking}")
+        expected.append(f"task #{task} '{title}' waiting on task #{blocking}")
+    engagements.update_engagement(closed_id, status="closed", conclusion="achieved")
+    by_milestone = fresh_db.query_row("SELECT * FROM tasks WHERE title = 'by milestone'")
+    assert (by_milestone["engagement_id"], by_milestone["milestone_id"]) == (None, milestone)
+
+    read = []
+    real = fresh_db.query
+
+    def query(sql, params=()):
+        rows = real(sql, params)
+        if "FROM tasks t LEFT JOIN milestones m" in sql:
+            read.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(fresh_db, "query", query)
+    [atlas] = portfolio.engagement_health()
+    assert atlas["receipts"] == expected[:2]
+    assert read == [4]
+
+
 def test_wait_satisfied_queries_cover_every_waiting_on_type():
     from app.services import portfolio, work
 
