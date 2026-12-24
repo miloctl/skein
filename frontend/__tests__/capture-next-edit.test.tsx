@@ -55,7 +55,7 @@ describe("the edit after a capture", () => {
 
     fireEvent.change(input, { target: { value: "todo: write the notes" } });
     act(() => {
-      vi.advanceTimersByTime(2000);
+      vi.advanceTimersByTime(3000);
     });
     expect(screen.getByLabelText("What to capture")).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });

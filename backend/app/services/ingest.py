@@ -53,7 +53,13 @@ def _payload(kind: str, body: str, actor: str) -> dict:
             "direction": "received",
         }
     if kind == "task":
-        return {"title": body[:120], "description": body if len(body) > 120 else ""}
+        due, rest = split_by_date(body)
+        body = rest or body
+        return {
+            "title": body[:120],
+            "description": body if len(body) > 120 else "",
+            "due_date": due,
+        }
     if kind == "request":
         return {"title": body[:120], "detail": body, "requester": actor}
     return {"topic": body[:60], "content": body, "author": actor}

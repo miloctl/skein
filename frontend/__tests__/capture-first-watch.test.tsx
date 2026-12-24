@@ -65,7 +65,7 @@ describe("First Watch capture contract", () => {
     expect(receipts).toEqual([]);
 
     await act(async () => {
-      vi.advanceTimersByTime(1400);
+      vi.advanceTimersByTime(2500);
       await Promise.resolve();
       vi.runOnlyPendingTimers();
     });

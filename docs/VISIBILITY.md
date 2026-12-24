@@ -519,7 +519,10 @@ the same reason. The author widens a row later with "share with the team"
 void task stays out), and its child rows keep their own tier. A share is
 refused while a linked parent is narrower, because every reader would still
 hide the row. A capture that assigns a question to a teammate goes to the
-roster when no tier is sent, because that question cannot be private.
+roster when no tier is sent, because that question cannot be private. In
+the capture palette, a question or a request at "only you" says that nobody
+else can act on it. One press makes that one record visible to the roster.
+Nothing widens without the press, and the remembered choice does not change.
 Nothing here narrows a row.
 
 **A merge that carries private data takes both accounts.** An administrator's

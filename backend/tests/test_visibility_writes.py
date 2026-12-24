@@ -575,9 +575,9 @@ def test_no_egress_surface_carries_a_scoped_row(client, fresh_db):
 
 
 def test_quick_capture_scopes_every_kind_it_routes_to(fresh_db):
-    """capture() has eight branches that hand-mirror plan()'s payloads. A
-    tier added to one and not the rest applies to some captured kinds and
-    silently not to others - the picker would look like it worked."""
+    """capture() routes to eight services. A tier that one of them drops
+    applies to some captured kinds and silently not to others - the picker
+    would look like it worked."""
     from app.services import capture
 
     users.ensure_user("ava")
