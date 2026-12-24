@@ -1,7 +1,6 @@
 import logging
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from functools import partial
 from inspect import isawaitable, signature
 from typing import Any, cast
@@ -34,7 +33,7 @@ from .identity_names import (
 from .public.errors import PublicError
 from .services import handoff, uploads
 from .services.activity import chain_health
-from .services.jobs import JOBS, JobSpec, job_health, run_job
+from .services.jobs import JOBS, JobSpec, fire_key, job_health, run_job
 from .services.personas import unlisted_model_warnings
 from .services.settings import context_strategy_override, model_pick_state
 from .telemetry import setup_telemetry
@@ -84,12 +83,16 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
                     else "POLICY_DENIED"
                 ),
             }
-        seconds = max(int(contribution.period_hours * 3600), 60)
-        run_id = f"{contribution.name}:{int(datetime.now(UTC).timestamp()) // seconds}"
-        if not contribution.name.startswith("skein.core.") and not db.claim_job(
-            f"extension:{contribution.name}", run_id
-        ):
-            return {"skipped": "this job run is already claimed", "run_id": run_id}
+        # The firing that run_job claimed. A handler uses run_id as its
+        # idempotency key, so two firings must not share one.
+        timing = JobSpec(
+            contribution.name,
+            partial(invoke, contribution),
+            dict(contribution.trigger),
+            contribution.period_hours,
+            timezone=settings.timezone,
+        )
+        run_id = f"{contribution.name}:{fire_key(timing)}"
         from .public.work import _bind_execution_context
 
         if contribution.name == "skein.core.authority-review":
@@ -227,17 +230,6 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
     event_context = EventExecutionContext(policy, work_items, registry.service_subject)
 
     def dispatch_extension_events() -> dict[str, Any]:
-        # One dispatcher per minute WINDOW, not true single-flight: a batch
-        # that outlives its minute can still overlap the next window's
-        # winner, which the at-least-once contract (handlers key on
-        # event_id) is what survives. The claim removes the common two-worker
-        # same-minute duplication; a per-delivery lease would close the rest.
-        # status "noop" on the lost claim: run_job records nothing for it, so
-        # the loser's every-minute skip cannot keep last-success fresh while
-        # the winner fails.
-        window = f"events:{int(datetime.now(UTC).timestamp()) // 60}"
-        if not db.claim_job("extension-events", window):
-            return {"skipped": "this dispatch window is already claimed", "status": "noop"}
         counts = dict(dispatch_events(registry.events, event_context))
         if counts.get("failed") or counts.get("dead"):
             # `partial` is what run_job records as an error - without it, dead

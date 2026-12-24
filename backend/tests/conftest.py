@@ -539,11 +539,10 @@ def set_app_state():
 @pytest.fixture
 def pin_now(monkeypatch):
     """Freeze `datetime.now` inside one module that reads the clock directly
-    rather than through db.now(): services/jobs.py keys a firing on
-    `timestamp // period`, main.py claims the extension job and
-    event-dispatch windows the same way, and services/erasure.py::_due_before
-    starts the UTC day. pinned_clock does not reach them. Returns the instant,
-    so the test derives its own stamps from it."""
+    rather than through db.now(): services/jobs.py keys a firing on it, and
+    services/erasure.py::_due_before starts the UTC day. pinned_clock does not
+    reach them. Returns the instant, so the test derives its own stamps from
+    it."""
 
     def pin(module, at=None):
         at = at or datetime.now(UTC)

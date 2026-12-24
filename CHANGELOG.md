@@ -18,12 +18,15 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Contracts
 
+- `JobExecutionContext.run_id` is now different for each scheduled run of a cron job. Before, it was the number of the UTC time window, so two runs could have the same value (see Behavior). It is an idempotency key: use it as it is, and do not parse it. Extension API 1.0.0 is unchanged.
+
 ### Behavior
 
 - A comment, a meeting agenda or a report that names a finding (`finding #12`) no longer shows the finding's text to a reader when a workplace rule denies the promise, question, task or engagement that the text quotes. Before, the link carried the text, and only the finding was checked. The reference stays in the comment as plain text. Without workplace rules, nothing changes.
 - The reply of a flock, a slash command or a refused message in chat now tells a proxy to pass it on as it arrives, as the reply of a normal message already did. Before, an nginx proxy with its default settings held it back until the last member had answered. An OpenShift route was not affected.
 - A bad value in `SKEIN_EMBED_MIN_SCORE`, or a `SKEIN_TZ` that stops at a region such as `America/Argentina`, no longer stops the server from starting. A bad score turns semantic search off and a bad zone gives UTC, and `/api/health` reports each one. Before, `nan` as the score also removed the limit in silence.
 - A bad value in an agent limit is now reported on `/api/health` and the Agents page: `SKEIN_AGENT_DAILY_TOKENS`, `SKEIN_AGENT_WAKES_PER_DAY`, the three `SKEIN_AGENT_RUN_*` settings and the two `SKEIN_OFFLOAD_*` settings. Before, Skein used the default and said nothing. The default of the daily token limit is no limit, so a typo there removed the limit. After the upgrade, read `/api/health` once.
+- A scheduled job of a private package no longer misses a run when the clocks change. A daily job at 19:30 in New York did not run on the day after daylight time started, and its status stayed green. The same applies to each daily job whose time crosses midnight UTC when the clocks change. The jobs of Skein itself were not affected.
 - If `SKEIN_MAX_TOKENS` is not a whole number, the message now says that no model runs until you correct it. Before, it said that a default of 4096 was in use.
 
 ### Operations

@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import FrozenInstanceError, replace
+from datetime import UTC, datetime
 from threading import Event, Thread, current_thread
 from time import sleep
 
@@ -1513,10 +1514,16 @@ def test_job_trigger_input_is_copied_and_read_only():
         job.trigger["hours"] = 2  # type: ignore[index]
 
 
-def test_extension_job_claims_one_run_per_time_window(fresh_db, pin_now):
-    from app import main
+def test_extension_job_runs_once_per_firing_also_when_the_clocks_change(fresh_db, pin_now):
+    """19:30 in New York is 00:30 UTC in winter and 23:30 UTC in summer, so
+    the firings of 7 and 8 March 2026 are on one UTC day. run_id is the
+    handler's idempotency key: with one value for two firings, the handler
+    skips the second one."""
+    from zoneinfo import ZoneInfo
 
-    pin_now(main)
+    from app.main import _job_specs
+    from app.services import jobs
+
     calls: list[str] = []
     module = _module(
         jobs=(
@@ -1527,7 +1534,7 @@ def test_extension_job_claims_one_run_per_time_window(fresh_db, pin_now):
                 policy_action="acme.sync",
                 effect="write",
                 risk="medium",
-                period_hours=1,
+                trigger={"trigger": "cron", "hour": 19, "minute": 30},
             ),
         ),
         service_identities=(
@@ -1537,17 +1544,18 @@ def test_extension_job_claims_one_run_per_time_window(fresh_db, pin_now):
             ),
         ),
     )
-    from app.main import _job_specs
-
     registry = ExtensionRegistry.build((module,))
+    settings = replace(AppSettings.from_config(), timezone="America/New_York")
     spec = next(
-        item
-        for item in _job_specs(registry, AppSettings.from_config())
-        if item.name == "acme.workplace.sync"
+        item for item in _job_specs(registry, settings) if item.name == "acme.workplace.sync"
     )
-    assert spec.fn() == {"synced": 1}
-    assert spec.fn()["skipped"] == "this job run is already claimed"
-    assert len(calls) == 1
+    for day in (7, 8, 9):
+        at = datetime(2026, 3, day, 19, 30, 5, tzinfo=ZoneInfo("America/New_York"))
+        pin_now(jobs, at.astimezone(UTC))
+        jobs.run_job(spec)
+        jobs.run_job(spec)  # a second worker at the same firing
+        assert len(calls) == day - 6
+    assert len(set(calls)) == 3
 
 
 def test_timed_out_write_job_reports_unknown_completion(fresh_db):
@@ -2048,27 +2056,38 @@ def test_event_visibility_selectors_come_from_the_closed_catalog():
             ExtensionRegistry.build((module,))
 
 
-def test_one_dispatch_window_is_claimed_once(fresh_db, pin_now):
-    """Two workers that both selected the same pending rows invoked one
-    subscriber twice before either wrote its receipt. The job claims its
-    minute window with the same CAS every other job uses."""
-    from app import main
+def test_two_dispatches_never_run_in_one_minute_or_at_one_time(fresh_db, monkeypatch):
+    """Two workers that both select the same pending rows invoke one
+    subscriber two times before either one writes its receipt."""
     from app.main import _job_specs
+    from app.public import events
+    from app.services import jobs
 
-    pin_now(main)
+    ran = []
+    minute = ["10"]
+
+    def dispatch(*_args, **_kwargs):
+        ran.append(minute[0])
+        if len(ran) == 1:
+            minute[0] = "11"  # a slow batch meets the next minute's firing
+            jobs.run_job(spec)
+            minute[0] = "10"
+        return {"delivered": 0, "failed": 0, "dead": 0}
+
+    monkeypatch.setattr(events, "dispatch_events", dispatch)
+    monkeypatch.setattr(jobs, "fire_key", lambda _spec: minute[0])
     registry = ExtensionRegistry.build(())
     spec = next(
         item
         for item in _job_specs(registry, AppSettings.from_config())
         if item.name == "extension-events"
     )
-    first = spec.fn()
-    second = spec.fn()
-    assert "skipped" not in first
-    assert second == {
-        "skipped": "this dispatch window is already claimed",
-        "status": "noop",
-    }
+    jobs.run_job(spec)
+    jobs.run_job(spec)
+    assert ran == ["10"]
+    minute[0] = "11"
+    jobs.run_job(spec)
+    assert ran == ["10", "11"]
 
 
 def test_the_standalone_mcp_process_composes_the_configured_workplace_modules(

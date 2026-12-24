@@ -801,12 +801,13 @@ subscriber because there is no safe request to resume. Use a governed workflow
 when the side effect needs human review.
 
 A scheduled job declares the same identity and effect data. Skein claims each
-time window before it calls an extension job. This claim prevents two workers
-from running the same extension job in the same window. Job handlers are also
+scheduled run before it calls an extension job. This claim prevents two workers
+from running the same extension job for the same run. Job handlers are also
 synchronous and bounded by their declared timeout. A timed-out write reports
 `completion_unknown`. Make external writes idempotent. A policy review is
 unsupported for a scheduled job. Use `JobExecutionContext.run_id` as the
-idempotency key for external writes in that run.
+idempotency key for external writes in that run. Each scheduled run has its own
+value. Do not parse it.
 
 The core unattended agent job receives the composed registry and policy
 engine. The scheduler action is the outer gate. Each agent tool is a second
