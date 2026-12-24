@@ -18,6 +18,14 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Contracts
 
+### Behavior
+
+### Operations
+
+## 0.6.21 - 2026-12-24
+
+### Contracts
+
 - `JobExecutionContext.run_id` is now different for each scheduled run. Before, it ended in the number of a UTC time window, so two runs could have the same value (see Behavior). It is an idempotency key: use it as it is, and do not parse it. Extension API 1.0.0 is unchanged.
 - `app.extensions.run_job(app, name)` runs one contributed job in a test, with the policy check, service identity and deadline of the scheduler, and a new `run_id` for each call. It refuses a core job. Before, a package test needed the private `app.main._job_specs`. A package that uses it needs `minimum_core` 0.6.21.
 - `dispatch_events` now waits between tries. A second call still tries a first failure again at once, but later tries wait. A package test that calls it until an event is dead must set `max_attempts` to 1 or 2.
