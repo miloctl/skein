@@ -133,6 +133,14 @@ describe("Mission control inbox", () => {
     expect(screen.queryByRole("heading", { name: "Inbox - agent" })).toBeNull();
   });
 
+  it("says that a verdict on a delegated task leads to no promotion", async () => {
+    // services/delegation.py::NO_AUTHORITY holds task_completion
+    render(<AgentsPage />);
+    expect(
+      await screen.findByText(/A verdict on a delegated task .* does not lead to a promotion/),
+    ).toBeTruthy();
+  });
+
   it("does not call an absent verified verdict a rejection", async () => {
     trust.last = "";
     render(<AgentsPage />);

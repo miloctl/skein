@@ -617,9 +617,9 @@ def post_comment(body: str, task_id: int = 0, decision_id: int = 0, blocker_id: 
 @tool
 def submit_for_acceptance(task_id: int, summary: str) -> str:
     """Submit a delegated task as finished. This ALWAYS files a proposal -
-    your sponsor's verdict marks it done (and every verdict builds or costs
-    your trust score). Never claim the task is done after calling this;
-    say it awaits acceptance.
+    your sponsor's verdict marks it done. The verdict stays in your approval
+    history and does not raise your authority: the sponsor judges each task.
+    Never claim the task is done after calling this; say it awaits acceptance.
 
     Args:
         task_id: ID of the task delegated to you.

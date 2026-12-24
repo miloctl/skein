@@ -933,7 +933,9 @@ export default function Agents() {
             to learn why it never gets promoted */}
           <p className="mb-2 text-xs text-ink-3">
             A streak counts only approvals made with strong identity. A
-            self-asserted name does not move an agent toward acting alone.
+            self-asserted name does not move an agent toward acting alone. A
+            verdict on a delegated task counts in the history, but it does not
+            lead to a promotion. The sponsor judges each finished task.
           </p>
           {/* The deployment settings that make a streak unreachable, stated
               where the empty card is. Without this the card reads "no data
