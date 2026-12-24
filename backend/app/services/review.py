@@ -2290,6 +2290,12 @@ def settled_visible(rows: list[dict], reader: str, *, admin: bool = False) -> li
     return out
 
 
+def audience(rows: list[dict]) -> list[str]:
+    """The tier of the text of each proposal. `review_visibility` alone is not
+    it: a review for the team can quote the crew task that it changes."""
+    return [t[0] if isinstance(t, tuple) else scope.WORKSPACE for t in _governing_tiers(rows)]
+
+
 def _readable(rows: list[dict], viewer: scope.Viewer) -> list[dict]:
     """Drop proposals whose target row the viewer may not read.
 

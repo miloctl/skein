@@ -120,7 +120,7 @@ def _attention(
             {
                 "kind": "proposal",
                 "ref_id": p["id"],
-                "visibility": p["review_visibility"],
+                "visibility": p["visibility"],
                 "group": "review",
                 "audience": "you" if review.waits_on(p, user) else "team",
                 "label": f"proposal #{p['id']}: {p['summary']}",
@@ -348,23 +348,26 @@ def my_day(
     )
     pending_reviews = [
         {
-            key: row.get(key)
-            for key in (
-                "id",
-                "entity",
-                "entity_id",
-                "action",
-                "summary",
-                "proposed_by",
-                "requested_by",
-                "sponsor",
-                "created_at",
-                "review_visibility",
-                "review_crew_id",
-                "review_owner",
-            )
+            "visibility": tier,
+            **{
+                key: row.get(key)
+                for key in (
+                    "id",
+                    "entity",
+                    "entity_id",
+                    "action",
+                    "summary",
+                    "proposed_by",
+                    "requested_by",
+                    "sponsor",
+                    "created_at",
+                    "review_visibility",
+                    "review_crew_id",
+                    "review_owner",
+                )
+            },
         }
-        for row in pending_rows
+        for row, tier in zip(pending_rows, review.audience(pending_rows), strict=True)
     ]
     needs_you = {
         "meetings_awaiting_outcome": _with_linked(

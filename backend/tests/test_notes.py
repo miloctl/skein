@@ -372,10 +372,13 @@ def test_a_wildcard_character_in_the_keyword_matches_itself(client):
 def _on_my_day(kind, day, scoped):
     """One record per kind, as the product writes it, with ZZTAINT in its text."""
     from app import db
-    from app.services import blockers, delegation, promises, schedule, users, work
+    from app.services import blockers, delegation, promises, review, schedule, users, work
 
     if kind == "promise":
         promises.add_promise("ZZTAINT", due_date=day.isoformat(), **scoped)
+    elif kind == "chased promise":
+        promises.add_promise("ZZTAINT", due_date="2020-01-01", direction="received", **scoped)
+        assert promises.chase_received()["nudged"] == 1
     elif kind == "blocker":
         blockers.raise_blocker("ZZTAINT", owner="ava", **scoped)
     elif kind == "meeting":
@@ -383,14 +386,32 @@ def _on_my_day(kind, day, scoped):
         event = schedule.schedule_event("Sync", past, agenda="ZZTAINT", **scoped)["id"]
         # My Day asks only about a meeting that was planned before it started
         db.execute("UPDATE events SET created_at = '2000-01-01' WHERE id = ?", (event,))
-    else:
+    elif kind == "delegation":
         users.ensure_user("scout", kind="agent")
         task = work.create_task("ZZTAINT", **scoped)["id"]
         delegation.delegate_task(task, agent="scout", sponsor="ava", actor="ava")
+    else:  # the review itself is for the team, and its text is the task's
+        task = work.create_task("t", **scoped)["id"]
+        review.propose_change(
+            "task",
+            "update",
+            {"title": "ZZTAINT"},
+            summary="rename it to ZZTAINT",
+            entity_id=task,
+            actor="scout",
+        )
 
 
-@pytest.mark.parametrize("kind", ["promise", "blocker", "meeting", "notice"])
-@pytest.mark.parametrize("tier", ["private", "crew", "workspace"])
+@pytest.mark.parametrize(
+    ("kind", "tier"),
+    [
+        (kind, tier)
+        for kind in ("promise", "chased promise", "blocker", "meeting", "delegation", "proposal")
+        for tier in ("private", "crew", "workspace")
+        # a private task takes no delegate
+        if (kind, tier) != ("delegation", "private")
+    ],
+)
 def test_my_day_in_a_turn_marks_what_only_the_person_can_read(fresh_db, kind, tier):
     """get_attention hands the model these texts. Unmarked, the next remote
     tool call or team proposal of the turn can carry one out."""
@@ -400,8 +421,6 @@ def test_my_day_in_a_turn_marks_what_only_the_person_can_read(fresh_db, kind, ti
     from app.services import crews, users
     from app.tools.portfolio import get_attention
 
-    if (kind, tier) == ("notice", "private"):
-        pytest.skip("a private task takes no delegate")
     users.ensure_user("ava")
     crew = crews.create_crew("Ops", actor="ava")["id"] if tier == "crew" else 0
     _on_my_day(kind, fresh_db.today(), {"visibility": tier, "crew_id": crew, "actor": "ava"})
@@ -419,7 +438,7 @@ def test_every_item_of_my_day_states_its_audience(fresh_db):
     _on_my_day("promise", fresh_db.today(), {"actor": "ava"})
     _on_my_day("blocker", fresh_db.today(), {"actor": "ava"})
     _on_my_day("meeting", fresh_db.today(), {"actor": "ava"})
-    _on_my_day("notice", fresh_db.today(), {"actor": "ava"})
+    _on_my_day("delegation", fresh_db.today(), {"actor": "ava"})
     collab.ask_question("ready?", asked_by="mira", assigned_to="ava", actor="mira")
     intake.submit_request("a laptop", actor="mira")
     review.propose_change("task", "create", {"title": "x"}, actor="scout")

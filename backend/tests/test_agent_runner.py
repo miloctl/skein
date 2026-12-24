@@ -1335,7 +1335,6 @@ def test_unattended_runner_does_not_wake_for_a_denied_delegated_project(
 
 def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, aged_delegation):
     from threading import Event, Thread
-    from time import sleep
 
     from app.extensions import PolicyDecision, PolicyEffect, PolicyEngine
     from app.services import engagements, notifications
@@ -1361,7 +1360,7 @@ def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, 
             assert writer_attempted.wait(5)
             # The relink can commit here. The sweep reads its list without a
             # lock, so it must ask the rule again under the task's lock.
-            sleep(0.05)
+            assert writer_done.wait(5)
         return None
 
     def relink() -> None:
