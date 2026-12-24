@@ -477,7 +477,6 @@ def _told(fresh_db, task: int) -> list[dict]:
         ({"reason": "wake cap"}, "daily cap on automatic agent turns", True),
         ({"reason": "the daily ceiling of 5 tokens is spent"}, "token budget is spent", True),
         ({"reason": "a turn for this agent is already running"}, "already running", True),
-        ({"reason": "no model provider - sweep only"}, "no model provider is available", False),
         ({"reason": "forbidden on tasks"}, "task authority is forbidden", False),
         ({"reason": "identity deactivated"}, "it is deactivated", False),
         ({"reason": "nothing delegated"}, "The agent did not start", False),
@@ -498,6 +497,22 @@ def test_a_wake_that_did_not_finish_cleanly_tells_the_sponsor_once(fresh_db, res
     assert says in notice["message"]
     # the one act that starts another turn, and only where it can work
     assert ("write @scout in a comment on the task" in notice["message"]) is again
+
+
+@pytest.mark.parametrize("error", ["", "SKEIN_MODEL_PROVIDER=openai requires a key"])
+def test_a_missing_provider_is_told_only_when_it_is_a_fault(fresh_db, monkeypatch, error):
+    """A deployment with no provider by choice works, and there each delegation
+    ends this way."""
+    from app import config
+    from app.services import agent_wakeups
+
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", error)
+    task = _delegated_task(fresh_db)
+    refused = {"ran": False, "fault": False, "reason": "no model provider - sweep only"}
+    agent_wakeups.finish(agent_wakeups.claim_next(), refused)
+    told = [notice["message"] for notice in _told(fresh_db, task)]
+    assert len(told) == bool(error)
+    assert all("no model provider is available" in message for message in told)
 
 
 @pytest.mark.parametrize("ending", ["clean", "paused", "rerun", "taken back", "moved", "closed"])

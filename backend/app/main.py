@@ -1053,8 +1053,7 @@ def health(specs: Sequence[JobSpec] = JOBS, settings: AppSettings | None = None)
     strategy_override = context_strategy_override()
     return {
         "ok": True,
-        # Never on the open /health or /ready: the version tells an anonymous
-        # caller which known faults to try.
+        # Not on the open /health or /ready, which say only that the server runs.
         "version": SKEIN_CORE_VERSION,
         "auth_mode": _public_auth_mode(selected),
         "auth_error": selected.auth_error,

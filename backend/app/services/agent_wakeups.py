@@ -225,7 +225,10 @@ def tell_sponsor(wake: dict) -> None:
     from .notifications import notify
 
     code, agent, task_id = str(wake["reason"]), str(wake["agent"]), int(wake["trigger_task_id"])
-    if not code:
+    # A deployment with no model provider by choice works. A provider that is set
+    # and unusable is a fault (config.MODEL_PROVIDER_ERROR), and that is told.
+    keyless = config.EFFECTIVE_PROVIDER == "mock" and not config.MODEL_PROVIDER_ERROR
+    if not code or (code == "provider_unavailable" and keyless):
         return
     task = delegation.sponsor_to_tell(task_id, agent)
     # A turn that ran and handed the work in already reached the sponsor.

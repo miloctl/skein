@@ -161,7 +161,8 @@ No notice goes out when:
 - The turn finished cleanly, or the row went back to `pending` (a pause, or a rerun)
 - The agent no longer holds the task, or the task is closed
 - The sponsor can no longer read the task
-- The turn ran and the task already waits for the sponsor's verdict.
+- The turn ran and the task already waits for the sponsor's verdict
+- The deployment has no model provider by choice. If a provider is set and is not usable, the notice goes out.
 
 Coalesced delegations share one turn, and only the newest trigger task gets the notice. The morning sweep (`agent_runner.sweep`) covers the others: it reads each agent that holds an open delegated task, with or without `SKEIN_AGENT_RUNNER`, and skips a task that waits for a verdict.
 
