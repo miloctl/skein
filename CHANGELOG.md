@@ -38,7 +38,7 @@ keeps its existing `minimum_core` and needs no change.
 ### Operations
 
 - After the upgrade, read `/api/health` once. It can report a bad value that an earlier version ignored in silence (see Behavior).
-- Stop the old server before you start the new one, as the shipped deployment does (`strategy: Recreate`). If both run at the same time, an interval job of a private package without `period_hours`, or a private cron job with a random delay, can run one time on each.
+- Stop the old server before you start the new one, as the shipped deployment does (`strategy: Recreate`). This matters for two kinds of private job: an interval job without `period_hours`, and a cron job with a random delay. If both servers run at the same time, such a job can run one time on each. If it also has `catch_up`, it can run one more time at the first start after the upgrade. The jobs of Skein itself are not affected.
 
 ## 0.6.20 - 2026-12-23
 
