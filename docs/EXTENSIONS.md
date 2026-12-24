@@ -811,8 +811,8 @@ value. Do not parse it.
 
 A random delay (`jitter`) does not change which run it is. An interval job runs
 at most one time in each interval, for all workers together. In the hour that
-autumn repeats, a cron job that runs at each hour of the day runs two times.
-Any other cron job runs one time.
+autumn repeats, a cron job that runs at each hour of the day runs in both
+passes. Any other cron job runs in the first pass only.
 
 The core unattended agent job receives the composed registry and policy
 engine. The scheduler action is the outer gate. Each agent tool is a second

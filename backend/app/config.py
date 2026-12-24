@@ -1207,11 +1207,12 @@ EXTRA_TOOLS = tuple(t.strip() for t in os.getenv("SKEIN_EXTRA_TOOLS", "").split(
 #   trusted-header  the X-User header, which anyone can type. For development on
 #                   a trusted network. A personal API key is the only strong
 #                   identity.
-#   api-key         every request needs a personal API key.
+#   api-key         a personal API key is the only credential.
 #   oidc            people send a token from the identity provider (app/oidc.py),
 #                   and automation sends a personal API key.
 # An unknown mode refuses every /api request that needs an identity: a typo of
-# "oidc" must not open the deployment. Unset is api-key for the same reason (tests/test_auth_modes.py).
+# "oidc" must not open the deployment. Unset is api-key for the same reason
+# (tests/test_auth_modes.py).
 AUTH_MODES = ("trusted-header", "api-key", "oidc")
 AUTH_MODE = os.getenv("SKEIN_AUTH_MODE", "api-key").strip().lower() or "api-key"
 # The Fernet key that seals each person's credentials

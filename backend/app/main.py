@@ -397,7 +397,7 @@ async def lifespan(app: FastAPI):
         # the 503, and the operator can have pasted a secret here.
         log.error(
             "auth is misconfigured (SKEIN_AUTH_MODE=%r): %s - every /api request"
-            " is refused until this is fixed",
+            " that needs an identity is refused until this is fixed",
             settings.auth_mode,
             settings.auth_error,
         )

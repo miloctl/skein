@@ -494,8 +494,7 @@ class _PlainSummaries(SummarizingConversationManager):
     def _generate_summary(self, messages, agent, *request):
         # The SDK reads only .aux_model from this agent. Without it, the SDK
         # logs an AttributeError and never summarizes, and a full context fails
-        # the turn. *request: Strands 1.64 passes a third argument here and
-        # 1.63 does not.
+        # the turn.
         model = self._summary_model() if self._summary_model is not None else agent.model
         spent: list[dict] = []
         chosen = _Metered(model, spent)
