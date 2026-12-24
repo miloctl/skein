@@ -67,10 +67,6 @@ spec:
             secretKeyRef:
               name: skein-db-secret
               key: POSTGRES_DB
-      envFrom:
-        - secretRef:
-            name: skein-secrets
-            optional: true
       resources:
         requests:
           cpu: 100m

@@ -682,7 +682,7 @@ def run(
     faults = [r for r in runs if r.get("fault")]
     stopped = [r for r in runs if r.get("stopped")]
     # jobs.run_job reads `status` and records `ok` without it, so a fleet that
-    # could not build would show green on /health.
+    # could not build would show green on /api/health.
     status = "ok" if not faults else ("partial" if ran else "error")
     return {
         "sweep": swept,

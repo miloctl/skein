@@ -35,12 +35,28 @@ keeps its existing `minimum_core` and needs no change.
 - A report that names a meeting (`event #3`) now links it for a reader who can open the meeting.
 - `create_app(settings)` now uses the `thread_pool` and `tool_threads` of those settings. Before, it used the environment's values.
 - If `SKEIN_MAX_TOKENS` is not a whole number, the message now says that no model runs until you correct it. Before, it said that a default of 4096 was in use.
+- The sponsor of a delegated task now hears when the work goes quiet or passes its check-in date, for every agent. Before, the morning check read only the agents in `SKEIN_AGENT_RUNNER`, which is empty by default, so it told nobody.
+- If an agent turn that a delegation, a comment or a returned task started does not finish cleanly, the sponsor gets one notice that says what happened and what to do next. Before, only the task panel showed it.
+- An agent's inbox marks a task that waits for the sponsor's verdict. The daily run starts no turn if all of an agent's tasks wait, and the morning check does not blame the agent for that time.
+- An agent that is stuck is now told to also write what it needs as a comment on its task, which tells the sponsor at once. Before, its blocker waited for review, or was refused on a crew task, and the sponsor was not told.
+- The "Delegate to" list and the routine form no longer offer a flock, or a persona that cannot take and submit a task, such as Bosun. Before, a flock's turn ran a generic agent under the group's name, and Bosun's turn could do nothing. A routine that names one pauses at its next time and tells its owner.
+- The trust card now says that a verdict on a delegated task does not lead to a promotion. The Agents page no longer says that nothing runs an agent unattended.
+- The task panel, the routine form and the Agents page load the list of agents faster. Before, Skein read all persona and flock files again for each agent on the list.
+- If Skein cannot read the discovery document of the identity provider, the sign-in page now names one of three causes: the certificate, the host name, or no usable answer. Each names the setting to check, and the server log has the full reason. Before, each cause gave "OIDC discovery failed (URLError). Check SKEIN_OIDC_ISSUER", and the log had nothing.
+- The Operations card in Settings shows the version of the backend and of the frontend. Before, no page showed a version.
+- The digest line about several stale jobs, the message of a flock with no answer, and the messages about a bad model menu or provider now send you to `/api/health`. Before, they named `/health`, which does not have that information.
 
 ### Operations
 
 - The frontend moves to Next.js 16.5.3, which closes the Next.js advisories of 2026-12-15 (fixed in 16.5.2). No way to use them against Skein is known. Rebuild and redeploy the frontend image. A workplace package must change its exact `next` pin to 16.5.3.
 - After the upgrade, read `/api/health` once. It can report a bad value that an earlier version ignored in silence (see Behavior).
 - Stop the old server before you start the new one, as the shipped deployment does (`strategy: Recreate`). This matters for two kinds of private job: an interval job without `period_hours`, and a cron job with a random delay. If both servers run at the same time, such a job can run one time on each. If it also has `catch_up`, it can run one more time at the first start after the upgrade. The jobs of Skein itself are not affected.
+- `/api/health` has a new field, `version`, and the server log starts with it. After an upgrade, check that it is the release that you installed. Before, an old image digest behind a new tag looked like a good upgrade.
+- The upgrade steps now include a backup immediately before the sync. An upgrade applies its migrations first, and writes no new backup if that day's backup is complete. Before, the steps did not say so, and a restore could lose everything since 03:00. The log now names each migration that was applied.
+- If a database dump or the copy to the mirror fails, the server log now has the reason. Before, it had only "returned non-zero exit status 1".
+- `deploy/k8s/maintenance-pod.yaml` is the pod for a restore and for a coordinated backup. Before, the operator had to write it. Do not add it to a kustomization.
+- The operator card now says that the mirror keeps 14 dumps. It said 30.
+- On the first morning after the upgrade, sponsors can get one notice for each old open delegation. `SKEIN_AGENT_RUNNER` still limits only the daily run, which costs money.
 
 ## 0.6.20 - 2026-12-23
 

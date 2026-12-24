@@ -974,3 +974,15 @@ def test_a_reader_who_left_loses_no_answer_and_holds_no_lock(client, monkeypatch
         assert '"type": "masthead"' in frame
     else:
         assert [row["content"] for row in saved] == ["hello", "the first half"]
+
+
+def test_a_question_for_a_teammate_is_filed_from_chat(client):
+    """Finding the teammate reads the roster, which must be off the event loop
+    (conftest.py checks that)."""
+    from app import db
+    from app.services import users
+
+    users.ensure_user("mira")
+    _read_chat(client, "q: mira - is it ready?")
+    rows = db.query("SELECT question, assigned_to FROM questions")
+    assert rows == [{"question": "is it ready?", "assigned_to": "mira"}]
