@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import FrozenInstanceError, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from threading import Event, Thread, current_thread
 from time import sleep
 
@@ -1559,6 +1559,56 @@ def test_extension_job_runs_once_per_firing_also_when_the_clocks_change(fresh_db
     assert len(set(calls)) == 3
 
 
+def test_a_handler_gets_the_firing_that_was_claimed(fresh_db, monkeypatch):
+    """The claim and the handler are apart by some milliseconds. Read from the
+    clock again, two runs at the edge of an interval get one run_id, and the
+    handler's idempotency key drops the second one."""
+    from app.main import _job_specs
+    from app.services import jobs
+
+    calls: list[str] = []
+    module = _module(
+        jobs=(
+            JobContribution(
+                "acme.workplace.sync",
+                lambda context: calls.append(context.run_id) or {"synced": 1},
+                service_identity="acme-sync",
+                policy_action="acme.sync",
+                effect="write",
+                risk="medium",
+                trigger={"trigger": "interval", "minutes": 5},
+            ),
+        ),
+        service_identities=(
+            ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+        ),
+    )
+    spec = next(
+        item
+        for item in _job_specs(ExtensionRegistry.build((module,)), AppSettings.from_config())
+        if item.name == "acme.workplace.sync"
+    )
+    clock = iter(
+        datetime(2026, 9, 7, 10, 4, 59, 950_000, tzinfo=UTC) + timedelta(milliseconds=100 * n)
+        for n in range(50)
+    )
+
+    class Ticking(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return next(clock).astimezone(tz)
+
+    monkeypatch.setattr(jobs, "datetime", Ticking)
+    jobs.run_job(spec)
+    jobs.run_job(spec)
+    claimed = fresh_db.query(
+        "SELECT run_key FROM job_runs WHERE job = 'fire:acme.workplace.sync' ORDER BY run_key"
+    )
+    assert calls == [f"acme.workplace.sync:{row['run_key']}" for row in claimed]
+    assert len(set(calls)) == 2
+    assert jobs.current_firing() not in {row["run_key"] for row in claimed}
+
+
 def test_timed_out_write_job_reports_unknown_completion(fresh_db):
     finished = Event()
 
@@ -2160,13 +2210,15 @@ def test_a_bad_mcp_composition_target_fails_fast(fresh_db, monkeypatch):
         mcp_server.main()
 
 
-def test_a_lost_dispatch_window_records_no_job_outcome(fresh_db):
+def test_a_lost_dispatch_window_records_no_job_outcome(fresh_db, pin_now):
     """The loser's every-minute skip wrote a fresh 'ok', so on a two-worker
     deployment last-success stayed current while the winner's dispatches
     failed."""
     from app.main import _job_specs
+    from app.services import jobs
     from app.services.jobs import run_job
 
+    pin_now(jobs, datetime(2026, 9, 7, 10, 4, 5, tzinfo=UTC))
     registry = ExtensionRegistry.build(())
     spec = next(
         item

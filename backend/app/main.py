@@ -33,7 +33,7 @@ from .identity_names import (
 from .public.errors import PublicError
 from .services import handoff, uploads
 from .services.activity import chain_health
-from .services.jobs import JOBS, JobSpec, fire_key, job_health, run_job
+from .services.jobs import JOBS, JobSpec, current_firing, job_health, run_job
 from .services.personas import unlisted_model_warnings
 from .services.settings import context_strategy_override, model_pick_state
 from .telemetry import setup_telemetry
@@ -82,16 +82,7 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
                     else "POLICY_DENIED"
                 ),
             }
-        # The firing that run_job claimed. A handler uses run_id as its
-        # idempotency key, so two firings must not share one.
-        timing = JobSpec(
-            contribution.name,
-            partial(invoke, contribution),
-            dict(contribution.trigger),
-            contribution.period_hours,
-            timezone=settings.timezone,
-        )
-        run_id = f"{contribution.name}:{fire_key(timing)}"
+        run_id = f"{contribution.name}:{current_firing()}"
         from .public.work import _bind_execution_context
 
         if contribution.name == "skein.core.authority-review":
@@ -325,7 +316,7 @@ async def lifespan(app: FastAPI):
     from .extensions.registry import validate_machine_identity_ownership
 
     # A private package with a bad machine name stops the boot. A bad
-    # SKEIN_MCP_USER turns off MCP only.
+    # SKEIN_MCP_USER turns off only the local MCP server that uses it.
     validate_machine_identity_ownership(registry)
     mcp_identity_available = True
     try:
@@ -368,9 +359,9 @@ async def lifespan(app: FastAPI):
                 raise RuntimeError(
                     f"service identity {identity.subject!r} is already owned: {exc}"
                 ) from exc
-    # People set SKEIN_MCP_USER to their own name. If that person exists, MCP
-    # is off and REST stays on: an agent's name is refused on REST and on every
-    # private page.
+    # People set SKEIN_MCP_USER to their own name. If that person exists, the
+    # local MCP server is off and REST stays on: an agent's name is refused on
+    # REST and on every private page.
     mcp_user = settings.mcp_user
     minted = False
     if mcp_identity_available:
@@ -500,13 +491,15 @@ async def lifespan(app: FastAPI):
         # needs a restart (services/tuning.py marks both live=False).
         pools = {"thread_pool": settings.thread_pool, "tool_threads": settings.tool_threads}
         try:
-            from .services.tuning import effective
+            from .services.tuning import override_of
 
-            pools = {name: effective(name) for name in pools}
+            # not effective(): its default is the environment, and
+            # create_app(settings) can have other sizes
+            pools = {name: override_of(name) or size for name, size in pools.items()}
         except Exception:
-            # the environment's sizes work, so a failed read does not stop the
+            # the configured sizes work, so a failed read does not stop the
             # boot
-            log.exception("could not read the stored pool sizes - using the environment values")
+            log.exception("could not read the stored pool sizes - using the configured values")
         anyio.to_thread.current_default_thread_limiter().total_tokens = pools["thread_pool"]
         db.size_pool(pools["thread_pool"], pools["tool_threads"])
         asyncio.get_running_loop().set_default_executor(
@@ -561,8 +554,9 @@ async def lifespan(app: FastAPI):
             shared_chat_idle = False
             log.exception("shared-chat agent shutdown failed")
         try:
-            # After the drains, which had time to finish. From here, a thread
-            # that still runs cannot write.
+            # After the drains, which had time to finish. From here, no thread
+            # can claim work or commit it. A job that is cut off still records
+            # its error.
             leases.stop()
         except Exception:
             log.exception("execution lease heartbeat shutdown failed")
@@ -1117,7 +1111,7 @@ def create_app(
     from .extensions.data import ExtensionStore
     from .services import admin
 
-    # registered from here, because a service never imports the extension layer
+    # registered from here, because services/admin.py imports no extension code
     stores = {
         contribution.name: contribution.store
         for contribution in registry.migrations

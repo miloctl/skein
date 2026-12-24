@@ -3,8 +3,10 @@
 
 import logging
 from dataclasses import replace
+from inspect import signature
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import config, db, main
@@ -83,31 +85,31 @@ def test_catch_up_jobs_wait_for_telemetry_and_run_before_recovery(fresh_db, monk
 
 def test_the_boot_applies_the_stored_pool_sizes(fresh_db, monkeypatch):
     import asyncio
-    import threading
 
     from anyio.to_thread import current_default_thread_limiter
 
     from app.services import tuning
 
+    async def sizes():
+        tools = asyncio.get_running_loop()._default_executor
+        return current_default_thread_limiter().total_tokens, tools._max_workers
+
+    # the sizes that create_app was given, when nobody stored one
+    with _boot(thread_pool=9, tool_threads=6) as client:
+        assert client.portal.call(sizes) == (9, 6)
     tuning.set_tunable("thread_pool", 21, actor="ops")
     tuning.set_tunable("tool_threads", 5, actor="ops")
-
-    async def sizes():
-        gate = threading.Barrier(5, timeout=5)  # breaks with fewer tool threads
-        await asyncio.gather(*(asyncio.to_thread(gate.wait) for _ in range(5)))
-        return current_default_thread_limiter().total_tokens
-
-    with _boot() as client:
-        assert client.portal.call(sizes) == 21
-        # one connection for each thread that can hold one
-        assert db.pool().max_size >= 21 + 5
+    with _boot(thread_pool=9) as client:
+        assert client.portal.call(sizes) == (21, 5)
+        # one connection for each thread that can hold one, and four more
+        assert db.pool().max_size == 21 + 5 + 4
 
     def unreadable(_name):
         raise RuntimeError("the settings table is gone")
 
-    monkeypatch.setattr(tuning, "effective", unreadable)
-    with _boot(thread_pool=9) as client:
-        assert client.portal.call(lambda: current_default_thread_limiter().total_tokens) == 9
+    monkeypatch.setattr(tuning, "override_of", unreadable)
+    with _boot(thread_pool=9, tool_threads=6) as client:
+        assert client.portal.call(sizes) == (9, 6)
 
 
 @pytest.mark.parametrize(
@@ -175,7 +177,9 @@ def test_the_frameworks_own_telemetry_is_off():
     an OTLP endpoint is set. app/telemetry.py sets one for the redacted
     traces."""
     app = main.create_app(AppSettings.from_config())
-    settings = getattr(app, "_telemetry", {})  # absent before 0.142
+    # absent before 0.142
+    assert hasattr(app, "_telemetry") == ("telemetry" in signature(FastAPI.__init__).parameters)
+    settings = getattr(app, "_telemetry", {})
     on = [k for k in ("auto_configure", "tracing", "metrics", "logs") if settings.get(k)]
     assert on == []
 

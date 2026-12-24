@@ -304,7 +304,7 @@ def test_fire_key_advances_through_the_repeated_dst_hour(monkeypatch):
 
     monkeypatch.setattr(CronTrigger, "get_next_fire_time", next_fire)
     spec = next(job for job in JOBS if job.name == "activity-verify")
-    assert fire_key(spec, datetime(2026, 10, 25, 2, 0, tzinfo=UTC)) == "2026-10-25T03:30+02:00"
+    assert fire_key(spec, datetime(2026, 10, 25, 2, 0, tzinfo=UTC)) == "2026-10-25T03:30+03:00"
 
 
 def test_reconciliation_does_not_overlap_the_next_period(fresh_db, monkeypatch):
@@ -366,3 +366,59 @@ def test_fire_key_names_the_latest_scheduled_time(monkeypatch):
     hourly = JobSpec("sweep", lambda: None, {"trigger": "interval", "hours": 1}, 1)
     assert fire_key(hourly, at(14)) == fire_key(hourly, at(14).replace(minute=59))
     assert fire_key(hourly, at(14)) != fire_key(hourly, at(15))
+
+
+def _key(trigger, at, period_hours=24):
+    from app.services.jobs import JobSpec, fire_key
+
+    spec = JobSpec("probe", lambda: None, trigger, period_hours, timezone="America/New_York")
+    return fire_key(spec, at)
+
+
+def test_a_random_delay_does_not_give_two_workers_two_firings():
+    """APScheduler draws the jitter again for each trigger, so two processes
+    that see the same 07:00 job must not key on the drawn time."""
+    at = datetime(2026, 9, 7, 11, 1, 30, tzinfo=UTC)
+    trigger = {"trigger": "cron", "hour": 7, "jitter": 120}
+    assert {_key(trigger, at) for _ in range(20)} == {"2026-09-07T07:00-04:00"}
+
+
+def test_two_firings_in_one_minute_have_two_keys():
+    at = datetime(2026, 9, 7, 11, 0, tzinfo=UTC)
+    trigger = {"trigger": "cron", "minute": "*", "second": "*/30"}
+    keys = [_key(trigger, at + timedelta(seconds=s), 1 / 120) for s in (0, 29, 30)]
+    assert keys == ["2026-09-07T07:00-04:00", "2026-09-07T07:00-04:00", "2026-09-07T07:00:30-04:00"]
+
+
+def test_an_interval_job_keys_on_its_interval_and_not_on_its_stale_limit():
+    """period_hours is 24 for a job that does not set it."""
+    at = datetime(2026, 9, 7, 11, 5, tzinfo=UTC)
+    ticks = [
+        _key({"trigger": "interval", "minutes": 10}, at + timedelta(minutes=m)) for m in (0, 10)
+    ]
+    assert ticks[0] != ticks[1]
+
+
+def test_a_daily_job_runs_once_in_the_hour_that_autumn_repeats():
+    """01:30 comes two times on 1 November 2026 in New York. A job that runs
+    more often than hourly has two real firings there."""
+    daily = {"trigger": "cron", "hour": 1, "minute": 30}
+    first, second = (datetime(2026, 11, 1, h, 30, 5, tzinfo=UTC) for h in (5, 6))
+    assert _key(daily, first) == _key(daily, second) == "2026-11-01T01:30-04:00"
+    often = {"trigger": "cron", "minute": "*/30"}
+    assert _key(often, first, 0.5) != _key(often, second, 0.5)
+
+
+def test_a_job_that_starts_after_the_shutdown_writes_nothing(fresh_db, monkeypatch):
+    """The scheduler does not wait for its workers, so one can reach its claim
+    when the server has already released its leases."""
+    from app.services import jobs, leases
+
+    ran = []
+    spec = jobs.JobSpec("late", lambda: ran.append(1), {"trigger": "interval", "hours": 1}, 1)
+    leases.start(wake_kicks=False, recover=False)
+    leases.stop()
+    jobs.run_job(spec)
+    assert ran == []
+    assert fresh_db.query("SELECT 1 FROM job_runs WHERE job LIKE '%late'") == []
+    assert fresh_db.query("SELECT 1 FROM job_outcomes WHERE job = 'late'") == []

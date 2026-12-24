@@ -6,6 +6,9 @@ import re
 import secrets
 import shutil
 import tempfile
+import threading
+import time
+import traceback
 
 os.environ["SKEIN_DATA_DIR"] = tempfile.mkdtemp(prefix="skein-test-")
 os.environ["SKEIN_SCHEDULER"] = "0"
@@ -334,8 +337,12 @@ def _worker_db(worker_id, testrun_uid):
 @pytest.fixture()
 def fresh_db(tmp_path, monkeypatch, _worker_db):
     from app import config, db
+    from app.services import leases
 
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    # A client that exits stops the process's leases, and no later test in the
+    # worker can then claim work without a start of its own.
+    leases._stop = threading.Event()
     # SESSIONS_DIR is derived from DATA_DIR at import - left unpatched, session
     # files persist across tests within a worker while the DB resets, and a
     # test that restores a reused thread id reads a previous test's session
@@ -619,3 +626,35 @@ class _SpendingModel(Model):
                 "metrics": {"latencyMs": 1},
             }
         }
+
+
+def wait_for_lock_waiter():
+    """Return when a session in this database waits for an advisory lock. "No
+    result after half a second" is also true of a thread that did not start."""
+    from app import db
+
+    deadline = time.monotonic() + 10
+    while not db.query(
+        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database ="
+        " (SELECT oid FROM pg_database WHERE datname = current_database())"
+    ):
+        assert time.monotonic() < deadline, "nothing waits for the lock"
+        time.sleep(0.02)
+
+
+def watch_loop_queries(monkeypatch, loop_thread):
+    """The database calls made on the event loop's thread, as call chains. One
+    loop carries every open stream, so a wait for a connection there stops them
+    all."""
+    from app import db
+
+    real, seen = db.pool, set()
+
+    def pool():
+        if threading.get_ident() == loop_thread:
+            frames = [f for f in traceback.extract_stack() if "/app/" in f.filename]
+            seen.add(" > ".join(f"{Path(f.filename).name}:{f.name}" for f in frames))
+        return real()
+
+    monkeypatch.setattr(db, "pool", pool)
+    return seen

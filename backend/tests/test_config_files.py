@@ -349,3 +349,14 @@ def test_a_bad_agent_limit_is_reported(monkeypatch, name):
     removes the limit that the operator set."""
     monkeypatch.setenv(name, "5O000")
     assert name in importlib.reload(config).CONTEXT_STRATEGY_ERROR
+
+
+def test_an_offload_preview_as_large_as_the_limit_is_reported(monkeypatch):
+    """The SDK plugin refuses the pair, so neither value can be in effect."""
+    monkeypatch.setenv("SKEIN_OFFLOAD_RESULT_TOKENS", "500")
+    monkeypatch.setenv("SKEIN_OFFLOAD_PREVIEW_TOKENS", "500")
+    cfg = importlib.reload(config)
+    assert (cfg.OFFLOAD_RESULT_TOKENS, cfg.OFFLOAD_PREVIEW_TOKENS) == (2500, 1000)
+    assert "SKEIN_OFFLOAD_PREVIEW_TOKENS must be less" in cfg.CONTEXT_STRATEGY_ERROR
+    monkeypatch.setenv("SKEIN_OFFLOAD_RESULT_TOKENS", "0")
+    assert importlib.reload(config).CONTEXT_STRATEGY_ERROR == ""

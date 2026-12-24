@@ -2335,7 +2335,8 @@ def test_reclaimed_worker_cannot_write_tools_or_model_session(client, monkeypatc
     from app.agents.session_store import DatabaseSessionRepository
     from app.services import chat_threads, leases, shared_chat_agents
 
-    leases.stop()
+    leases.stop()  # the heartbeat only: this test's own worker still claims
+    monkeypatch.setattr(leases, "_stop", threading.Event())
     monkeypatch.setattr(shared_chat_agents, "kick", lambda: False)
     room, headers = create_room(client)
     agent = sorted(personas.bench_slugs())[0]

@@ -778,8 +778,8 @@ def savepoint() -> Iterator[None]:
 
 
 # One process applies the migrations at a time. The number must only be stable
-# and used nowhere else.
-_MIGRATION_LOCK = 4_216_017  # int4, see _advisory
+# and used nowhere else. It must fit an int4.
+_MIGRATION_LOCK = 4_216_017
 
 
 @contextmanager
@@ -1027,7 +1027,7 @@ UNCHAINED_FALLBACKS = "activity_unchained_fallbacks"
 # hold_activity_chain() is the exception and takes it first. Its transaction
 # can write only what no appender locks before this one: today, activity rows
 # and their app_settings marks.
-_ACTIVITY_LOCK = 4_216_018  # int4, see _advisory
+_ACTIVITY_LOCK = 4_216_018  # must fit an int4
 _ACTIVITY_FALLBACK_LOCK = 4_216_019
 
 
