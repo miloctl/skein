@@ -809,13 +809,14 @@ def get_attention() -> str:
         tool="get_attention",
     )
     with db.read_transaction():
-        return json.dumps(
-            briefing.my_day(
-                rv.name,
-                rv,
-                policy.filter_rows,
-                policy.filter_resources,
-                policy.allows_unclassified(),
-                policy.permits,
-            )["attention"]
-        )
+        items = briefing.my_day(
+            rv.name,
+            rv,
+            policy.filter_rows,
+            policy.filter_resources,
+            policy.allows_unclassified(),
+            policy.permits,
+        )["attention"]
+    if any(item.get("visibility", scope.WORKSPACE) != scope.WORKSPACE for item in items):
+        note_scoped_read()
+    return json.dumps(items)

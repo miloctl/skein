@@ -370,26 +370,34 @@ class GovernedMCPTool(AgentTool):
                     "agent": actor,
                     "approval_fingerprint": fingerprint,
                 }
-                proposal = await asyncio.to_thread(
-                    review.propose_extension_invocation,
-                    "mcp_tool",
-                    {
-                        "tool": self.tool_name,
-                        "server": self.server_id,
-                        "version": self.metadata.version,
-                        "agent": actor,
-                    },
-                    invocation,
-                    summary=f"Run governed remote tool {self.tool_name}",
-                    actor=actor,
-                    requested_by=subject.name,
-                    policy_obligations=decision.obligations,
-                    approver_groups=decision.approver_groups,
-                    approver_capabilities=decision.approver_capabilities,
-                    review_visibility=scope.PRIVATE if private_review else scope.WORKSPACE,
-                    review_owner=subject.name,
-                    policy_input=policy_input,
-                )
+
+                def file_proposal() -> dict:
+                    filed = review.propose_extension_invocation(
+                        "mcp_tool",
+                        {
+                            "tool": self.tool_name,
+                            "server": self.server_id,
+                            "version": self.metadata.version,
+                            "agent": actor,
+                        },
+                        invocation,
+                        summary=f"Run governed remote tool {self.tool_name}",
+                        actor=actor,
+                        requested_by=subject.name,
+                        policy_obligations=decision.obligations,
+                        approver_groups=decision.approver_groups,
+                        approver_capabilities=decision.approver_capabilities,
+                        review_visibility=scope.PRIVATE if private_review else scope.WORKSPACE,
+                        review_owner=subject.name,
+                        policy_input=policy_input,
+                    )
+                    if self.metadata.effect == "write":
+                        _audit_mcp(actor, self.tool_name, "review_required", "review_required")
+                    return filed
+
+                # One step with its ledger row: a stop between the two leaves a
+                # proposal that no row explains.
+                proposal = await asyncio.to_thread(file_proposal)
             except (TypeError, ValueError):
                 record("refused", self.tool_name, "review state is not serializable", actor=actor)
                 await _audit_off_loop(actor, self.tool_name, "refused", "review_state_invalid")
@@ -402,8 +410,6 @@ class GovernedMCPTool(AgentTool):
                 int(proposal["id"]),
                 actor=actor,
             )
-            if self.metadata.effect == "write":
-                await _audit_off_loop(actor, self.tool_name, "review_required", "review_required")
             yield _refusal(
                 tool_use,
                 f"Skein review #{proposal['id']} is required for this remote tool.",

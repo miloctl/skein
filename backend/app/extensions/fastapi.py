@@ -346,9 +346,9 @@ def enforce_mutation_policy(
     # Use the existing identity swap point. Do not record adoption here:
     # the route's normal user dependency owns that one record and still
     # enforces its stronger identity requirement.
-    from ..routes.deps import _resolve, authentication_source
+    from ..routes.deps import _resolve, authentication_source, roster_method
 
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     if (
         request.method == "POST"
         and not strong

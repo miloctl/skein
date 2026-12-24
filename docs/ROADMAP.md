@@ -937,6 +937,12 @@ were repaired in the same pass. What follows was found and not repaired.
   `mttr_regression` rule reads `current: {'n': 9, 'median_hours': 30.0, 'p85_hours':
   30.0}` in the manager queue. `intervention._finding_receipt` has words for a list and a
   stored row, and none for a group of numbers.
+- **Crew text in an agent's own inbox does not mark the turn** - `my_agent_inbox`
+  and the worklog tool can return a crew task's title and notes, and only
+  `read_comments`, `search_notes` and `get_attention` call `note_scoped_read`. A
+  later remote call or team proposal can then carry that text out. A mark there
+  stops an unattended agent from writing on its own crew task, so decide first
+  what such a turn can still do.
 - **Five invisible marks hide `fb:`** - when five U+FEFF marks, each with a
   blank after it, come before `fb:`, Python counts five words and
   `private_notes.FB_GUARD` does not match. Quick capture says "private

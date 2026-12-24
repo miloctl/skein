@@ -352,7 +352,7 @@ def test_a_write_after_a_private_read_is_the_requesters_to_approve(fresh_db, mon
     assert queued["status"] == "pending"
     pending = fresh_db.query("SELECT review_visibility, review_owner FROM pending_changes")
     assert pending == [{"review_visibility": "private", "review_owner": "ava"}]
-    assert refused["error"].startswith("This turn read notes or comments that only you")
+    assert refused["error"].startswith("This turn read records that only you")
     topics = [r["topic"] for r in fresh_db.query("SELECT topic FROM notes ORDER BY id")]
     assert "digest" not in topics
 
@@ -365,3 +365,26 @@ def test_a_wildcard_character_in_the_keyword_matches_itself(client):
     client.post("/api/notes", json={"topic": "path", "content": "set SKEIN_DATA_DIR first"})
     assert [n["topic"] for n in client.get("/api/notes", params={"q": "%"}).json()] == ["budget"]
     assert [n["topic"] for n in client.get("/api/notes", params={"q": "_"}).json()] == ["path"]
+
+
+@pytest.mark.parametrize("kind", ["promise", "blocker"])
+@pytest.mark.parametrize("tier", ["private", "crew", "workspace"])
+def test_my_day_in_a_turn_marks_what_only_the_person_can_read(fresh_db, kind, tier):
+    """get_attention hands the model these texts. Unmarked, the next remote
+    tool call or team proposal of the turn can carry one out."""
+    from conftest import _turn
+
+    from app.agents import identity
+    from app.services import blockers, crews, promises, users
+    from app.tools.portfolio import get_attention
+
+    users.ensure_user("ava")
+    crew = crews.create_crew("Ops", actor="ava")["id"] if tier == "crew" else 0
+    scoped = {"visibility": tier, "crew_id": crew, "actor": "ava"}
+    if kind == "promise":
+        promises.add_promise("ZZTAINT", due_date=fresh_db.today().isoformat(), **scoped)
+    else:
+        blockers.raise_blocker("ZZTAINT", owner="ava", **scoped)
+    with _turn("ava"):
+        assert "ZZTAINT" in get_attention()
+        assert identity.read_scoped_this_turn() is (tier != "workspace")

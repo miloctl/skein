@@ -349,6 +349,42 @@ def test_governed_tool_does_not_run_when_policy_requires_review(fresh_db):
     assert calls == []
 
 
+def test_a_stop_while_a_tool_files_its_proposal_keeps_the_audit_row(fresh_db, monkeypatch):
+    """The worker still files the proposal after the stop, so the row that says
+    who asked for it must be written too."""
+    from app.services import review
+
+    real = review.propose_extension_invocation
+    registry = ExtensionRegistry.build((_module(),))
+
+    async def stopped():
+        loop, filing = asyncio.get_running_loop(), asyncio.Event()
+
+        def slow(*args, **kwargs):
+            loop.call_soon_threadsafe(filing.set)
+            time.sleep(0.2)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(review, "propose_extension_invocation", slow)
+        call = asyncio.create_task(
+            execute_tool(
+                registry.tool("acme.workplace.atlas-update"),
+                {"external_id": "A-7"},
+                ToolCallContext(PolicySubject("manager"), "acme.workplace.delivery"),
+                registry.policy_engine,
+            )
+        )
+        await filing.wait()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+
+    asyncio.run(stopped())
+    assert fresh_db.query_one("SELECT COUNT(*) AS n FROM pending_changes")["n"] == 1
+    audited = "SELECT detail FROM activity WHERE action = 'external_tool'"
+    assert "review_required" in fresh_db.query_row(audited)["detail"]
+
+
 def test_authorized_manager_resumes_the_exact_reviewed_tool_call(fresh_db):
     from app.extensions.tools import execute_reviewed_tool
     from app.services import review, users

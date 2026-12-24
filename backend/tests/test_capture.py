@@ -359,3 +359,46 @@ def test_a_question_to_a_teammate_previews_the_audience_the_server_picks(client)
     made = client.post("/api/capture", json={"text": text}, headers=headers).json()
     assert made["visibility"] == "workspace"
     assert "due_date" not in made
+
+
+def test_a_preview_names_no_member_of_a_crew_to_an_outsider(client, fresh_db):
+    """Who is in a crew is shared inside it. The capture refuses the writer
+    first, and the preview must too: "that assignee is not in the crew" for one
+    name and nothing for the next reads off the list."""
+    from app.services import crews, users
+    from app.services.api_keys import create_key
+
+    for name in ("ava", "mira", "bo", "eve"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Ops", actor="mira")["id"]
+    crews.add_member(crew, "ava", actor="mira")
+    outsider = {"Authorization": f"Bearer {create_key('eve', 'k')['key']}"}
+
+    def ask(route, name, headers):
+        body = {"text": f"q: {name} - is it ready?", "visibility": "crew", "crew_id": crew}
+        reply = client.post(route, json=body, headers=headers)
+        return reply.status_code, reply.json()
+
+    # a typed name is no proof, also the name of a member
+    for headers in (outsider, {"X-User": "ava"}):
+        member, stranger = (ask("/api/capture/preview", n, headers) for n in ("mira", "bo"))
+        assert member == stranger
+        assert member[0] == 404
+    crews.remove_member(crew, "ava", actor="mira")
+    left = {"Authorization": f"Bearer {create_key('ava', 'k')['key']}"}
+    assert ask("/api/capture/preview", "mira", left)[0] == 404
+    assert ask("/api/capture/preview", "mira", left) == ask("/api/capture", "mira", left)
+
+
+def test_a_preview_is_a_read_for_the_roster_and_for_the_usage_count(client, fresh_db, monkeypatch):
+    """The palette asks at each pause in the typing. Counted, one long line is
+    many actions, and a half-typed name becomes a person."""
+    from app.routes import deps
+
+    counted = []
+    monkeypatch.setattr(deps, "record_use", lambda *_a, counts=True: counted.append(counts))
+    headers = {"X-User": "newcomer"}
+    assert client.post("/api/capture/preview", json={"text": "todo: x"}, headers=headers).is_success
+    assert fresh_db.query_one("SELECT 1 FROM users WHERE name = 'newcomer'") is None
+    assert client.post("/api/capture", json={"text": "todo: x"}, headers=headers).is_success
+    assert counted == [False, True]

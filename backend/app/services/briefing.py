@@ -30,7 +30,7 @@ def _own_promises(user: str, viewer: scope.Viewer, week: str, keep: RowFilter) -
     return keep(
         "promise",
         db.query(
-            f"SELECT id, promise, due_date, audience FROM promises WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
+            f"SELECT id, promise, due_date, audience, visibility FROM promises WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
             " AND status = 'open' AND direction = 'given' AND created_by = ?"
             " AND due_date IS NOT NULL AND due_date <= ? ORDER BY due_date",
             (*params, user, week),
@@ -43,7 +43,7 @@ def _own_stale_decisions(user: str, viewer: scope.Viewer, keep: RowFilter) -> li
     still holds. The manager queue lists the team's (intervention.py)."""
     frag, params = scope.visible_filter(viewer, "decisions")
     rows = db.query(
-        f"SELECT id, title FROM decisions WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
+        f"SELECT id, title, visibility FROM decisions WHERE {frag}"  # noqa: S608 - scope.visible_filter emits only bound marks
         " AND status = 'stale' AND decided_by = ? ORDER BY id",
         (*params, user),
     )
@@ -89,6 +89,7 @@ def _attention(
             {
                 "kind": "question",
                 "ref_id": q["id"],
+                "visibility": q["visibility"],
                 "group": "unblock",
                 "audience": "you",
                 "label": f"question #{q['id']}: {q['question'][:80]}",
@@ -103,6 +104,7 @@ def _attention(
             {
                 "kind": "blocker",
                 "ref_id": b["id"],
+                "visibility": b["visibility"],
                 "group": "unblock",
                 "audience": "you",
                 "label": f"blocker #{b['id']}: {b['title']}",
@@ -116,6 +118,7 @@ def _attention(
             {
                 "kind": "proposal",
                 "ref_id": p["id"],
+                "visibility": p["review_visibility"],
                 "group": "review",
                 "audience": "you" if review.waits_on(p, user) else "team",
                 "label": f"proposal #{p['id']}: {p['summary']}",
@@ -144,6 +147,7 @@ def _attention(
             {
                 "kind": "decision",
                 "ref_id": d["id"],
+                "visibility": d["visibility"],
                 "group": "decide",
                 "audience": "you",
                 "label": f"decision #{d['id']}: {d['title']}",
@@ -159,6 +163,7 @@ def _attention(
             {
                 "kind": "promise",
                 "ref_id": c["id"],
+                "visibility": c["visibility"],
                 "group": "commit",
                 "audience": "you",
                 "label": f"promise #{c['id']}: {c['promise'][:80]}",

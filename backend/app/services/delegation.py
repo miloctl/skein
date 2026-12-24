@@ -937,11 +937,11 @@ def review_authority(*, actor: str = "scheduler", auth_mode: str = "") -> dict:
 
 
 def sponsor_to_tell(task_id: int, agent: str) -> dict | None:
-    """`sponsor` and `awaiting_acceptance` of the open task `agent` holds, or
-    None when there is nobody to tell. A notice quotes the title, so a sponsor
+    """`sponsor`, `check_in_at` and `awaiting_acceptance` of the open task
+    `agent` holds, or None when there is nobody to tell. A notice quotes the title, so a sponsor
     who left the task's crew gets none."""
     task = db.query_one(
-        f"SELECT sponsor, visibility, crew_id, created_by, {_AWAITING} FROM tasks"  # noqa: S608 - _AWAITING is a module constant
+        f"SELECT sponsor, check_in_at, visibility, crew_id, created_by, {_AWAITING} FROM tasks"  # noqa: S608 - _AWAITING is a module constant
         " WHERE id = ? AND delegated_agent = ? AND status NOT IN ('done', 'void')",
         (task_id, agent),
     )

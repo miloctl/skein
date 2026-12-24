@@ -271,6 +271,50 @@ def test_a_stop_after_a_remote_write_keeps_its_audit_row(fresh_db, monkeypatch):
     assert row and "completed" in row["detail"]
 
 
+def test_a_stop_while_a_proposal_is_filed_keeps_its_audit_row(fresh_db, monkeypatch):
+    """The worker still files the proposal after the stop."""
+    import time
+
+    from app.agents import mcp_tools
+    from app.services import delegation, review, users
+
+    turn = {}
+    fingerprint, propose = mcp_tools.approval_fingerprint, review.propose_extension_invocation
+
+    def on_the_loop(*args, **kwargs):
+        turn.update(loop=asyncio.get_running_loop(), task=asyncio.current_task())
+        return fingerprint(*args, **kwargs)
+
+    def slow(*args, **kwargs):
+        turn["loop"].call_soon_threadsafe(turn["task"].cancel)
+        time.sleep(0.2)
+        return propose(*args, **kwargs)
+
+    users.ensure_user("boss")
+    delegation.set_authority("scout", "mcp-tool", "autonomous", actor="boss")
+    monkeypatch.setattr(mcp_tools, "approval_fingerprint", on_the_loop)
+    monkeypatch.setattr(review, "propose_extension_invocation", slow)
+    with pytest.raises(asyncio.CancelledError):
+        _run("write", scoped=True, agent="scout")
+    assert fresh_db.query_one("SELECT COUNT(*) AS n FROM pending_changes")["n"] == 1
+    audited = "SELECT detail FROM activity WHERE action = 'external_tool'"
+    assert "review_required" in fresh_db.query_row(audited)["detail"]
+
+
+@pytest.mark.parametrize(
+    ("level", "scoped"), [("autonomous", False), ("autonomous", True), ("forbidden", False)]
+)
+def test_a_remote_write_leaves_one_audit_row(fresh_db, level, scoped):
+    from app.services import delegation, users
+
+    users.ensure_user("boss")
+    delegation.set_authority("scout", "mcp-tool", level, actor="boss")
+    remote, _result = _run("write", scoped=scoped, agent="scout")
+    assert remote.called is (level == "autonomous" and not scoped)
+    audited = "SELECT COUNT(*) AS n FROM activity WHERE action = 'external_tool'"
+    assert fresh_db.query_one(audited)["n"] == 1
+
+
 def test_the_authority_card_offers_remote_tools(client):
     entities = client.get("/api/agents/entities").json()["entities"]
     assert any(e["entity"] == "mcp-tool" and e["label"] != "mcp-tool" for e in entities)

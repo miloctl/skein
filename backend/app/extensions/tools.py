@@ -169,51 +169,56 @@ async def execute_tool(
             if contribution.review_preview is not None
             else {}
         )
-        proposal = await asyncio.to_thread(
-            review.propose_extension_invocation,
-            "tool",
-            {
-                "tool": contribution.name,
-                "version": contribution.version,
-                "resource_type": resource.type,
-                "resource_id": resource.id,
-                "agent": context.agent,
-                "preview": preview,
-            },
-            invocation,
-            summary=f"Run governed tool {contribution.name}",
-            actor=context.agent or context.subject.name,
-            requested_by=context.subject.name,
-            policy_obligations=decision.obligations,
-            approver_groups=decision.approver_groups,
-            approver_capabilities=decision.approver_capabilities,
-            review_visibility=(
-                visibility_scope.PRIVATE
-                if review.requester_judges(
-                    context.subject.name
-                    if context.subject.kind == "human" and context.subject.strong
-                    else "",
-                    decision.approver_groups,
-                    decision.approver_capabilities,
-                )
-                else resource.classification
-                if resource.classification in visibility_scope.TIERS
-                else visibility_scope.WORKSPACE
-            ),
-            review_crew_id=int(resource.attributes.get("crew_id") or 0),
-            review_owner=context.subject.name,
-            policy_input=policy_input,
-        )
-        return await _finish_off_loop(
-            contribution,
-            context,
-            ToolExecution(
-                status="review_required",
-                error_code="review_required",
-                review_id=int(proposal["id"]),
-                **common,
-            ),
-        )
+
+        def file_proposal() -> ToolExecution:
+            proposal = review.propose_extension_invocation(
+                "tool",
+                {
+                    "tool": contribution.name,
+                    "version": contribution.version,
+                    "resource_type": resource.type,
+                    "resource_id": resource.id,
+                    "agent": context.agent,
+                    "preview": preview,
+                },
+                invocation,
+                summary=f"Run governed tool {contribution.name}",
+                actor=context.agent or context.subject.name,
+                requested_by=context.subject.name,
+                policy_obligations=decision.obligations,
+                approver_groups=decision.approver_groups,
+                approver_capabilities=decision.approver_capabilities,
+                review_visibility=(
+                    visibility_scope.PRIVATE
+                    if review.requester_judges(
+                        context.subject.name
+                        if context.subject.kind == "human" and context.subject.strong
+                        else "",
+                        decision.approver_groups,
+                        decision.approver_capabilities,
+                    )
+                    else resource.classification
+                    if resource.classification in visibility_scope.TIERS
+                    else visibility_scope.WORKSPACE
+                ),
+                review_crew_id=int(resource.attributes.get("crew_id") or 0),
+                review_owner=context.subject.name,
+                policy_input=policy_input,
+            )
+            return _finish(
+                contribution,
+                context,
+                ToolExecution(
+                    status="review_required",
+                    error_code="review_required",
+                    review_id=int(proposal["id"]),
+                    **common,
+                ),
+            )
+
+        # One step with its ledger row: a stop between the two leaves a proposal
+        # that no row explains.
+        return await asyncio.to_thread(file_proposal)
 
     from ..public.work import WorkItems, _bind_execution_context
 

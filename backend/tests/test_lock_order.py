@@ -1003,3 +1003,28 @@ def test_a_command_bridge_holds_its_chat(fresh_db, monkeypatch):
     taken = _row_locks(monkeypatch)
     session_log.log_exchange("t", "tester", "/briefing", "3 tasks")
     assert ("chat_threads", "t") in taken, taken
+
+
+def test_the_morning_sweep_holds_the_task_before_its_claim(fresh_db, monkeypatch):
+    """delegate_task holds the task first too. A claim taken before the task
+    deadlocks with a second sweep that waits for the claim."""
+    from app.services import agent_runner, delegation
+
+    users.ensure_user("research-agent", kind="agent")
+    users.ensure_user("tester")
+    task = work.create_task("late", actor="tester")["id"]
+    delegation.delegate_task(
+        task, agent="research-agent", sponsor="tester", check_in_at="2020-01-01", actor="tester"
+    )
+    order: list[str] = []
+    query, claim = db.query, db.claim_job
+
+    def spy(sql, params=()):
+        if "FROM tasks" in sql and "FOR UPDATE" in sql:
+            order.append(f"task {params[0]}")
+        return query(sql, params)
+
+    monkeypatch.setattr(db, "query", spy)
+    monkeypatch.setattr(db, "claim_job", lambda *a, **k: order.append("claim") or claim(*a, **k))
+    assert agent_runner.sweep()["swept"] == 1
+    assert order == [f"task {task}", "claim"]

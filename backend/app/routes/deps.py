@@ -479,6 +479,13 @@ def is_named_admin(user: str, groups: list[str]) -> bool:
 # A read registers the person without raising the action tally
 # (adoption.record_use).
 _READS = frozenset({"GET", "HEAD", "OPTIONS"})
+# A POST that only reads: its text must not be in a URL, which proxies log.
+_READ_POSTS = frozenset({"/api/capture/preview"})
+
+
+def roster_method(request: Request) -> str:
+    """The method for the roster row and the usage count."""
+    return "GET" if request.url.path in _READ_POSTS else request.method
 
 
 def _surface(request: Request, x_client: str) -> str:
@@ -495,9 +502,9 @@ def current_user(
 ) -> str:
     """Every resolved identity also counts toward adoption telemetry (day/
     user/surface tallies - reach of the tool, never content or output)."""
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     _stash(request, user, strong, groups, authentication_source(request, authorization, strong))
-    record_use(user, _surface(request, x_client), counts=request.method not in _READS)
+    record_use(user, _surface(request, x_client), counts=roster_method(request) not in _READS)
     return user
 
 
@@ -554,10 +561,10 @@ def strong_user(
     The self-asserted X-User header is never sufficient here. A personal API
     key or a validated OIDC sign-in both qualify: each one proves the caller
     is who the record says."""
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     _require_strong(strong)
     _stash(request, user, True, groups, authentication_source(request, authorization, True))
-    record_use(user, _surface(request, x_client), counts=request.method not in _READS)
+    record_use(user, _surface(request, x_client), counts=roster_method(request) not in _READS)
     return user
 
 
@@ -573,12 +580,12 @@ def admin_user(
     context strategy, backups, the full export. Self-scoped strong surfaces
     (own keys, private notes) stay on StrongUser: locking a person out of
     their own records is not a privilege boundary, it is a dead end."""
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     _require_strong(strong)
     _stash(request, user, True, groups, authentication_source(request, authorization, True))
     if not _is_admin(user, groups, request):
         raise HTTPException(status_code=403, detail=wording.not_administrator(user))
-    record_use(user, _surface(request, x_client), counts=request.method not in _READS)
+    record_use(user, _surface(request, x_client), counts=roster_method(request) not in _READS)
     return user
 
 

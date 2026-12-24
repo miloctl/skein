@@ -4604,7 +4604,7 @@ def _capture_tier(body: CaptureIn, user: str, request: Request, assigned_to: str
 
 
 @router.post("/capture/preview")
-def post_capture_preview(body: CaptureIn, user: CurrentUser, request: Request):
+def post_capture_preview(body: CaptureIn, user: CurrentUser, viewer: ViewerDep, request: Request):
     """What POST /capture would do with this body. It stores and logs nothing.
 
     The palette asks while the person types, because the date needs the team
@@ -4613,6 +4613,10 @@ def post_capture_preview(body: CaptureIn, user: CurrentUser, request: Request):
     with db.read_transaction():
         _kind, _entity, payload = capture.plan(body.text, actor=user)
         tier = _capture_tier(body, user, request, str(payload.get("assigned_to") or ""))
+        # Before the assignee: who is in a crew is shared inside it (_crew_for),
+        # and the check of the assignee answers that for any name.
+        if tier == scope.CREW and body.crew_id not in viewer.crew_ids:
+            raise db.NotFound(f"no crew #{body.crew_id} for {user}")
         refusal = capture.refusal(payload, actor=user, visibility=tier, crew_id=body.crew_id)
     # None: this kind takes no date. "": it takes one, and the line names none.
     return {"due_date": payload.get("due_date"), "refusal": refusal}

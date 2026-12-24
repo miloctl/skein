@@ -44,7 +44,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from .. import config, db
-from . import delegation, leases, usage, users
+from . import delegation, leases, usage, users, wording
 
 if TYPE_CHECKING:
     from ..extensions import ExtensionRegistry, PolicyEngine
@@ -165,9 +165,8 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
     Not bound to SKEIN_AGENT_RUNNER: that list limits what costs money, and a
     delegation wakes an agent without it.
     """
-    from .notifications import notify
+    from . import policy_context
 
-    cutoff = db.local_midnight_utc(db.today() - timedelta(days=QUIET_DAYS))
     touched = 0
     agents = [
         str(row["agent"])
@@ -177,99 +176,66 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
         )
     ]
     for agent in agents:
-        with db.transaction():
-            due = [
-                task
-                for task in _due(agent, policy)
+        for listed in _due(agent, policy):
+            task_id = int(listed["id"])
+            with db.transaction():
+                # The task first, the order of delegate_task. The list is a plain
+                # read: a handover or a submission since then tells the wrong
+                # person, and the claim below spends the date.
+                policy_context.hold_resource("task", task_id)
+                task = delegation.sponsor_to_tell(task_id, agent)
                 # Handed-in work waits for the sponsor, so a notice about it
                 # blames the agent for the sponsor's time.
-                if not task["awaiting_acceptance"]
-                and delegation.sponsor_to_tell(int(task["id"]), agent)
-            ]
-            # Check-in nags first, and the quiet loop skips those tasks, or one
-            # sweep sends the sponsor two notices. The claim key carries the
-            # date, so a moved check-in nags again.
-            today = db.local_day(db.now())
-            checked_in: set[int] = set()
-            for task in due:
-                if not task.get("check_in_at"):
-                    continue
-                if str(task["check_in_at"]) >= today:
-                    continue
-                checked_in.add(int(task["id"]))
-                if not db.claim_job(f"sweep-checkin:{task['id']}", str(task["check_in_at"])):
-                    continue
-
-                def checkin_body(
-                    source: dict,
-                    current_agent: str = agent,
-                    checkin: str = str(task["check_in_at"]),
-                ) -> str:
-                    return (
-                        f"{current_agent} holds task #{source['id']}"
-                        f" '{source['title']}' past its check-in date"
-                        f" {checkin}. Read the worklog and record a verdict,"
-                        " or set a new check-in date."
-                    )
-
-                notify(
-                    task["sponsor"],
-                    checkin_body,
-                    source_entity="task",
-                    source_id=int(task["id"]),
-                    tier="digest",
-                    link="/agents",
-                )
-                touched += 1
-            for task in due:
-                if int(task["id"]) in checked_in:
-                    continue
-                # A delegation younger than the window is new, not quiet.
-                delegated_at = _delegated_at(int(task["id"]))
-                if delegated_at and delegated_at >= cutoff:
-                    continue
-                notes = delegation.list_worklog(task["id"], limit=1, actor=agent)
-                last = notes[0] if notes else None
-                # no note at all: the agent recorded nothing since it began
-                if last and last["created_at"] >= cutoff:
-                    continue
-                note = str(last["note"]) if last else ""
-                said = (
-                    (
-                        f" Last note: {note[:120]}\u2026"
-                        if len(note) > 120
-                        else f" Last note: {note}"
-                    )
-                    if note
-                    else " No progress note yet."
-                )
-                # Once per task and ISO week, or the daily sweep repeats one
-                # sentence. Claimed only when there is something to send.
-                iso = db.today().isocalendar()
-                if not db.claim_job(f"sweep-quiet:{task['id']}", f"{iso.year}-W{iso.week:02d}"):
-                    continue
-
-                def quiet_body(
-                    source: dict,
-                    current_agent: str = agent,
-                    last_note: str = said,
-                ) -> str:
-                    return (
-                        f"{current_agent} holds task #{source['id']} '{source['title']}'"
-                        f" with no progress note for {QUIET_DAYS}"
-                        f" day{'' if QUIET_DAYS == 1 else 's'}.{last_note}"
-                    )
-
-                notify(
-                    task["sponsor"],
-                    quiet_body,
-                    source_entity="task",
-                    source_id=int(task["id"]),
-                    tier="digest",
-                    link="/agents",
-                )
-                touched += 1
+                if task and not task["awaiting_acceptance"]:
+                    touched += _nag(task_id, agent, task["sponsor"], str(task["check_in_at"] or ""))
     return {"swept": touched, "agents": len(agents)}
+
+
+def _nag(task_id: int, agent: str, sponsor: str, check_in_at: str) -> bool:
+    """Send the one notice that is due for this task, and say whether it went.
+
+    A passed check-in date comes first, and it replaces the quiet notice, or one
+    sweep sends the sponsor two."""
+    from .notifications import notify
+
+    if check_in_at and check_in_at < db.local_day(db.now()):
+        # the date is in the key, so a moved check-in nags again
+        if not db.claim_job(f"sweep-checkin:{task_id}", check_in_at):
+            return False
+        said = (
+            f" past its check-in date {check_in_at}. Read the worklog and record a verdict,"
+            " or set a new check-in date."
+        )
+    else:
+        cutoff = db.local_midnight_utc(db.today() - timedelta(days=QUIET_DAYS))
+        # A delegation younger than the window is new, not quiet.
+        delegated_at = _delegated_at(task_id)
+        if delegated_at and delegated_at >= cutoff:
+            return False
+        notes = delegation.list_worklog(task_id, limit=1, actor=agent)
+        # no note at all: the agent recorded nothing since it began
+        if notes and notes[0]["created_at"] >= cutoff:
+            return False
+        # Once per task and ISO week, or the daily sweep repeats one sentence.
+        # Claimed only when there is something to send.
+        iso = db.today().isocalendar()
+        if not db.claim_job(f"sweep-quiet:{task_id}", f"{iso.year}-W{iso.week:02d}"):
+            return False
+        note = str(notes[0]["note"]) if notes else ""
+        last = f"Last note: {note[:120]}{'\u2026' if len(note) > 120 else ''}"
+        said = (
+            f" with no progress note for {wording.count(QUIET_DAYS, 'day')}."
+            f" {last if note else 'No progress note yet.'}"
+        )
+    notify(
+        sponsor,
+        lambda source: f"{agent} holds task #{source['id']} '{source['title']}'{said}",
+        source_entity="task",
+        source_id=task_id,
+        tier="digest",
+        link="/agents",
+    )
+    return True
 
 
 def _refused(agent: str, reason: str) -> dict:

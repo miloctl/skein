@@ -49,7 +49,7 @@ keeps its existing `minimum_core` and needs no change.
 - The Operations card in Settings shows the version of the backend and of the frontend. Before, no page showed a version.
 - The digest line about several stale jobs, the message of a flock with no answer, and the messages about a bad model menu or provider now send you to `/api/health`. Before, they named `/health`, which does not have that information.
 - Pages answer faster when many people have a chat open. The identity checks of one read request now share one read of the roster. Before, each check read it again, up to nine times. A deactivated person is still refused on the next request.
-- An open private shared chat now asks only for the newest run of each agent. Before, it received up to 1,000 runs every 2 seconds. `GET /api/shared-chats/{id}/agent-runs` without `after` now returns only those runs. With `after` it is unchanged.
+- An open private shared chat now asks only for the newest run of each agent. Before, it received up to 1,000 runs every 2 seconds. `GET /api/shared-chats/{id}/agent-runs` without `after`, or with `after=0`, now returns only those runs. With a later message id it is unchanged.
 - The list of private shared chats refreshes every 30 seconds, when you come back to the tab, and after an action in a chat. Before, it refreshed every 5 seconds. A new invitation, or a message in a room that is not open, can take up to 30 seconds to show.
 - Engagement health, the engagement page, the "Needs a call" queue and the context pack read only the tasks of open engagements. Before, they read every task, and the engagement page did it twice. The answers are the same.
 - With embeddings on, a search holds 200 vectors in memory at a time. Before, it loaded all of them, and a large workspace could pass the memory limit of the pod. The results are the same, and a search is not faster.
@@ -62,6 +62,8 @@ keeps its existing `minimum_core` and needs no change.
 - A failed extension event is tried again after one minute, then after about 4, 16 and 64 minutes, so the default of five tries covers about 85 minutes. Before, an outage of about five minutes lost the event. While an event waits, later events of the same resource wait behind it for that subscriber, so the other system never goes back to an older state.
 - The `extension-events` job on `/api/health` stays an error while an event waits, and for one day after an event is dead. Before, it turned green one minute after the loss.
 - A private cron job that also sets an option of the scheduler, such as `misfire_grace_time`, now runs. Before, each run failed before it started.
+- An agent that reads your My Day in a chat and sees a record that only you or your crew can read now asks you before it calls a remote tool, and its proposals wait for you and not for the team. Before, only a private note or comment had this effect, and the text of a private blocker or question could leave with the next remote call.
+- If you stop a chat while a private or remote tool files its proposal, the proposal now always has its audit row.
 
 ### Operations
 

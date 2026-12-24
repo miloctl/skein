@@ -1547,3 +1547,39 @@ def test_the_daily_run_holds_only_the_wake_contract(fresh_db, monkeypatch):
     )
     agent_runner.run()
     assert [kw.get("allowed_tools") for kw in seen] == [WAKE_TOOLS]
+
+
+@pytest.mark.parametrize("check_in_at", ["", "2020-01-01"])
+@pytest.mark.parametrize("change", ["handover", "submission", "new check-in"])
+def test_the_sweep_acts_on_the_task_as_it_is_now(
+    fresh_db, monkeypatch, aged_delegation, change, check_in_at
+):
+    """A person can hand the work over, or the agent can hand it in, after the
+    sweep read its list. The first sponsor then hears about another person's
+    work, and the check-in date is spent."""
+    from app.services.users import ensure_user
+
+    ensure_user("mira")
+    task = _delegated("research-agent")
+
+    def delegate(sponsor, date):
+        delegation.delegate_task(
+            task, agent="research-agent", sponsor=sponsor, check_in_at=date, actor="tester"
+        )
+
+    delegate("tester", check_in_at)
+    listed = agent_runner._due("research-agent")
+    if change == "handover":
+        delegate("mira", check_in_at)
+    elif change == "submission":
+        delegation.submit_completion(task, "the vendor answered", actor="research-agent")
+    else:
+        delegate("tester", "2999-01-01")
+    monkeypatch.setattr(agent_runner, "_due", lambda *_a: listed)
+    agent_runner.sweep()
+
+    assert len(_told("tester")) == (change == "new check-in")
+    assert not any("check-in" in message for message in _told("tester"))
+    assert len(_told("mira")) == (change == "handover")
+    if change != "handover":
+        assert db.query("SELECT 1 FROM job_runs WHERE job LIKE 'sweep-checkin:%'") == []
