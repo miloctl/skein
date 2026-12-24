@@ -59,7 +59,8 @@ side effect review-gated, every model call accounted per member.
   other's sections. Synthesis is the only merge point.
 - **No new identity kind.** A flock is not an identity and never writes as
   itself. Members are the identities - their slugs already exist in the
-  authority matrix and trust scores.
+  authority matrix and trust scores. A task or a routine cannot be delegated
+  to a flock. Delegate it to a member.
 - **No runtime CRUD.** Flock definitions are files edited like code (the
   playbooks precedent). No POST /api/flocks.
 

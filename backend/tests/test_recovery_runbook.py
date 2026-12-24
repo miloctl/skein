@@ -113,7 +113,7 @@ def _queued_work(db, monkeypatch):
         if index == 0:
             assert agent_wakeups.claim_next()["status"] == "running"
     assert db.query_row("SELECT rerun_requested FROM agent_wakeups")["rerun_requested"] == 1
-    other = sorted(personas.bench_slugs())[1]
+    other = sorted(personas.delegate_slugs())[1]
     users.ensure_agent_identity(other)
     task = work.create_task(title="Pending delegation", actor="restore-owner")
     delegation.delegate_task(task["id"], other, "restore-owner", actor="restore-owner")

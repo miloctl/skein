@@ -640,13 +640,17 @@ def get_theme(name: str) -> str:
 
 
 def delegatable_content() -> set[str]:
-    """Folded content names that can hold a delegated task."""
-    return _accepted_content_machine_claims()
+    """Folded content names that can hold a delegated task. No flock: the
+    runner knows personas only, so a flock's turn runs a generic agent under
+    the name of the group."""
+    from . import personas
+
+    return {fold(slug) for slug in personas.delegate_slugs()}
 
 
 def is_delegatable_agent_identity(name: str, owner: str, content: set[str] | None = None) -> bool:
     """`content` is delegatable_content(), for a caller in a loop: without it
-    each content agent reads all persona and flock files again."""
+    each content agent reads all persona files again."""
     if owner in ("", GENERIC_AGENT_OWNER):
         return True
     if owner == "core":
