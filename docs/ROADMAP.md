@@ -963,3 +963,9 @@ were repaired in the same pass. What follows was found and not repaired.
   model entry and `SKEIN_MODEL_PARAMS` can set them. Claude 4.7 and later
   accept only the defaults already, so the loss is on 4.6 and earlier. Decide
   what a stored temperature does then, and remove the cap.
+- **Move to the replacements that Strands 2 needs** - `backend/pyproject.toml`
+  caps `strands-agents` below 2. Version 2 removes the `conversation_manager`
+  parameter, `ContextOffloader` and `FileSessionManager`, and the newest 1.x
+  warns about each. Trigger: a release date for version 2. Then use its
+  `context_manager` in `agents/team_agent.py` and qualify stored sessions with
+  `scripts/check-session-upgrade.py`.

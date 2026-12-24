@@ -78,6 +78,7 @@ keeps its existing `minimum_core` and needs no change.
 - On the first morning after the upgrade, sponsors can get one notice for each old open delegation. `SKEIN_AGENT_RUNNER` still limits only the daily run, which costs money.
 - At startup, the server log warns about each policy rule action that Skein owns and does not use, and about each rule with no `skein_policy_actions`. Before, a rule with a wrong name never ran, and nothing showed it.
 - A fault in a private tool or workflow action now reaches the server log with its name, class and traceback. An omitted MCP tool names its first wrong field, never the value. Before, the log had no cause.
+- The backend package now refuses Strands Agents SDK 2, which is not released yet. It removes three parts that Skein uses, and a new install without the lock would take it on the day of its release.
 
 ## 0.6.20 - 2026-12-23
 

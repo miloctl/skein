@@ -10,7 +10,9 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 dependencies = [
     # Older Strands releases require MCP 1.x, which lacks our server/client API.
-    "strands-agents[anthropic,openai,ollama]>=1.63.0",
+    # Strands 2 removes conversation_manager, ContextOffloader and
+    # FileSessionManager. agents/team_agent.py and session_store.py use them.
+    "strands-agents[anthropic,openai,ollama]>=1.63.0,<2",
     # anthropic 2 sends API version 2026-10-21, which refuses temperature,
     # top_p and top_k: a persona that sets a temperature then fails on Claude.
     "anthropic<2",
