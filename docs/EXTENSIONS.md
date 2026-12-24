@@ -809,6 +809,11 @@ unsupported for a scheduled job. Use `JobExecutionContext.run_id` as the
 idempotency key for external writes in that run. Each scheduled run has its own
 value. Do not parse it.
 
+A random delay (`jitter`) does not change which run it is. An interval job runs
+at most one time in each interval, for all workers together. If a cron job has
+a fixed hour, it runs one time in the hour that autumn repeats. If its hour is
+`*`, it runs in both.
+
 The core unattended agent job receives the composed registry and policy
 engine. The scheduler action is the outer gate. Each agent tool is a second
 gate that uses the active agent subject, tool risk, and project context.
