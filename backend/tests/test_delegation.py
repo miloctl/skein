@@ -540,6 +540,33 @@ def test_mission_control_marks_machine_owned_identities_not_delegatable(client):
     assert row["identity_owner"] == "mcp" and row["delegatable"] is False
 
 
+def test_mission_control_reads_the_content_files_once_for_all_agents(client, fresh_db, monkeypatch):
+    """One read of the persona folder costs about 20 ms, and the task panel
+    loads this list. A read for each agent makes the panel wait a second."""
+    from app.services import delegation, personas, users
+
+    scans = []
+    real = personas._persona_files
+    monkeypatch.setattr(personas, "_persona_files", lambda: scans.append(1) or real())
+
+    rows = delegation.mission_control()
+    whole_bench = len(scans)
+    assert sum(row["identity_owner"] == "content" for row in rows) > 20
+    # the shared set answers as a lookup of one name does
+    assert all(
+        row["delegatable"]
+        == users.is_delegatable_agent_identity(row["agent"], row["identity_owner"])
+        for row in rows
+    )
+
+    fresh_db.execute(
+        "UPDATE users SET active = 0 WHERE identity_owner = 'content' AND name <> 'code-reviewer'"
+    )
+    scans.clear()
+    assert len(delegation.mission_control()) < len(rows)
+    assert len(scans) == whole_bench
+
+
 def test_reassign_ends_delegation(client, fresh_db):
     # the roster rule on assignees (services/work.py): a task is assigned only to a teammate
     from app.services import users as _roster

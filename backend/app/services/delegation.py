@@ -10,6 +10,7 @@ from .. import config, db
 from ..agents.identity import refuse_when_consultative
 from . import scope
 from .users import (
+    delegatable_content,
     ensure_agent_identity,
     fold,
     is_active,
@@ -933,6 +934,8 @@ def mission_control() -> list[dict]:
     agents = db.query(
         "SELECT name, identity_owner FROM users WHERE kind = 'agent' AND active = 1 ORDER BY name"
     )
+    # Once per request and never kept: persona files are read live.
+    content = delegatable_content()
     out = []
     for a in agents:
         name = a["name"]
@@ -950,7 +953,7 @@ def mission_control() -> list[dict]:
             {
                 "agent": name,
                 "identity_owner": a["identity_owner"],
-                "delegatable": is_delegatable_agent_identity(name, a["identity_owner"]),
+                "delegatable": is_delegatable_agent_identity(name, a["identity_owner"], content),
                 "open_tasks": open_tasks["n"] if open_tasks else 0,
                 "pending_proposals": pending["n"] if pending else 0,
                 "last_seen": last["ts"] if last else None,
