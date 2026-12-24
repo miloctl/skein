@@ -982,7 +982,7 @@ def test_a_chat_turn_asks_the_database_off_the_event_loop(client, monkeypatch):
     from conftest import watch_loop_queries
 
     seen = watch_loop_queries(monkeypatch, client.portal.call(threading.get_ident))
-    for message in ("hello", "/flock engineering assess this", "/delta"):
+    for message in ("hello", "q: mira - is it ready?", "/flock engineering assess this", "/delta"):
         sent = client.post("/api/chat", json={"thread_id": "t-loop", "message": message})
         assert '"type": "error"' not in sent.text
     assert seen == set()

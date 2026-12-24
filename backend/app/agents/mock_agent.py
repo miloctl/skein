@@ -68,7 +68,9 @@ class MockAgent:
             agent_actor = self.persona or "agent"
             # the default of a REST capture (routes/api.py::_personal_default)
             tier = scope.PRIVATE if strong_requester() else scope.WORKSPACE
-            kind, entity, payload = capture.plan(text, actor=self.user, origin="agent")
+            kind, entity, payload = await run_in_threadpool(
+                capture.plan, text, actor=self.user, origin="agent"
+            )
             payload["visibility"] = tier
             # off the event loop, which carries every open chat stream
             encoded = await run_in_threadpool(
