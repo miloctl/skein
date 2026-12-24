@@ -98,29 +98,35 @@ def refs(text: str, *, quoted: bool = True) -> list[dict]:
     return out
 
 
-def _quoted_record(receipt: dict) -> tuple[str, int] | None:
-    """The one record whose text a finding holds, read from its receipt."""
+def _quoted_records(receipt: dict) -> list[tuple[str, int]] | None:
+    """The records whose text a finding holds, read from its receipt. None if
+    the receipt has a title and names no record, because nothing can judge it."""
     for key, value in receipt.items():
-        entity = key.removesuffix("_id")
-        # task_abandoned stores the task itself.
-        record_id = value.get("id") if isinstance(value, dict) else value
-        if entity in TARGETS and isinstance(record_id, int):
-            return entity, record_id
-    return None
+        entity = key.removesuffix("_ids").removesuffix("_id")
+        # task_abandoned stores the task itself, meeting_no_outcome a list
+        found = value.get("id") if isinstance(value, dict) else value
+        rows = found if isinstance(found, list) else [found]
+        ids = [row for row in rows if isinstance(row, int)]
+        if entity in TARGETS and ids and len(ids) == len(rows):
+            return [(entity, i) for i in ids]
+    return None if "title" in receipt else []
 
 
 def findings_to_show(
     receipts: dict[int, dict], viewer: scope.Viewer, resource_filter: ResourceFilter
 ) -> set[int]:
-    """The findings, given as id -> receipt, whose quoted record this reader
-    can read and the rules permit. A finding's message holds the text of that
-    record, so a decision about the finding alone publishes it."""
-    quoted = {fid: _quoted_record(receipt) for fid, receipt in receipts.items()}
-    contexts = policy_context.resource_contexts([q for q in quoted.values() if q], viewer)
+    """The findings, given as id -> receipt, whose quoted records this reader
+    can read and the rules permit. A finding's message holds the text of those
+    records, so a decision about the finding alone publishes it."""
+    quoted = {fid: _quoted_records(receipt) for fid, receipt in receipts.items()}
+    contexts = policy_context.resource_contexts(
+        [record for records in quoted.values() for record in records or []], viewer
+    )
     return {
         fid
-        for fid, record in quoted.items()
-        if record is None or (record in contexts and resource_filter(*record, contexts[record]))
+        for fid, records in quoted.items()
+        if records is not None
+        and all(r in contexts and resource_filter(*r, contexts[r]) for r in records)
     }
 
 

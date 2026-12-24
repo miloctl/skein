@@ -232,6 +232,9 @@ def _finding_receipt(finding: dict) -> str:
             parts.append(f"{stem} #{value}")
         elif isinstance(value, dict) and key in refs.TARGETS:
             parts.append(f"{key} #{value.get('id')}")
+        elif key.endswith("_ids") and key[:-4] in refs.TARGETS:
+            # The rule also stores the number.
+            continue
         elif isinstance(value, list):
             # A rule can store whole rows (review_stall). Only their count is in
             # the queue: no workplace rule judged each row.

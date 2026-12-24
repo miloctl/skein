@@ -3,6 +3,7 @@ word and not a quoted title, and each reference links only for a reader who
 may open the record it names."""
 
 import re
+from datetime import timedelta
 from pathlib import Path
 
 from conftest import authored_repo_root
@@ -93,6 +94,59 @@ def test_a_named_finding_is_judged_by_the_record_it_quotes(fresh_db):
     ):
         assert [r["id"] for r in named] == [found[False]]
         assert CANARY not in body.text
+
+
+def test_a_finding_about_a_meeting_series_is_judged_by_its_meetings(fresh_db):
+    """The message quotes the title, and one title can be on two projects."""
+    import json
+
+    from test_policy_axis import CANARY, _app, _engagements
+
+    from app import db
+    from app.services import comments, insights, intervention, schedule, scope, work
+
+    std, reg = _engagements("mallory")
+    past = [(db.today() - timedelta(days=7 * n)).isoformat() + "T10:00" for n in (1, 2, 3)]
+    for title, projects in (
+        ("Open sync", (std, std, std)),
+        (f"Sync {CANARY}", (reg, reg, reg)),
+        ("Mixed sync", (std, std, reg)),
+    ):
+        for at, project in zip(past, projects, strict=True):
+            schedule.schedule_event(title, at, engagement_id=project, actor="mallory")
+    insights.run_findings()
+    found = {
+        f["receipt"]["title"]: f["id"]
+        for f in insights.list_findings()
+        if f["rule_id"] == "meeting_no_outcome"
+    }
+    assert len(found) == 3
+    words = " ".join(f"finding #{i}" for i in found.values())
+    task = work.create_task("standard", engagement_id=std, actor="mallory")["id"]
+    comments.add_comment(words, actor="mallory", task_id=task)
+
+    def linked():
+        with TestClient(_app(), headers={"X-User": "mallory"}) as c:
+            assert c.get("/api/findings").status_code == 403
+            thread = c.get(f"/api/tasks/{task}/comments")
+            assert CANARY not in thread.text
+            return [r["id"] for r in thread.json()[0]["refs"]]
+
+    assert linked() == [found["Open sync"]]
+    queued = intervention.interventions(
+        scope.Viewer("mallory", True),
+        resource_filter=lambda _entity, _id, context: context.get("project_type") != "regulated",
+    )
+    shown = [row["entity_id"] for row in queued if row["entity"] == "finding"]
+    assert "event ids" not in str(queued)
+    assert found["Open sync"] in shown
+    assert not {found[f"Sync {CANARY}"], found["Mixed sync"]} & set(shown)
+    # a finding from before the ids were stored names no meeting to judge
+    old = {"title": "Open sync", "instances": 3}
+    db.execute(
+        "UPDATE findings SET receipt = ? WHERE id = ?", (json.dumps(old), found["Open sync"])
+    )
+    assert linked() == []
 
 
 def test_every_target_has_a_page_in_the_frontend():
