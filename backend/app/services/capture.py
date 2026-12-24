@@ -289,9 +289,15 @@ def capture(
     return receipt
 
 
-def refusal(payload: dict, *, actor: str, visibility: str, crew_id: int) -> str:
+def refusal(
+    payload: dict, viewer: scope.Viewer, *, actor: str, visibility: str, crew_id: int
+) -> str:
     """The sentence capture() refuses this plan() payload with, or "". The
     palette shows it before the person files."""
+    # Before the assignee: who is in a crew is shared inside it, and the check of
+    # the assignee answers that for any name.
+    if visibility == scope.CREW and crew_id not in viewer.crew_ids:
+        return f"no crew #{crew_id} for {actor}"
     try:
         db.validate_date("due_date", payload.get("due_date", ""), allow_clear=False)
         scope.assert_readable_by(

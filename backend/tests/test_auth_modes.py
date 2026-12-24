@@ -1114,6 +1114,8 @@ def test_a_read_that_holds_its_body_open_gets_no_answer_after_a_deactivation(cli
     """main.py::BodyCap reads the body after the perimeter let the caller in. A
     person who opens a request and sends the last byte after the offboarding
     must meet the wall of routes/deps.py with today's roster."""
+    from concurrent.futures import ThreadPoolExecutor
+
     from app.routes.deps import INACTIVE
     from app.services.users import ensure_user, set_active
 
@@ -1122,7 +1124,9 @@ def test_a_read_that_holds_its_body_open_gets_no_answer_after_a_deactivation(cli
 
     def held():
         yield b"{"
-        set_active("ava", False, actor="ops")
+        # the server reads this body on its event loop
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(set_active, "ava", False, actor="ops").result()
         yield b"}"
 
     refused = client.request("GET", WALLED, headers=key, content=held())

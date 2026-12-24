@@ -383,11 +383,11 @@ def test_a_preview_names_no_member_of_a_crew_to_an_outsider(client, fresh_db):
     for headers in (outsider, {"X-User": "ava"}):
         member, stranger = (ask("/api/capture/preview", n, headers) for n in ("mira", "bo"))
         assert member == stranger
-        assert member[0] == 404
+        assert member[1]["refusal"].startswith(f"no crew #{crew} for")
     crews.remove_member(crew, "ava", actor="mira")
     left = {"Authorization": f"Bearer {create_key('ava', 'k')['key']}"}
-    assert ask("/api/capture/preview", "mira", left)[0] == 404
-    assert ask("/api/capture/preview", "mira", left) == ask("/api/capture", "mira", left)
+    shown = ask("/api/capture/preview", "mira", left)[1]["refusal"]
+    assert ask("/api/capture", "mira", left) == (404, {"detail": shown})
 
 
 def test_a_preview_is_a_read_for_the_roster_and_for_the_usage_count(client, fresh_db, monkeypatch):

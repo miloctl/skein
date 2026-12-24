@@ -986,3 +986,12 @@ def test_a_question_for_a_teammate_is_filed_from_chat(client):
     _read_chat(client, "q: mira - is it ready?")
     rows = db.query("SELECT question, assigned_to FROM questions")
     assert rows == [{"question": "is it ready?", "assigned_to": "mira"}]
+
+
+def test_a_turn_that_ends_normally_uses_no_exception_of_the_event_loop(client, _loop_queries):
+    """conftest.py excuses the close and the release of a STOPPED stream. A
+    normal turn on them holds every open chat for its writes."""
+    _loop_queries.excused.clear()
+    for message in ("hello", "/flock engineering assess this", "/delta"):
+        assert '"type": "done"' in _read_chat(client, message)
+    assert _loop_queries.excused == []

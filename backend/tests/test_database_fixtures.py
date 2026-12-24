@@ -549,7 +549,7 @@ def test_a_database_call_on_the_event_loop_fails_its_test(fresh_db, _loop_querie
         fresh_db.query("SELECT 1")
 
     asyncio.run(of_the_test())
-    assert _loop_queries == []
+    assert _loop_queries.faults == []
     asyncio.run(application["handler"](fresh_db))
-    assert _loop_queries[0].startswith("probe.py:handler > probe.py:ask")
-    _loop_queries.clear()
+    assert _loop_queries.faults[0].startswith("probe.py:handler > probe.py:ask")
+    _loop_queries.faults.clear()

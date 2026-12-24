@@ -59,6 +59,7 @@ os.environ["SKEIN_BACKUP_MIRROR"] = ""
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import psycopg
 import pytest
@@ -387,21 +388,20 @@ _LOOP_EXCEPTIONS = {
 @pytest.fixture(scope="session", autouse=True)
 def _loop_queries():
     """The database calls that application code makes on an event loop, as call
-    chains. A call by a function of a test is not such a call.
+    chains. A call by a coroutine of a test is not such a call.
     It sees db.pool() only: not a query on a transaction that is already open,
     and no other blocking call."""
     from app import db
 
-    real, seen = db.pool, []
+    real, seen = db.pool, SimpleNamespace(faults=[], excused=[])
 
     def pool():
         with contextlib.suppress(RuntimeError):
             asyncio.get_running_loop()
             stack = [f for f, _ in traceback.walk_stack(sys._getframe(1))]
             on_loop = inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-            # up to the coroutine that made the call
-            end = next((i for i, f in enumerate(stack) if f.f_code.co_flags & on_loop), len(stack))
-            of_a_test = any("/tests/" in f.f_code.co_filename for f in stack[: end + 1])
+            caller = next((f for f in stack if f.f_code.co_flags & on_loop), None)
+            of_a_test = caller is not None and "/tests/" in caller.f_code.co_filename
             # asyncio.run() by application code is a loop of its own on a worker
             # thread, and no chat stream is on it.
             files = [f.f_code.co_filename for f in stack]
@@ -412,8 +412,9 @@ def _loop_queries():
                 for f in reversed(stack)
                 if "/app/" in f.f_code.co_filename
             )
-            if not (of_a_test or own_loop or any(part in chain for part in _LOOP_EXCEPTIONS)):
-                seen.append(chain)
+            if not (of_a_test or own_loop):
+                excused = any(part in chain for part in _LOOP_EXCEPTIONS)
+                (seen.excused if excused else seen.faults).append(chain)
         return real()
 
     db.pool = pool
@@ -426,9 +427,10 @@ def _no_database_call_on_the_event_loop(_loop_queries):
     """One loop carries every open chat stream, so a wait for a connection there
     stops them all. Collected and not raised: the chat turns an exception into
     an answer."""
-    _loop_queries.clear()
+    _loop_queries.faults.clear()
     yield
-    assert _loop_queries == [], "use run_in_threadpool, or name the exception in conftest.py"
+    faults = _loop_queries.faults
+    assert faults == [], "use run_in_threadpool, or name the exception in conftest.py"
 
 
 @pytest.fixture()

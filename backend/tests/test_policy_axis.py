@@ -692,7 +692,8 @@ def test_every_bare_route_literal_is_accounted_for():
         ("POST", "/api/admin/backup"),
         ("GET", "/api/review/stranded"),
         ("POST", "/api/review/seen"),
-        # parses the caller's own unfiled text and reads no row but the roster
+        # parses the caller's own unfiled text, and reads only the roster and
+        # the crews that the caller is in
         ("POST", "/api/capture/preview"),
         ("POST", "/api/notifications/read"),
         ("GET", "/api/chats"),
