@@ -50,6 +50,12 @@ keeps its existing `minimum_core` and needs no change.
 - The list of private shared chats refreshes every 30 seconds, when you come back to the tab, and after an action in a chat. Before, it refreshed every 5 seconds. A new invitation, or a message in a room that is not open, can take up to 30 seconds to show.
 - Engagement health, the engagement page, the "Needs a call" queue and the context pack read only the tasks of open engagements. Before, they read every task, and the engagement page did it twice. The answers are the same.
 - With embeddings on, a search holds 200 vectors in memory at a time. Before, it loaded all of them, and a large workspace could pass the memory limit of the pod. The results are the same, and a search is not faster.
+- My Day, the header count, the tab title and `skein attention` now count work that an agent submitted for your verdict. Before, it sat under Team queues with "Nobody assigned these to you". The notice opens that proposal, not the general queue. A proposal that waits on you also shows when 50 older ones are in the queue.
+- A promise or decision that you kept to yourself or to a crew is on your My Day and in its count. Before, only the ones that the whole team can read were raised. A workplace policy now filters these rows too.
+- A date at the end of a `todo:`, `promised:` or `awaiting:` line is its due date. Quick capture and pasted notes read `by 2026-12-25` and `by Friday`, with or without end punctuation. The palette preview, the receipt and `skein capture` show the date or "no due date". Before, `by Friday` and a date with a period were not read as dates, and a task took no date.
+- My Day tasks show the due date, or "overdue". Before, a late task was first in the list with no reason given.
+- Quick capture says when nobody else can act on a question or a request. At "only you", one button makes that one record visible to the roster, and the remembered choice does not change. A question that the server refuses now previews as "will not file" with the reason. The receipt names the audience.
+- You can mark your promise kept or missed on My Day. "Missed" takes a second press, also on Plan the week, because the verdict is final. Before, a promise that was due soon needed Work → Health with Management view on.
 
 ### Operations
 
