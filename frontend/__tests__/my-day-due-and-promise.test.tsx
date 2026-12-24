@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-/** A dated row says its date, or that it is late. */
+/** A dated row says its date, or that it is late, and a promise is settled on
+ *  the row that asks for it. */
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
 
@@ -47,6 +48,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
 vi.mock("next/navigation", () => ({ usePathname: () => "/" }));
 
 import MyDay from "@/app/page";
+import { getStatus } from "@/lib/status";
 
 let settled = false;
 beforeEach(() => {
@@ -60,7 +62,7 @@ beforeEach(() => {
       return Promise.resolve({});
     }
     if (path === "/api/briefing")
-      return Promise.resolve(settled ? { ...briefing, attention: [] } : briefing);
+      return Promise.resolve(settled ? { ...briefing, attention: [], attention_total: 0 } : briefing);
     if (path.startsWith("/api/field-guide/hint"))
       return Promise.resolve({ suggestion: null, tied_count: 0, total: 1 });
     if (path.startsWith("/api/delta"))
@@ -69,6 +71,8 @@ beforeEach(() => {
   });
 });
 
+const verdicts = () =>
+  mocks.api.mock.calls.filter(([, o]) => o?.method).map(([path, o]) => [path, JSON.parse(o.body)]);
 const button = (name: RegExp) => screen.findByRole("button", { name });
 
 describe("the due date on a My Day task", () => {
@@ -83,5 +87,34 @@ describe("the due date on a My Day task", () => {
     const week = screen.getByText(/Due within a week/).textContent;
     expect(week).toContain("#1 Renew the cert (due 2026-12-10 · overdue)");
     expect(week).toContain("#2 Send the deck (due 2026-12-24)");
+  });
+});
+
+describe("the promise row on My Day", () => {
+  it("records a kept promise in one press", async () => {
+    render(<MyDay />);
+    fireEvent.click(await button(/^mark kept: promise #7/));
+    await waitFor(() => expect(verdicts()).toEqual([["/api/promises/7/status", { status: "kept" }]]));
+    expect(await screen.findByText(/nothing is waiting on you/)).toBeTruthy();
+    expect(getStatus()?.message).toBe("Promise #7 marked kept.");
+  });
+
+  it("asks before it records a missed one, because the verdict is final", async () => {
+    render(<MyDay />);
+    fireEvent.click(await button(/^mark missed…/));
+    expect(screen.getByText("You cannot undo this.")).toBeTruthy();
+    expect(verdicts()).toEqual([]);
+
+    const cancel = await button(/^cancel/);
+    expect(document.activeElement).toBe(cancel);
+    fireEvent.click(cancel);
+    const again = await button(/^mark missed…/);
+    await waitFor(() => expect(document.activeElement).toBe(again));
+
+    fireEvent.click(again);
+    fireEvent.click(await button(/^mark missed: promise #7/));
+    await waitFor(() =>
+      expect(verdicts()).toEqual([["/api/promises/7/status", { status: "missed" }]]),
+    );
   });
 });

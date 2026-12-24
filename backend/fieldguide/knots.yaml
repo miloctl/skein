@@ -521,8 +521,8 @@ knots:
     knot: Ashley Stopper
     set: stoppers
     pitch: Open promises are noise until settled - kept, missed, or withdrawn all count.
-    how: Work → Health, the Promises card. Honest beats pretty.
-    link: /portfolio
+    how: "On My Day, select mark kept or mark missed on your promise. Work → Plan the week has the same buttons for an overdue one. For all other promises, open Work → Health, turn on Management view, and use the Promises card."
+    link: /
     since: 2026-07-31
 
   - id: resolve_blocker

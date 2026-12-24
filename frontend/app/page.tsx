@@ -23,6 +23,7 @@ import { DueDate } from "@/components/due-date";
 import { RecentChanges } from "@/components/recent-changes";
 import { PeekLink } from "@/components/task-peek";
 import { PersonInput } from "@/components/person-input";
+import { PromiseVerdict } from "@/components/promise-verdict";
 import { isDatalistPick } from "@/lib/datalist-pick";
 import { taskRef } from "@/lib/task-ref";
 import { ShortcutText } from "@/components/shortcut";
@@ -992,6 +993,15 @@ export default function MyDay() {
                               >
                                 {a.reason}
                               </span>
+                              {a.kind === "promise" && (
+                                <span className="ml-2 block">
+                                  <PromiseVerdict
+                                    id={a.ref_id}
+                                    label={a.label}
+                                    onDone={reloadAfterAction}
+                                  />
+                                </span>
+                              )}
                               {a.kind === "question" && (
                                 <span className="ml-2 mt-0.5 block text-xs text-ink-3">
                                   {questionAction?.id === a.ref_id ? (
