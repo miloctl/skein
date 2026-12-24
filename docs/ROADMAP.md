@@ -391,7 +391,7 @@ Still open from that review:
 - **G6's evidence pack** - trigger unchanged: worth building when a
   real promotion decision is near, and that needs verdict volume the
   runner has not produced yet (`SKEIN_AGENT_RUNNER` is empty by
-  default, so no deployment runs unattended turns). A promotion
+  default, so only a delegation starts an unattended turn). A promotion
   decision needs what was approved, not how many times. [M]
 
 The suggested order this section carried (manager frame, then CLI,

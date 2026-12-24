@@ -36,6 +36,19 @@ vi.mock("@/lib/api", async (importOriginal) => {
               due_date: "2026-08-31",
               milestone_id: 2,
               engagement_id: 3,
+              awaiting_acceptance: false,
+            },
+            {
+              id: 26,
+              title: "Draft the runbook",
+              description: "",
+              status: "in_progress",
+              priority: "medium",
+              sponsor: "marcus",
+              due_date: null,
+              milestone_id: null,
+              engagement_id: null,
+              awaiting_acceptance: true,
             },
           ],
           open_questions: [],
@@ -91,6 +104,18 @@ describe("Mission control inbox", () => {
     expect(button.getAttribute("aria-expanded")).toBe("true");
     expect(screen.getByText(/Read the study and summarize the evidence/)).toBeTruthy();
     expect(screen.getByText(/Engagement #3/)).toBeTruthy();
+    // one of the two is handed in, and "in_progress" alone reads as open work
+    const waiting = screen.getAllByText(/waits for the sponsor's verdict/);
+    expect(waiting).toHaveLength(1);
+    expect(waiting[0].textContent).toContain("Draft the runbook");
+  });
+
+  it("does not deny the turn that a delegation starts", async () => {
+    // the daily list is empty here, and a delegation wakes an agent without it
+    render(<AgentsPage />);
+    expect(await screen.findByText(/No agent has a daily run/)).toBeTruthy();
+    expect(document.body.textContent).toContain("A delegated task still queues one unattended turn");
+    expect(document.body.textContent).not.toContain("Nothing runs an agent unattended");
   });
 
   it("closes the selected inbox and does not carry it into another page view", async () => {

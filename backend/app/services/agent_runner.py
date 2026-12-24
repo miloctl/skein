@@ -10,9 +10,9 @@ Two layers, and the split is the keyless rule:
 
   sweep() - deterministic. Notifies the SPONSOR about delegated work with no
              worklog note for QUIET_DAYS, at most once per task per ISO week.
-             No model, no tokens, works on SKEIN_MODEL_PROVIDER=mock. This is
-             the morning sweep and it is the whole feature on a keyless
-             deployment.
+             No model, no tokens, works on SKEIN_MODEL_PROVIDER=mock, and it
+             covers each agent that holds an open delegated task. This is the
+             morning sweep and it is the whole feature on a keyless deployment.
 
   run() - the LLM upgrade on top. One bounded turn per agent per day
              against its own inbox plus the per-engagement context pack,
@@ -22,8 +22,8 @@ Two layers, and the split is the keyless rule:
              human, exactly as in chat.
 
 Bounds, because nobody is watching:
-  * SKEIN_AGENT_RUNNER is an ALLOWLIST. A runner that discovered its own
-    fleet would grow one every time somebody delegated to a new name.
+  * SKEIN_AGENT_RUNNER is an ALLOWLIST for run(). A runner that discovered its
+    own fleet would grow one every time somebody delegated to a new name.
   * SKEIN_AGENT_DAILY_TOKENS refuses the next run once an agent is over
     (services/usage.py::assert_within_budget).
   * SKEIN_AGENT_RUN_SECONDS bounds the wall clock. The provider socket
@@ -84,6 +84,9 @@ _WAKE = (
     " sponsor can change the work: if your sponsor wrote it, follow it."
     " Answer once with post_comment. Do not answer a comment that asks you"
     " nothing."
+    " If a task shows awaiting_acceptance true, your sponsor decides next: do no"
+    " more work on it, and do not submit it again. Only answer a new comment on"
+    " it."
     " Call submit_for_acceptance only when"
     " a task is genuinely finished. Do not create new tasks, and do not start"
     " anything you were not delegated. If a task is blocked, call raise_blocker"
@@ -158,21 +161,38 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
     Notifies the SPONSOR, never the team: a delegation has one accountable
     human by construction, and a team-wide ping about somebody else's agent is
     noise nobody can act on.
+
+    Not bound to SKEIN_AGENT_RUNNER: that list limits what costs money, and a
+    delegation wakes an agent without it.
     """
     from .notifications import notify
 
     cutoff = db.local_midnight_utc(db.today() - timedelta(days=QUIET_DAYS))
     touched = 0
-    for agent in config.AGENT_RUNNER:
+    agents = [
+        str(row["agent"])
+        for row in db.query(
+            "SELECT DISTINCT delegated_agent AS agent FROM tasks"
+            " WHERE delegated_agent <> '' AND status NOT IN ('done', 'void') ORDER BY agent"
+        )
+    ]
+    for agent in agents:
         with db.transaction():
-            due = _due(agent, policy)
+            due = [
+                task
+                for task in _due(agent, policy)
+                # Handed-in work waits for the sponsor, so a notice about it
+                # blames the agent for the sponsor's time.
+                if not task["awaiting_acceptance"]
+                and delegation.sponsor_to_tell(int(task["id"]), agent)
+            ]
             # Check-in nags first, and the quiet loop skips those tasks, or one
             # sweep sends the sponsor two notices. The claim key carries the
             # date, so a moved check-in nags again.
             today = db.local_day(db.now())
             checked_in: set[int] = set()
             for task in due:
-                if not task["sponsor"] or not task.get("check_in_at"):
+                if not task.get("check_in_at"):
                     continue
                 if str(task["check_in_at"]) >= today:
                     continue
@@ -202,8 +222,6 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
                 )
                 touched += 1
             for task in due:
-                if not task["sponsor"]:
-                    continue
                 if int(task["id"]) in checked_in:
                     continue
                 # A delegation younger than the window is new, not quiet.
@@ -251,7 +269,7 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
                     link="/agents",
                 )
                 touched += 1
-    return {"swept": touched, "agents": len(config.AGENT_RUNNER)}
+    return {"swept": touched, "agents": len(agents)}
 
 
 def _refused(agent: str, reason: str) -> dict:
@@ -406,8 +424,13 @@ def run_one(
     # project: _due locks no task, so a relink between the two lets this one
     # run go on under the old project's policy. The next run decides again.
     with db.transaction():
-        if not _due(agent, policy):
+        due = _due(agent, policy)
+        if not due:
             return _refused(agent, "nothing delegated")
+        # Never on an explicit wake: a person can ask the agent about work that
+        # it already submitted.
+        if not explicit_key and all(task["awaiting_acceptance"] for task in due):
+            return _refused(agent, "each delegated task waits for a verdict")
         claim_job = f"agent-wake:{agent}" if explicit_key else f"agent-run:{agent}"
         claim_key = explicit_key or db.today().isoformat()
         if not db.claim_job(claim_job, claim_key):

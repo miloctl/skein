@@ -175,6 +175,73 @@ def _reason_code(result: dict) -> str:
     return "run_failed" if result.get("fault") else "run_refused"
 
 
+_AGAIN = " To start another turn, write @{agent} in a comment on the task."
+_TOMORROW = " To start a turn tomorrow, write @{agent} in a comment on the task."
+_NOT_STARTED = "The agent did not start. Open Team → Agents for details."
+# What the sponsor reads for each code that is not a clean finish, in the words
+# of the task panel (frontend/components/task-peek.tsx).
+_ENDED = {
+    "cancelled": "The agent turn stopped when unattended runs were paused. Read the worklog"
+    " before you start another turn." + _AGAIN,
+    "limit_turns": "The agent turn stopped at its step or token limit. Read the worklog to see"
+    " how far it got." + _AGAIN,
+    "write_refused": "The agent tried to write a record, and Skein refused it. Check the agent's"
+    " authority on Team → Agents and the visibility of the records it works on." + _AGAIN,
+    "write_failed": "The agent tried to write a record and the write failed. Read the worklog"
+    " before you start another turn." + _AGAIN,
+    "nothing_filed": "The agent finished its turn and filed nothing." + _AGAIN,
+    "completion_unknown": "The agent turn can have written records. Read the worklog and Inbox"
+    " before you retry." + _AGAIN,
+    "failed_before_tools": "The agent turn failed before it used a tool. It wrote nothing. Read"
+    " the server status before you retry." + _AGAIN,
+    "build_failed": "The agent failed before the model turn started. Read the server status"
+    " before you retry." + _AGAIN,
+    "run_failed": "The agent run failed. Read the server status before you retry." + _AGAIN,
+    "wake_cap": "The agent did not start because the daily cap on automatic agent turns is"
+    " reached." + _TOMORROW,
+    "budget_spent": "The agent did not start because its daily token budget is spent." + _TOMORROW,
+    "turn_in_progress": "The agent did not start because another turn for it was already"
+    " running." + _AGAIN,
+    "provider_unavailable": "The agent did not start because no model provider is available."
+    " Assign the task to a person, or ask whoever runs the server to connect a provider.",
+    "authority_forbidden": "The agent did not start because its task authority is forbidden."
+    " Assign the task to a person, or ask an administrator to change the level on"
+    " Team → Agents.",
+    "agent_unavailable": "The agent did not start because it is deactivated. Assign the task to"
+    " a person, or delegate it to another agent.",
+}
+_ENDED["limit_total_tokens"] = _ENDED["limit_turns"]
+_ENDED["lease_expired"] = _ENDED["completion_unknown"]
+
+
+def tell_sponsor(wake: dict) -> None:
+    """One digest notice to the sponsor of the task that started this wake,
+    when the wake ended without a clean finish. The caller settles the row in
+    the same transaction, and a row settles once.
+
+    Plain reads: delegate_task locks the task and then this row, so a task lock
+    taken here deadlocks with it."""
+    from . import delegation
+    from .notifications import notify
+
+    code, agent, task_id = str(wake["reason"]), str(wake["agent"]), int(wake["trigger_task_id"])
+    if not code:
+        return
+    task = delegation.sponsor_to_tell(task_id, agent)
+    # A turn that ran and handed the work in already reached the sponsor.
+    if not task or (wake["status"] == "completed" and task["awaiting_acceptance"]):
+        return
+    ended = _ENDED.get(code, _NOT_STARTED).format(agent=agent)
+    notify(
+        task["sponsor"],
+        lambda source: f"Task #{source['id']} '{source['title']}' ({agent}): {ended}",
+        tier="digest",
+        link=f"?task={task_id}",
+        source_entity="task",
+        source_id=task_id,
+    )
+
+
 def finish(claim: dict, result: dict) -> None:
     """Settle one claimed row. A stale finisher, or one whose lease another
     process reclaimed, writes nothing."""
@@ -217,10 +284,12 @@ def finish(claim: dict, result: dict) -> None:
                     reason = stopped
                 else:
                     reason = outcome if outcome in _SAFE_OUTCOMES else ""
-                db.execute(
-                    "UPDATE agent_wakeups SET status = 'completed', finished_at = ?,"
-                    " rerun_requested = 0, reason = ? WHERE agent = ?",
-                    (now, reason, agent),
+                tell_sponsor(
+                    db.query_row(
+                        "UPDATE agent_wakeups SET status = 'completed', finished_at = ?,"
+                        " rerun_requested = 0, reason = ? WHERE agent = ? RETURNING *",
+                        (now, reason, agent),
+                    )
                 )
             return
         if result.get("paused"):
@@ -251,10 +320,12 @@ def finish(claim: dict, result: dict) -> None:
         else:
             status_value = "failed" if result.get("fault") else "refused"
             reason = _reason_code(result)
-        db.execute(
-            "UPDATE agent_wakeups SET status = ?, finished_at = ?,"
-            " rerun_requested = 0, reason = ? WHERE agent = ?",
-            (status_value, now, reason, agent),
+        tell_sponsor(
+            db.query_row(
+                "UPDATE agent_wakeups SET status = ?, finished_at = ?,"
+                " rerun_requested = 0, reason = ? WHERE agent = ? RETURNING *",
+                (status_value, now, reason, agent),
+            )
         )
 
 
@@ -275,14 +346,18 @@ def reclaim_expired() -> int:
             " AND COALESCE(NULLIF(lease_until, '')::timestamptz, '-infinity') <= clock_timestamp()",
             (now,),
         )
-        return recovered + db.execute_rowcount(
+        lost = db.query(
             "UPDATE agent_wakeups SET status = 'completion_unknown',"
             " finished_at = ?, rerun_requested = 0, reason = 'lease_expired',"
             " lease_owner = '', lease_until = '', lease_token = ''"
             " WHERE status = 'running'"
-            " AND COALESCE(NULLIF(lease_until, '')::timestamptz, '-infinity') <= clock_timestamp()",
+            " AND COALESCE(NULLIF(lease_until, '')::timestamptz, '-infinity') <= clock_timestamp()"
+            " RETURNING *",
             (now,),
         )
+        for wake in lost:
+            tell_sponsor(wake)
+        return recovered + len(lost)
 
 
 def status(agent: str, *, task_id: int = 0) -> dict | None:

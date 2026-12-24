@@ -1469,12 +1469,15 @@ def set_active(name: str, active: bool, *, actor: str = "system") -> dict:
                 )
                 # The unattended queue too: a wake left pending would run after
                 # the identity is gone.
-                db.execute(
+                from .agent_wakeups import tell_sponsor
+
+                for wake in db.query(
                     "UPDATE agent_wakeups SET status = 'refused', finished_at = ?,"
                     " rerun_requested = 0, reason = 'agent_unavailable'"
-                    " WHERE agent = ? AND status = 'pending'",
+                    " WHERE agent = ? AND status = 'pending' RETURNING *",
                     (db.now(), name),
-                )
+                ):
+                    tell_sponsor(wake)
             else:
                 db.execute(
                     "UPDATE chat_agent_runs SET status = 'refused', finished_at = ?,"
