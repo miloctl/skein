@@ -2376,6 +2376,76 @@ def test_failed_deliveries_record_an_error_outcome(fresh_db, monkeypatch):
     assert outcome["status"] == "error"
 
 
+def test_the_events_job_stays_partial_while_a_delivery_is_open(fresh_db, pin_now):
+    """The counts of one run are zero while a failed event waits, and again in
+    the minute after it is dead. Read from them, /api/health turns green and
+    nobody learns that the event is lost."""
+    from app import db
+    from app.extensions import EventContribution
+    from app.main import _job_specs
+    from app.public.events import EventActor, ResourceReference, _emit_event
+
+    def explode(_event, _context):
+        raise RuntimeError("subscriber down")
+
+    def registry(**changes):
+        return ExtensionRegistry.build(
+            (
+                _module(
+                    events=(
+                        EventContribution(
+                            "acme.workplace.events",
+                            explode,
+                            ("skein.task.updated",),
+                            service_identity="acme-sync",
+                            policy_action="acme.deliver",
+                            effect="read",
+                            risk="low",
+                            max_attempts=3,
+                        ),
+                    )
+                    if not changes
+                    else (),
+                    service_identities=(
+                        ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+                    ),
+                ),
+            )
+        )
+
+    def events_job(composed):
+        return next(
+            item
+            for item in _job_specs(composed, AppSettings.from_config())
+            if item.name == "extension-events"
+        )
+
+    start = pin_now(db, datetime(2026, 9, 7, 10, 0, tzinfo=UTC))
+    with db.transaction():
+        _emit_event(
+            "skein.task.updated",
+            actor=EventActor(name="probe", kind="service"),
+            origin="probe",
+            resource=ResourceReference(type="task", id="1"),
+        )
+    job = events_job(registry())
+    zero = {"delivered": 0, "failed": 0, "dead": 0}
+
+    def at(**after):
+        pin_now(db, start + timedelta(**after))
+        return job.fn()
+
+    assert at(minutes=0)["status"] == "partial"
+    assert at(minutes=1)["status"] == "partial"
+    assert at(minutes=2) == {**zero, "waiting": 1, "dead_last_day": 0, "status": "partial"}
+    assert at(minutes=5)["dead"] == 1
+    assert at(minutes=6) == {**zero, "waiting": 0, "dead_last_day": 1, "status": "partial"}
+    assert at(hours=23)["status"] == "partial"
+    # a package that was removed does not keep the job red
+    assert events_job(registry(removed=True)).fn() == zero
+    assert at(hours=25) == zero
+
+
 def test_the_events_job_does_not_drain_before_readiness():
     """catch_up=True ran the whole backlog synchronously before the lifespan
     yielded - a slow subscriber delayed readiness by its full timeout per

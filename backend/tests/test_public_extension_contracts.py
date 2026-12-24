@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -1499,6 +1500,172 @@ def test_each_event_subscriber_has_its_own_retry_budget(fresh_db):
         "SELECT subscriber, attempts, status FROM extension_event_attempts ORDER BY subscriber"
     )
     assert attempts == [{"subscriber": "atlas.workplace.strict", "attempts": 1, "status": "dead"}]
+
+
+def _emit_task_events(*task_ids: int) -> None:
+    from app import db
+    from app.public.events import EventActor, ResourceReference, _emit_event
+
+    with db.transaction():
+        for task_id in task_ids:
+            _emit_event(
+                "skein.task.updated",
+                actor=EventActor(name="probe", kind="service"),
+                origin="probe",
+                resource=ResourceReference(type="task", id=str(task_id)),
+            )
+
+
+def test_a_failed_event_waits_longer_before_each_try(fresh_db, pin_now):
+    """With one minute between five tries, a remote that restarts for five
+    minutes loses the event."""
+    from app import db
+
+    minute = 0
+    tried: list[int] = []
+
+    def down(_event, _context):
+        tried.append(minute)
+        raise RuntimeError("the remote is down")
+
+    contribution = _event("atlas.workplace.sync", down, ("skein.task.updated",))
+    start = pin_now(db, datetime(2026, 9, 7, 10, 0, tzinfo=UTC))
+    _emit_task_events(1)
+    context = _event_context()
+    dead = 0
+    for minute in range(120):
+        pin_now(db, start + timedelta(minutes=minute))
+        dead += dispatch_events((contribution,), context)["dead"]
+    assert tried == [0, 1, 5, 21, 85]
+    assert dead == 1
+    assert fresh_db.query_one("SELECT status FROM extension_outbox") == {"status": "dead"}
+
+
+def test_the_wait_between_tries_stops_growing(fresh_db, pin_now):
+    """max_attempts accepts 100. Without a ceiling, the eleventh try is 240 days
+    after the first one, and retention deletes the event at 90 days."""
+    from app import db
+
+    tried: list[int] = []
+    hour = 0
+
+    def down(_event, _context):
+        tried.append(hour)
+        raise RuntimeError("the remote is down")
+
+    contribution = _event("atlas.workplace.sync", down, ("skein.task.updated",), max_attempts=100)
+    start = pin_now(db, datetime(2026, 9, 7, 10, 0, tzinfo=UTC))
+    _emit_task_events(1)
+    context = _event_context()
+    for hour in range(0, 40, 2):
+        pin_now(db, start + timedelta(hours=hour))
+        dispatch_events((contribution,), context)
+    assert tried == list(range(0, 40, 2))
+
+
+def test_a_later_event_of_one_task_waits_for_the_earlier_one(fresh_db, pin_now):
+    """The wait makes room for a newer event. Delivered first, it leaves the
+    remote on the older state when the retry lands."""
+    from app import db
+
+    down = True
+    slow_seen: list[tuple[str, int]] = []
+    healthy_seen: list[str] = []
+    seq = {}
+
+    def slow(event, _context):
+        if down and event.resource.id == "1":
+            raise RuntimeError("the remote refuses task 1")
+        slow_seen.append((event.resource.id, seq[event.event_id]))
+
+    contributions = (
+        _event("atlas.workplace.slow", slow, ("skein.task.updated",)),
+        _event(
+            "atlas.workplace.healthy",
+            lambda event, _context: healthy_seen.append(event.resource.id),
+            ("skein.task.updated",),
+        ),
+    )
+    start = pin_now(db, datetime(2026, 9, 7, 10, 0, tzinfo=UTC))
+    _emit_task_events(1, 1, 2)
+    seq.update(
+        (row["event_id"], n)
+        for n, row in enumerate(
+            fresh_db.query("SELECT event_id FROM extension_outbox ORDER BY seq")
+        )
+    )
+    context = _event_context()
+    # the second event of task 1 waits, and it is not a failure
+    assert dispatch_events(contributions, context) == {"delivered": 1, "failed": 1, "dead": 0}
+    assert slow_seen == [("2", 2)]
+    assert healthy_seen == ["1", "1", "2"]
+    dispatch_events(contributions, context)
+    down = False
+    pin_now(db, start + timedelta(minutes=2))
+    assert dispatch_events(contributions, context) == {"delivered": 0, "failed": 0, "dead": 0}
+    pin_now(db, start + timedelta(minutes=5))
+    assert dispatch_events(contributions, context) == {"delivered": 2, "failed": 0, "dead": 0}
+    assert slow_seen == [("2", 2), ("1", 0), ("1", 1)]
+    assert healthy_seen == ["1", "1", "2"]
+
+
+def test_a_dead_event_releases_the_next_one_of_its_task(fresh_db):
+    seen: list[str] = []
+
+    def refuse_first(event, _context):
+        seen.append(event.event_id)
+        if len(seen) == 1:
+            raise RuntimeError("permanent")
+
+    contribution = _event(
+        "atlas.workplace.sync", refuse_first, ("skein.task.updated",), max_attempts=1
+    )
+    _emit_task_events(1, 1)
+    counts = dispatch_events((contribution,), _event_context())
+    assert counts == {"delivered": 1, "failed": 0, "dead": 1}
+    assert len(set(seen)) == 2
+
+
+def test_a_subscriber_that_drops_an_event_type_leaves_nothing_open(fresh_db):
+    """The next run settles the event, and its attempt row stays until
+    retention. Counted, it keeps the job red for 90 days."""
+    from app.public.events import open_deliveries
+
+    def down(_event, _context):
+        raise RuntimeError("the remote is down")
+
+    before = _event("atlas.workplace.sync", down, ("skein.task.updated",))
+    after = _event("atlas.workplace.sync", down, ("skein.task.created",))
+    _emit_task_events(1)
+    dispatch_events((before,), _event_context())
+    assert open_deliveries((before,)) == {"waiting": 1, "dead_last_day": 0}
+    assert dispatch_events((after,), _event_context())["delivered"] == 1
+    assert open_deliveries((after,)) == {"waiting": 0, "dead_last_day": 0}
+
+
+def test_waiting_events_do_not_hold_back_a_healthy_subscriber(fresh_db):
+    """The dispatcher reads the oldest pending rows. Rows that wait, and rows
+    behind them, must not use up the limit of one run."""
+    seen: list[str] = []
+
+    def down(_event, _context):
+        raise RuntimeError("the remote is down")
+
+    contributions = (
+        _event("atlas.workplace.down", down, ("skein.task.updated",)),
+        _event(
+            "atlas.workplace.healthy",
+            lambda event, _context: seen.append(event.resource.id),
+            ("skein.task.updated",),
+        ),
+    )
+    context = _event_context()
+    _emit_task_events(1, 1, 1, 2)
+    for _ in range(3):
+        dispatch_events(contributions, context, limit=2)
+    _emit_task_events(3)
+    dispatch_events(contributions, context, limit=2)
+    assert seen == ["1", "1", "1", "2", "3"]
 
 
 def test_event_policy_denial_stops_the_handler_before_external_effects(fresh_db):

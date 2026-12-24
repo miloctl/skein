@@ -213,16 +213,18 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
             )
         )
     from .extensions.contracts import EventExecutionContext
-    from .public.events import dispatch_events
+    from .public.events import dispatch_events, open_deliveries
 
     event_context = EventExecutionContext(policy, work_items, registry.service_subject)
 
     def dispatch_extension_events() -> dict[str, Any]:
         counts = dict(dispatch_events(registry.events, event_context))
-        if counts.get("failed") or counts.get("dead"):
-            # run_job records `partial` as an error. Without it, dead
-            # deliveries leave the job green on /api/health.
-            return {**counts, "status": "partial"}
+        still_open = open_deliveries(registry.events)
+        if any(still_open.values()):
+            # run_job records `partial` as an error. The counts of this run
+            # are zero while an event waits and after it is dead, so with them
+            # alone the job is green on /api/health.
+            return {**counts, **still_open, "status": "partial"}
         return counts
 
     specs.append(

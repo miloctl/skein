@@ -29,6 +29,10 @@ Public task commands preserve the existing service write path, provenance,
 and activity chain. That shared path writes versioned domain events to a
 durable database outbox for human, agent, and integration callers.
 Extensions receive typed views and safe events, not core rows.
+A failed delivery waits longer before each try (one minute, then about 4, 16 and
+64), and later events of the same resource wait behind it for that subscriber.
+The `extension-events` job stays an error on `/api/health` while a delivery waits
+and for one day after one is given up (`public/events.py::open_deliveries`).
 A fault in a private tool or workflow action gives the caller a short code. The
 server log gets the contribution name, the exception class and the traceback,
 without the exception message (`public/_owner_work.py::log_private_fault`).

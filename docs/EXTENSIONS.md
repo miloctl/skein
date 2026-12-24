@@ -820,9 +820,39 @@ pairs both need core `0.2.2`.
 subscription to an event type or schema version outside the catalog.
 
 Subscribers select event types, schema versions, and visibility tiers. The
-dispatcher retries failures. It records one delivery receipt for each event
-and subscriber. A subscriber must also use the event ID as the idempotency key
-for its external side effect.
+dispatcher records one delivery receipt for each event and subscriber. A
+subscriber must also use the event ID as the idempotency key for its external
+side effect.
+
+The dispatcher runs one time each minute. If a handler raises, Skein tries that
+event again for that subscriber. `EventContribution.max_attempts` sets the
+number of tries. The default is 5, and the limits are 1 and 100. The wait grows
+after each failure:
+
+| After failure | The next try is |
+|---|---|
+| 1 | At the next run, one minute later |
+| 2 | About 4 minutes later |
+| 3 | About 16 minutes later |
+| 4 and each later one | About 64 minutes later |
+
+Five tries thus cover an outage of about 85 minutes, and ten tries cover almost
+seven hours. After the last failure the event is dead for that subscriber, and
+nothing sends it again. A policy refusal and the timeout of a write make it dead
+at once.
+
+While an event waits, later events of the same resource wait behind it for that
+subscriber. Events of other resources, and other subscribers, continue. An event
+can thus arrive more than one hour after the change. Read the current state in
+the handler, and do not rebuild it from the event.
+
+The `extension-events` job on `/api/health` reports an error while an event
+waits for another try, and for one day after an event is dead. The line of that
+job in the server log counts them as `waiting` and `dead_last_day`. To repair the remote after a dead event,
+run your synchronization job.
+
+In a test, a second call of `dispatch_events` tries a first failure again at
+once. To test a dead event, set `max_attempts` to 1 or 2.
 
 If synchronization and event subscribers update the same remote entity, put
 both updates in one extension-owned outbox. Claim one row. Commit the claim
