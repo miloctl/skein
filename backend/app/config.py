@@ -26,10 +26,9 @@ STOCK_DIR = next((path for path in _stock_candidates if (path / "fieldguide").is
 DATA_DIR = Path(os.getenv("SKEIN_DATA_DIR", BASE_DIR / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-# Deployment overlays: extra playbooks/personas loaded ALONGSIDE the stock
-# directories, so deployment-specific content lives in its own repo instead
-# of a fork. An overlay file with the same slug replaces the stock file.
-# Empty = no overlay.
+# Deployment overlays: extra playbooks, personas and flocks, loaded with the
+# stock directories. A file with the same slug replaces the stock file. Empty:
+# no overlay.
 _playbooks_overlay = os.getenv("SKEIN_PLAYBOOKS_DIR", "")
 PLAYBOOKS_OVERLAY: Path | None = Path(_playbooks_overlay) if _playbooks_overlay else None
 _personas_overlay = os.getenv("SKEIN_PERSONAS_DIR", "")
@@ -59,9 +58,8 @@ def overlay_errors() -> list[str]:
     return out
 
 
-# Structured settings also take a <NAME>_FILE path, so a deployment can
-# mount and edit YAML with comments. deploy/k8s/README.md decides ConfigMap
-# versus Secret by content.
+# A structured setting also takes a <NAME>_FILE path to a YAML file.
+# deploy/k8s/README.md says which ones go in a Secret.
 
 
 class _StructuredFault(ValueError):
@@ -70,8 +68,8 @@ class _StructuredFault(ValueError):
 
 class _StructuredLoader(yaml.SafeLoader):
     def compose_node(self, parent, index):
-        # json.dumps expands every alias reference. A small fan-out document can
-        # otherwise allocate hundreds of megabytes before shape validation runs.
+        # json.dumps expands each alias, so a small document can take hundreds
+        # of megabytes before its shape is checked.
         if self.check_event(AliasEvent):
             raise _StructuredFault("uses an alias. Remove YAML aliases")
         return super().compose_node(parent, index)
@@ -136,8 +134,8 @@ def _structured(name: str) -> tuple[str, str, str]:
     inline = os.getenv(name, "").strip()
     path = os.getenv(f"{name}_FILE", "").strip()
     if inline and path:
-        # picking a winner silently serves the value the operator was not
-        # looking at while they edited the other one
+        # A winner would be served in silence while the operator edits the
+        # other one.
         return "", f"{name} and {name}_FILE are both set. Set one of them.", "both"
     if not path:
         if not inline:
@@ -155,7 +153,7 @@ def _structured(name: str) -> tuple[str, str, str]:
         text = Path(path).read_text(encoding="utf-8")
         loaded = yaml.load(text, Loader=_StructuredLoader)  # noqa: S506 -- SafeLoader subclass
     except OSError as exc:
-        # strerror, never str(exc): str carries the path
+        # not str(exc), which holds the path
         return "", f"{name}_FILE cannot be read: {exc.strerror}.", "file"
     except UnicodeDecodeError:
         return "", f"{name}_FILE is not UTF-8 text.", "file"
@@ -168,11 +166,11 @@ def _structured(name: str) -> tuple[str, str, str]:
         where = f" at line {mark.line + 1}" if mark is not None else ""
         return "", f"{name}_FILE is not valid YAML{where}. Correct the document.", "file"
     except ValueError:
-        # PyYAML raises plain ValueError while it constructs malformed dates.
+        # PyYAML raises a plain ValueError for a malformed date
         return "", f"{name}_FILE is not valid YAML. Correct the document.", "file"
     try:
-        # an empty file loads as None and dumps to "null", which every call
-        # site below already refuses by shape - no separate empty-file fault
+        # An empty file loads as None, and each caller below refuses that by
+        # its shape.
         _validate_json_value(loaded)
         return json.dumps(loaded, allow_nan=False), "", "file"
     except _StructuredFault as exc:
@@ -182,7 +180,7 @@ def _structured(name: str) -> tuple[str, str, str]:
     except ValueError:
         return "", f"{name}_FILE has a number that is not finite. Use a finite number.", "file"
     except TypeError:
-        # YAML has types JSON does not, dates first among them
+        # YAML has types that JSON does not have, such as dates
         return "", f"{name}_FILE holds a value that is not JSON, such as a date.", "file"
 
 
@@ -202,19 +200,14 @@ def _flag(name: str, default: bool) -> bool:
     return default
 
 
-# The PostgreSQL server. No default and no fallback: a default that resolved
-# would serve an empty database beside the real one, and the roster coming up
-# blank reads as data loss rather than as a missing setting. Fails CLOSED like
-# AUTH_MODE - db.py raises this string on first use (init_db at startup aborts
-# the boot with it), and /ready reports not ready.
+# No default: one that connects serves an empty database, and a blank roster
+# reads as data loss. db.init_db raises DATABASE_ERROR at startup.
 def _database_url() -> str:
     url = os.getenv("SKEIN_DATABASE_URL", "").strip()
     if url:
         return url
-    # Component variables compose a keyword conninfo HERE, never a URI in a
-    # deployment manifest: a generated password holding @ : / % ? or # parses
-    # as URL structure and the backend, backups, and restores all fail to
-    # connect. make_conninfo quotes every value.
+    # Composed here, not as a URI in a manifest: a generated password with @ :
+    # / % ? or # is read as a part of the URL. make_conninfo quotes each value.
     parts = {
         "host": os.getenv("SKEIN_DB_HOST", "").strip(),
         "port": os.getenv("SKEIN_DB_PORT", "").strip(),
@@ -236,57 +229,32 @@ DATABASE_ERROR = (
     else "SKEIN_DATABASE_URL is not set. Set it, or set SKEIN_DB_HOST,"
     " SKEIN_DB_NAME, SKEIN_DB_USER, and SKEIN_DB_PASSWORD."
 )
-# Author-private records (1:1 prep, feedback journal) live in a SEPARATE
-# SCHEMA that portable export, search, MCP, and agents never read. The
-# separation is STRUCTURAL, not privileged: one connection role reaches
-# everything, so only services/private_notes.py names a `private.` table. The
-# local database backup includes it. The configured platform mirror does not.
+# The author-private records (1:1 notes, the feedback journal). No privilege
+# protects them: one role reads every schema, so only services/private_notes.py
+# can name a `private.` table. The database backup holds this schema, and the
+# platform mirror does not.
 PRIVATE_SCHEMA = "private"
-# Legacy session FILES, from before sessions were rows. Live sessions are database rows
-# (agents/session_store.py); this is only the one-time import path.
+# Session files from before sessions were rows, for the one-time import
+# (agents/session_store.py).
 SESSIONS_DIR = DATA_DIR / "sessions"
 SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Model settings. The registry is the single list of providers Skein knows;
-# nothing outside agents/team_agent.py may branch on a provider name.
-#   default_model - used when SKEIN_MODEL_ID is unset. None = operator must
-#                      say, because the server decides what it serves.
-#   base_url - "required" | "forbidden". Forbidden matters: without it
-#                      a leftover SKEIN_MODEL_BASE_URL from an experiment would
-#                      silently redirect a paid provider's traffic.
-#   key_env - provider-native credential to fall back on. Empty means
-#                      NO ambient key is ever read: either none is needed
-#                      (mock, bedrock's AWS chain) or sending one would be a
-#                      leak (openai_compatible - see below).
-#   key_required - the provider cannot answer at all without a key, so a
-#                      missing one is a config fault that degrades to mock at
-#                      boot. FALSE wherever keyless is a real deployment:
-#                      ollama and openai_compatible both serve local endpoints
-#                      that take no credential, and marking them required
-#                      would degrade a working keyless box to mock. Bedrock
-#                      resolves the ambient AWS chain, which is not readable
-#                      from here.
-#   typed_output_cap - config.MAX_TOKENS reaches this provider. False on the
-#                      OpenAI family, where the served model chooses the key.
-#   output_cap_params - free-form keys that can replace that typed cap. The
-#                      settings summary reads only their PRESENCE, never values.
-#   params_as_model_config - free-form params become top-level constructor
-#                      kwargs, so typed registry fields can shadow global params.
-# `attachments` is the media kinds a chat attachment may become here
-# (routes/chat.py), read as a CAPABILITY so nothing outside team_agent._model()
-# branches on a provider name. A kind absent from the effective set degrades to
-# text, and the reader is told the model cannot open that file.
-#
-# It is set per provider ONLY where the model is ours to know. anthropic,
-# openai and bedrock serve model families that all accept these; ollama and
-# openai_compatible serve whatever the OPERATOR chose, so they declare nothing
-# and `attachments` on a SKEIN_MODELS entry is how a vision model turns it on.
-# The split is not pedantic: the provider's formatter and the served model are
-# different things, and claiming a capability the model lacks is not a worse
-# answer but a 400 that kills the whole turn (`this model does not support
-# image input` from ollama serving a text model).
-#
-# config.attachment_support() resolves the two layers and is what callers use.
+# Every model provider. Only agents/team_agent.py::_model can branch on a name.
+#   default_model    for an unset SKEIN_MODEL_ID. None: the operator must set it.
+#   attachments      what an attached file can become. Empty where the operator
+#                    chooses the served model: a wrong yes is a 400 that ends the
+#                    turn. A SKEIN_MODELS entry turns it on (attachment_support).
+#   base_url         "forbidden": a leftover SKEIN_MODEL_BASE_URL sends a paid
+#                    provider's traffic and key to another host.
+#   key_env          the provider's own key variable. Empty: no ambient key is
+#                    read, because it needs none or because it is a leak.
+#   key_required     a missing key is a fault. False where a server can run
+#                    without one, or a working local ollama is refused.
+#   typed_output_cap MAX_TOKENS reaches it. The openai family takes the cap in
+#                    params, under the served model's own key.
+#   output_cap_params       the params keys that can replace that cap
+#   params_as_model_config  params become constructor arguments, so an entry's
+#                    typed fields can replace them
 PROVIDERS: dict[str, dict] = {
     "mock": {
         "default_model": "mock",
@@ -318,17 +286,12 @@ PROVIDERS: dict[str, dict] = {
         "output_cap_params": ("max_tokens", "max_completion_tokens"),
         "params_as_model_config": False,
     },
-    # Anything speaking the OpenAI wire format: vLLM, LM Studio, llama.cpp,
-    # OpenRouter, Together, Groq, Azure OpenAI, LiteLLM Proxy.
-    #
-    # key_env is deliberately EMPTY. Falling back to OPENAI_API_KEY here would
-    # hand a paid OpenAI credential to whatever third-party host the operator
-    # named - and OPENAI_API_KEY is already set on any box using semantic
-    # search. Credentials for a non-OpenAI endpoint must be stated explicitly
+    # Any server with the OpenAI wire format: vLLM, LM Studio, OpenRouter,
+    # Azure OpenAI, LiteLLM. key_env is empty on purpose: OPENAI_API_KEY would
+    # send a paid key to the host that the operator named. That host's key goes
     # in SKEIN_MODEL_API_KEY.
     "openai_compatible": {
         "default_model": None,
-        # empty: see the `attachments` note above PROVIDERS.
         "attachments": (),
         "base_url": "required",
         "key_env": "",
@@ -337,13 +300,12 @@ PROVIDERS: dict[str, dict] = {
         "output_cap_params": ("max_tokens", "max_completion_tokens"),
         "params_as_model_config": False,
     },
-    # OLLAMA_API_KEY is for Ollama's hosted cloud models. A local ollama takes
-    # no credential, so this must stay optional or every keyless local box
-    # degrades to mock at boot.
+    # OLLAMA_API_KEY is for Ollama's hosted models. A local ollama takes no
+    # key.
     "ollama": {
         "default_model": "gpt-oss:120b-cloud",
-        # EMPTY, though the formatter has an image branch: see the
-        # `attachments` note above PROVIDERS.
+        # empty, though the SDK can send an image: the served model can refuse
+        # it
         "attachments": (),
         "base_url": "forbidden",
         "key_env": "OLLAMA_API_KEY",
@@ -352,12 +314,9 @@ PROVIDERS: dict[str, dict] = {
         "output_cap_params": ("max_tokens",),
         "params_as_model_config": True,
     },
-    # boto3 is already a strands core dep; credentials come from the ambient
-    # AWS chain (instance role, AWS_PROFILE), so there is no key to set.
-    # No default model on purpose: Claude-family ids on Bedrock need a
-    # geo-prefixed inference profile (us./eu./apac./global.) that depends on
-    # the deployment's region, and a bare foundation id is not invocable
-    # on-demand. Better to demand SKEIN_MODEL_ID than to ship one that 400s.
+    # The credentials come from the AWS chain (instance role, AWS_PROFILE). No
+    # default model: a Claude model needs an inference profile for the region
+    # (us., eu., apac.), and a bare id is refused.
     "bedrock": {
         "default_model": None,
         "attachments": ("image", "document"),
@@ -376,15 +335,14 @@ MODEL_PROVIDER = (_raw_model_provider if _raw_model_provider is not None else "m
 MODEL_BASE_URL = os.getenv("SKEIN_MODEL_BASE_URL", "")
 MODEL_API_KEY = os.getenv("SKEIN_MODEL_API_KEY", "")
 
-# Free-form per-provider knobs (temperature, top_p, max_completion_tokens...),
-# so an operator can reach something we did not model. The LOWEST layer: a
-# registry entry, a persona and a reasoning level each replace the same key
+# Free-form provider settings, such as temperature. The lowest layer: an entry,
+# a persona and a reasoning level each replace a key
 # (agents/team_agent.py::_model).
 MODEL_PARAMS: dict = {}
 MODEL_PARAMS_SOURCE = "unset"
-# These choose the request destination, replace app-owned request fields, or
-# replace the client that carries credentials. Hidden controls make the menu
-# and accounting name one route while a different request runs.
+# These select where the request goes, replace fields that the app owns, or
+# replace the client that holds the key. With one of them, the menu and the
+# accounting name one route while another request runs.
 MODEL_ROUTING_PARAM_KEYS = frozenset({"model", "model_id", "modelId"})
 MODEL_CLIENT_CONTROL_PARAM_KEYS = frozenset(
     {
@@ -403,9 +361,8 @@ MODEL_FORBIDDEN_PARAM_KEYS = (
     MODEL_ROUTING_PARAM_KEYS | MODEL_CLIENT_CONTROL_PARAM_KEYS | MODEL_REQUEST_CONTROL_PARAM_KEYS
 )
 _MODEL_ESCAPE_FORBIDDEN = {
-    # provider, models, and route are OpenRouter's three routing controls: a
-    # fallback list or route mode reroutes the request to a model the menu and
-    # accounting never name, exactly like a hidden provider order.
+    # OpenRouter's three routing controls: a fallback list sends the request to
+    # a model that the menu and the accounting never name
     "extra_body": MODEL_ROUTING_PARAM_KEYS
     | MODEL_REQUEST_CONTROL_PARAM_KEYS
     | {"provider", "models", "route", "max_tokens", "max_completion_tokens"},
@@ -459,15 +416,12 @@ def sanitize_model_params(params: dict) -> tuple[dict, tuple[str, ...]]:
     return out, tuple(sorted(set(faults)))
 
 
-# Misconfiguration must never take down the deterministic core: config is
-# imported by db, every route, seed.py and the CLI, so a bad *model* setting
-# raising here would kill the REST API, ICS feed and backups. Record the fault,
-# fall back to mock, and let agents/team_agent.py raise at construction time -
-# where routes/chat.py already turns it into an SSE error the operator reads.
+# Nothing here can raise at import: every route, the calendar feed and the
+# backups import this module. A bad model setting is recorded, and the agent
+# build raises it (agents/team_agent.py), so the chat shows it while the REST
+# API runs.
 MODEL_PROVIDER_ERROR = ""
 
-# int() on operator input is exactly the "raises at import" trap the paragraph
-# above forbids - SKEIN_MAX_TOKENS= (empty) and =4k both throw.
 _raw_max_tokens = os.getenv("SKEIN_MAX_TOKENS", "").strip()
 MAX_TOKENS_SOURCE = "env" if _raw_max_tokens else "default"
 try:
@@ -488,20 +442,15 @@ if MODEL_PROVIDER not in PROVIDERS:
 elif PROVIDERS[MODEL_PROVIDER]["base_url"] == "required" and not MODEL_BASE_URL:
     MODEL_PROVIDER_ERROR = f"SKEIN_MODEL_PROVIDER={MODEL_PROVIDER} requires SKEIN_MODEL_BASE_URL"
 elif PROVIDERS[MODEL_PROVIDER]["base_url"] == "forbidden" and MODEL_BASE_URL:
-    # refusing this is what actually stops a stale base url from redirecting a
-    # paid provider's traffic (and its key) to a host the operator forgot about
+    # a leftover URL sends a paid provider's traffic and key to another host
     MODEL_PROVIDER_ERROR = (
         f"SKEIN_MODEL_PROVIDER={MODEL_PROVIDER} does not accept SKEIN_MODEL_BASE_URL -"
         " use openai_compatible to point at a custom endpoint"
     )
 
-# Guarded on MODEL_PROVIDER_ERROR like the SKEIN_MODEL_PARAMS check below,
-# for two reasons: an already-recorded fault (a bad SKEIN_MAX_TOKENS) must not
-# be overwritten by this one, and an unknown provider name has no registry
-# entry to subscript. Caught here or not at all - unchecked, EFFECTIVE_PROVIDER
-# stays on the real provider, /health reports no fault, and the SDK raises per
-# request instead, so every chat reply becomes raw provider internals (a 401
-# body carrying its request id) shown to the user.
+# After the checks above: a recorded fault must not be replaced, and an unknown
+# provider has no entry. Without this, /api/health shows no fault and each chat
+# turn fails with the provider's own 401.
 if (
     not MODEL_PROVIDER_ERROR
     and PROVIDERS[MODEL_PROVIDER]["key_required"]
@@ -545,11 +494,9 @@ def _finite_price(v) -> bool:
         return False
 
 
-# Price table for cost estimates: {"model-id": [usd_per_mtok_in, usd_per_mtok_out]}.
-# EMPTY by default, deliberately: a shipped price table goes stale and a stale
-# price is a wrong number presented as accounting. A model with no entry gets
-# cost NULL - honest, not zero. A bad value degrades and says so; it must
-# never take the provider down, because prices are bookkeeping, not routing.
+# USD per million tokens: {"model-id": [input, output]}. Empty by default: a
+# shipped price goes out of date and reads as accounting. A model with no price
+# costs NULL, not 0. A bad value never stops the provider.
 MODEL_PRICES: dict[str, tuple[float, float]] = {}
 _raw_prices, MODEL_PRICES_ERROR, MODEL_PRICES_SOURCE = _structured("SKEIN_MODEL_PRICES")
 if _raw_prices:
@@ -558,9 +505,6 @@ if _raw_prices:
         if not isinstance(_parsed, dict):
             raise TypeError("not a JSON object")
         for _mid, _pair in _parsed.items():
-            # _finite_price refuses bool, bare Infinity, and the huge-int
-            # OverflowError - any of them would price a model at a number the
-            # operator never wrote, or kill the import outright
             if (
                 not isinstance(_pair, (list, tuple))
                 or len(_pair) != 2
@@ -571,11 +515,11 @@ if _raw_prices:
     except (json.JSONDecodeError, TypeError) as exc:
         MODEL_PRICES = {}
         MODEL_PRICES_ERROR = f"SKEIN_MODEL_PRICES is unusable: {exc}. No costs are estimated."
-# Keep the table fault separate before the budget parser appends its own fault.
-# The model summary must not blame a valid price file for a bad budget value.
+# Copied before the budget check adds its own fault: the model summary must not
+# blame a good price file for a bad budget.
 MODEL_PRICE_TABLE_ERROR = MODEL_PRICES_ERROR
 
-# Monthly team spend ceiling in USD for the budget findings rule. 0 = off.
+# the monthly limit for the budget finding. 0: off.
 try:
     MONTHLY_BUDGET_USD = float(os.getenv("SKEIN_MONTHLY_BUDGET_USD", "").strip() or 0)
     if not math.isfinite(MONTHLY_BUDGET_USD) or MONTHLY_BUDGET_USD < 0:
@@ -586,25 +530,16 @@ except (ValueError, OverflowError):
         "SKEIN_MONTHLY_BUDGET_USD is not a usable number. The budget rule is off."
     )
 
-# The menu of models an administrator may pick between in Settings, each with
-# optional per-model tuning. env-only ON PURPOSE: the operator curates the
-# menu, the admin picks from it (services/settings.py) - the same two-tier
-# split the tuning.py docstring records for provider and credential settings.
-# Registry content must never be persisted to app_settings: that table travels
-# in every database backup, and params values are a plausible place an operator
-# put a credential.
+# The models that an administrator can pick in Settings. The operator writes
+# the menu, so it is env-only: app_settings is in every backup, and params can
+# hold a credential.
 #
-# Fault discipline extends SKEIN_MODEL_PRICES': ANY invalid entry voids the
-# WHOLE list - a partial menu looks complete, which is worse than no menu,
-# because an old validator cannot tell a future field from a typo and the
-# admin picks from whatever renders. Every fault across every entry is
-# collected in one pass (the _ctx_num rule: one at a time makes an operator
-# with two typos restart twice). A fault names entry positions, ids, and
-# field NAMES only, never field values: this string reaches every signed-in
-# user through /api/agents/status and /api/health.
+# One bad entry voids the whole menu, because a partial one looks complete. All
+# faults are reported together, so two typos need one restart. A fault names
+# positions, ids and fields, never a value: every signed-in user reads it.
 #
-# schemas/skein_models.schema.json is the same contract for ConfigMap
-# editors; tests/test_model_registry.py pins the two against each other.
+# schemas/skein_models.schema.json is the same contract
+# (tests/test_model_registry.py).
 _MODEL_ENTRY_FIELDS = frozenset(
     {
         "id",
@@ -618,30 +553,19 @@ _MODEL_ENTRY_FIELDS = frozenset(
         "reasoning",
     }
 )
-# What a chat attachment may become for this model (routes/chat.py). The
-# PROVIDER says what its formatter can express; only the operator knows what
-# the model they are serving actually accepts, and getting it wrong is a 400
-# that kills the turn rather than a degraded answer.
+# what an attached file can become for this model (attachment_support)
 _MODEL_ATTACHMENT_KINDS = ("image", "document")
-# price carries only keys the accounting multiplies (usage.py::cost_for reads
-# input and output). cached_input is deliberately absent until usage_log
-# carries cache-read tokens - a price nothing multiplies is a believed number
-# not in effect.
+# Only what usage.py::cost_for multiplies. No cached_input: usage_log has no
+# cache-read tokens, and a price that nothing uses reads as one in effect.
 _MODEL_PRICE_FIELDS = frozenset({"input", "output"})
-# Skein's reasoning vocabulary, in display order: OpenAI's reasoning_effort
-# values plus Anthropic's `max`. An entry declares the subset its model
-# accepts and the exact params each one sends, because the right request
-# differs per MODEL, not per provider (Claude 4.7+ refuse the budget_tokens
-# that Haiku 4.5 requires) - a built-in mapping would be wrong on some model
-# the day it ships. No name may be a YAML 1.1 boolean: an unquoted `off` key
-# loads as False, and _StructuredLoader refuses the whole menu file.
+# In display order: OpenAI's reasoning_effort values and Anthropic's `max`. An
+# entry gives the params of each level, because the right request differs per
+# model. No name can be a YAML 1.1 boolean: an unquoted `off` loads as False,
+# and _StructuredLoader then refuses the whole menu.
 REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-# Provider transport envelopes. A level merges INTO these one level deep
-# instead of replacing them: replaced whole, a level that adds
-# extra_body.reasoning drops the fields the entry set there (Bedrock's
-# anthropic_beta, ollama's keep_alive) on exactly the turns that use a level.
-# `thinking` is NOT one: a level's thinking object must replace the entry's,
-# or an adaptive level inherits a budget_tokens that Claude 4.7+ refuse.
+# A level merges into these one level deep. Replaced whole, a level that adds
+# extra_body.reasoning drops the entry's other fields there. Not `thinking`: an
+# adaptive level then inherits a budget_tokens that newer Claude models refuse.
 _LEVEL_MERGED_PARAMS = frozenset(
     {"extra_body", "extra_query", "additional_args", "additional_request_fields", "options"}
 )
@@ -719,21 +643,17 @@ def _reasoning_faults(tag: str, raw, entry_cap: int | None, params: dict) -> tup
                 " Configure model routing and provider clients outside params."
             )
             continue
-        # a null here REMOVES the output cap (merge_level), and each provider
-        # then falls back to a different cap, so the check below could not
-        # know the limit
+        # null removes the cap (merge_level), and the provider's own default is
+        # not known to the check below
         if "max_tokens" in level and (_as_whole(level["max_tokens"]) or 0) < 1:
             faults.append(
                 f"{tag}: reasoning.{name}.max_tokens must be a whole number of 1 or more."
             )
             continue
-        # Anthropic refuses budget_tokens >= max_tokens on every request, so
-        # unchecked the level loads and every turn that uses it fails. The
-        # check reads the request team_agent._model builds: every layer merged
-        # under the level, and the cap the provider actually sends. A typed-cap
-        # provider always sends one (SKEIN_MAX_TOKENS by default). The openai
-        # family sends only what params name, so with none the gateway's own
-        # default applies and there is nothing to check against.
+        # Anthropic refuses budget_tokens >= max_tokens, so an unchecked level
+        # fails on every turn. This checks the request that team_agent._model
+        # builds. The openai family sends a cap only when params hold one, and
+        # without one there is no limit to check.
         caps = PROVIDERS[EFFECTIVE_PROVIDER]
         typed = caps["typed_output_cap"]
         request = merge_level(
@@ -772,11 +692,8 @@ def _model_entry_faults(tag: str, mid: str | None, entry: dict, out: dict[str, d
     detail = entry.get("detail")
     if detail is not None and not (isinstance(detail, str) and 0 < len(detail) <= 200):
         faults.append(f"{tag}: detail must be a string of 1 to 200 characters.")
-    # _as_whole, not isinstance(int): JSON Schema 2020-12 "integer" admits a
-    # zero-fraction float (4096.0), so the code must too or the shipped
-    # schema approves a registry the deployment refuses. bool is still
-    # refused - unchecked, `"max_tokens": true` becomes a 1-token cap the
-    # operator never wrote.
+    # _as_whole: JSON Schema's "integer" permits 4096.0, so the code must too.
+    # It refuses a bool, or `true` becomes a cap of 1 token.
     max_tokens = entry.get("max_tokens")
     if max_tokens is not None:
         max_tokens = _as_whole(max_tokens)
@@ -815,10 +732,8 @@ def _model_entry_faults(tag: str, mid: str | None, entry: dict, out: dict[str, d
                 f"{tag}: params contains forbidden fields: {', '.join(forbidden)}."
                 " Configure model routing and provider clients outside params."
             )
-    # None (absent) and () (declared empty) are DIFFERENT: absent falls back to
-    # the provider, declared-empty refuses attachments for this model even
-    # where the provider allows them - which is how an operator turns them off
-    # for one old model on a capable provider.
+    # None and () differ: an absent field takes the provider's value, and an
+    # empty list turns attachments off for this model.
     attachments: tuple[str, ...] | None = None
     raw_attachments = entry.get("attachments")
     if raw_attachments is not None:
@@ -854,9 +769,8 @@ def _model_entry_faults(tag: str, mid: str | None, entry: dict, out: dict[str, d
     return faults
 
 
-# What the agent layer actually runs. Degrades to mock on any fault above so
-# the app boots and every deterministic surface keeps working. Set before the
-# menu loader below, whose budget check reads this provider's output cap.
+# The provider in force. After a fault above it is mock, and the agent build
+# raises the fault. Set before the menu below, whose budget check reads it.
 EFFECTIVE_PROVIDER = "mock" if MODEL_PROVIDER_ERROR else MODEL_PROVIDER
 _default_model = PROVIDERS[EFFECTIVE_PROVIDER]["default_model"]
 _raw_model_id = os.getenv("SKEIN_MODEL_ID", "")
@@ -885,8 +799,7 @@ if _raw_models:
         else:
             _parsed_models = _decoded
     except json.JSONDecodeError as exc:
-        # str(exc) carries position only ("line 1 column 5"), never the text
-        # around it - safe for a string every signed-in user can read
+        # the text of exc holds a position only, never the document
         _model_faults.append(f"the value is not JSON ({exc}).")
     if _parsed_models is not None:
         for _i, _entry in enumerate(_parsed_models):
@@ -911,16 +824,9 @@ if _raw_models:
         )
 
 
-# Which DOCUMENT formats a provider's own API accepts, where that is narrower
-# than the kind. Absent = every format uploads.DOCUMENTS allows.
-#
-# The capability above is per KIND, and a provider's document support is per
-# FORMAT: anthropic's API takes application/pdf and text/plain, the openai file
-# part takes pdf, and bedrock's Converse takes the whole DocumentFormat enum.
-# A docx sent as a document block to anthropic kills the turn (strands raises
-# on the format), which attachment_support exists to prevent one level up - so
-# routes/chat.py asks both questions. Text formats never need this: they
-# inline as prose.
+# The document formats that a provider accepts, where it takes fewer than
+# uploads.DOCUMENTS. Absent: all of them. A docx sent to anthropic ends the
+# turn. A text format needs no entry, because it is sent as prose.
 _PROVIDER_DOCUMENT_FORMATS: dict[str, frozenset[str]] = {
     "anthropic": frozenset({"pdf", "txt"}),
     "openai": frozenset({"pdf"}),
@@ -961,25 +867,15 @@ def attachment_support(model_id: str = "") -> tuple[str, ...]:
     return tuple(PROVIDERS.get(EFFECTIVE_PROVIDER, {}).get("attachments", ()))
 
 
-# A second model, on THIS provider, that reads an image the chat model cannot -
-# it describes the picture and the description goes to the chat model as text.
-# Empty = off, and an attached image degrades to a line naming the file.
+# A second model on the same provider, which describes an image that the chat
+# model cannot read. Empty: off.
 #
-# A model ID, never a provider or a URL: the same wall a persona's model
-# override sits behind (agents/team_agent.py::_model). A vision sidecar that
-# could name its own endpoint would be a way to send a colleague's private
-# upload to a host nobody configured.
-#
-# One attached image is one extra model call, and it runs BEFORE the turn's
-# first token - so a slow vision model is felt as a slow answer. It needs no
-# timeout of its own: agents/team_agent.py::READ_TIMEOUT_S already bounds
-# every model that _model() builds, this one included.
+# A model id only, never a provider or a URL: that would send a person's
+# private file to a host that nobody configured. It runs before the turn's
+# first token, so a slow one is a slow answer.
 VISION_MODEL = os.getenv("SKEIN_VISION_MODEL", "").strip()
-# A SECOND model for the side calls a chat makes that nobody reads as a
-# reply: the conversation summary (agents/team_agent.py::_PlainSummaries)
-# and the thread title (build_titler). Same provider, a model id only:
-# _model() keeps a persona or a pick from moving the endpoint, and this
-# inherits that wall. Empty = the main model, by the chat turn's precedence.
+# A second model on the same provider, for the conversation summary and the
+# chat title. Empty: no second model.
 AUX_MODEL = os.getenv("SKEIN_AUX_MODEL", "").strip()
 
 
@@ -999,31 +895,22 @@ def menu_warnings() -> list[str]:
     ]
 
 
-# Ollama: the default host is the local daemon, which proxies *-cloud models
-# to Ollama Cloud when `ollama signin` has been run on the box. To skip the
-# daemon and talk to Ollama Cloud directly, set SKEIN_OLLAMA_HOST to
-# https://ollama.com and OLLAMA_API_KEY to a key from ollama.com settings.
+# The local daemon, which passes *-cloud models on after `ollama signin`. For
+# Ollama Cloud without a daemon, set https://ollama.com and OLLAMA_API_KEY.
 OLLAMA_HOST = os.getenv("SKEIN_OLLAMA_HOST", "") or "http://localhost:11434"
 
-# Deliberately its OWN provider setting, not SKEIN_MODEL_PROVIDER: anthropic
-# and bedrock have no embeddings endpoint, and vectors PERSIST - following the
-# chat provider would mean a chat switch silently invalidates every stored
-# vector (cosine across two embedding spaces is noise). All three options
-# speak the OpenAI wire shape (/v1/embeddings), so one client covers them.
-# Same fault discipline as the chat layer: record the error, never raise, and
-# never no-op in silence.
+# Its own provider, not SKEIN_MODEL_PROVIDER: anthropic and bedrock have no
+# embeddings, and the vectors are stored, so a change of chat model would make
+# each one useless. A fault is recorded and never raised.
 EMBED_PROVIDERS: dict[str, dict] = {
-    # default_model None = operator must say (the server decides what it serves)
-    # base_url forbidden/required mirrors the chat registry - forbidden on
-    # ollama too: its endpoint derives from SKEIN_OLLAMA_HOST alone, and a
-    # leftover SKEIN_EMBED_BASE_URL would both mis-route the Ollama Cloud
-    # bearer key and double the /v1 suffix into a silently-404ing URL.
+    # Forbidden on ollama too: its endpoint comes from SKEIN_OLLAMA_HOST, and a
+    # leftover URL gets the Ollama Cloud key.
     "openai": {
         "default_model": "text-embedding-3-small",
         "base_url": "forbidden",
         "key_env": "OPENAI_API_KEY",
     },
-    # never falls back to OPENAI_API_KEY - same leak rule as the chat provider
+    # never OPENAI_API_KEY, as for the chat provider
     "openai_compatible": {"default_model": None, "base_url": "required", "key_env": ""},
     "ollama": {"default_model": None, "base_url": "forbidden", "key_env": "OLLAMA_API_KEY"},
 }
@@ -1034,16 +921,10 @@ EMBED_MODEL = os.getenv("SKEIN_EMBED_MODEL", "")
 EMBED_API_KEY = os.getenv("SKEIN_EMBED_API_KEY", "")
 _embed_base = os.getenv("SKEIN_EMBED_BASE_URL", "")
 
-# Cosine floor a semantic hit must clear. Without one, semantic_search returns
-# the top N vectors by similarity NO MATTER how dissimilar they are, so a
-# nonsense query comes back with a full page of unrelated rows and the "nothing
-# matches those words" answer becomes unreachable - measured on a 35-record
-# corpus, `zzzznotarealterm` scored 0.49 against records it shares no word with.
-#
-# The right value is per model, because each embedding space has its own noise
-# floor: nomic-embed-text puts unrelated text near 0.5 and real matches near
-# 0.65, while text-embedding-3-small runs much lower on both. To retune, embed
-# a deliberate nonsense query, read the top score, and set this above it.
+# The lowest similarity that is a match. Without it, a nonsense query fills a
+# page. It differs per model: nomic-embed-text gives unrelated text about 0.5
+# and a real match about 0.65. To set it, search for nonsense, read the top
+# score, and use a higher one.
 try:
     EMBED_MIN_SCORE = float(os.getenv("SKEIN_EMBED_MIN_SCORE", "").strip() or 0.5)
 except ValueError:
@@ -1092,7 +973,6 @@ if EMBEDDINGS_ENABLED:
             else:
                 EMBED_BASE_URL = _embed_base
 
-# Ready = enabled and correctly configured. The single gate search.py reads.
 EMBED_READY = EMBEDDINGS_ENABLED and not EMBEDDINGS_ERROR
 
 
@@ -1120,37 +1000,25 @@ def provider_key() -> str:
     return os.getenv(env, "") if env else ""
 
 
-# Mutating agent writes become pending_changes proposals that a human
-# approves in the review inbox. ON by default, like every other trust
-# boundary (an unset auth mode refuses every request, a secretless webhook is
-# closed). Autonomy is granted per (agent, entity) through the authority
-# matrix, after a record exists, never assumed. SKEIN_AGENT_REVIEW=0 is the
-# deliberate opt-out, and the ONLY value that opts out: compared with "1"
-# instead, a deployment that sets `true` writes with no review and no message.
+# An agent's write waits for a person's review. Only `0` turns this off:
+# compared with "1", a deployment that sets `true` writes with no review and no
+# message. The authority matrix gives an agent more freedom per entity.
 AGENT_REVIEW = os.getenv("SKEIN_AGENT_REVIEW", "").strip() != "0"
 
-# With SKEIN_REVIEW_SEPARATION=1, the person a proposal came from cannot
-# approve it. The exception is a proposal that only that person can read,
-# where no other approver exists (services/review.py::_check_separation), so
-# this is not two people on every approval. Off by default: at team scale the
-# person who asked an agent to act is usually the only one who can judge the
-# result. On a shared row, a workplace policy rule that names approver groups
-# still applies, and both checks must pass.
+# With this on, the person a proposal came from cannot approve it, except where
+# nobody else can read it (services/review.py::_check_separation). Off by
+# default: in a small team, that person is often the only one who can judge it.
 REVIEW_SEPARATION = _flag("SKEIN_REVIEW_SEPARATION", False)
 
-# With SKEIN_TURN_GUARD=1, a chat turn that wrote nothing in answer to a
-# capture-prefixed message costs ONE extra model round trip to give the agent a
-# chance to file it. Off by default: the guard's honest note is free and needs
-# no provider, the re-prompt is neither.
+# With this on, a chat turn that filed nothing for a capture prefix costs one
+# more model call, which asks the agent to file it. The note that says so is
+# free and always on.
 TURN_GUARD = _flag("SKEIN_TURN_GUARD", False)
 
-# How a long conversation is kept inside the model's context window.
-#   sliding - drop the oldest messages. Free, loses them.
-#   summarize - condense the oldest messages into a summary. Costs one extra
-#               model call when it fires, keeps the gist.
-# Never reaches the mock provider: build_agent returns MockAgent before any
-# Strands Agent exists, so there is no conversation manager to configure and
-# SKEIN_MODEL_PROVIDER=mock is untouched by every knob below.
+# How a long chat stays inside the model's context window: "sliding" drops the
+# oldest messages, and "summarize" pays one model call to condense them. No
+# CONTEXT setting applies to the mock provider, which has no conversation
+# manager.
 CONTEXT_STRATEGIES = ("sliding", "summarize")
 _raw_context_strategy = os.getenv("SKEIN_CONTEXT_STRATEGY", "").strip()
 CONTEXT_STRATEGY_SOURCE = "env" if _raw_context_strategy else "default"
@@ -1159,10 +1027,8 @@ _CONTEXT_FAULTS: list[str] = []
 
 if CONTEXT_STRATEGY not in CONTEXT_STRATEGIES:
     _CONTEXT_FAULTS.append(
-        # deliberately does NOT assert which strategy is in use: the Settings
-        # toggle overrides the env value, so "Using sliding." would keep
-        # claiming that while every chat summarizes. The surfaces report the
-        # effective strategy separately.
+        # It does not name the strategy in use: the Settings choice replaces
+        # this value, and "Using sliding" would be false.
         f"unknown SKEIN_CONTEXT_STRATEGY {CONTEXT_STRATEGY!r}."
         f" Expected one of: {', '.join(CONTEXT_STRATEGIES)}."
     )
@@ -1187,12 +1053,8 @@ def _ctx_num(name: str, default, cast, low=None, high=None):
     raw = os.getenv(name, "").strip()
     try:
         value = cast(raw or default)
-        # NaN fails every comparison, so a bare < / > check would pass it
-        # straight to the SDK's max(min(...)) clamp - the exact "a number that
-        # is not in effect" case these bounds exist to refuse.
-        # OverflowError, not just ValueError: isfinite() converts to a C double
-        # first, so a 309-digit int raises here - and an uncaught raise in this
-        # module takes down every route, the ICS feed, and backups with it.
+        # nan passes every < and > check. isfinite() raises OverflowError for a
+        # 309-digit integer.
         if not math.isfinite(value):
             _CONTEXT_FAULTS.append(f"{name} is not a real number. Skein uses {default}.")
             return default
@@ -1206,34 +1068,24 @@ def _ctx_num(name: str, default, cast, low=None, high=None):
     return value
 
 
-# messages kept before the oldest are dropped (sliding). 0 would clear the
-# history on every reduction, which is a chat with no memory at all. Named
-# _MESSAGES because it counts messages, not tokens - a knob called plain
-# "context window" reads as a token capacity and invites the wrong edit.
+# Counts messages, not tokens. 0 clears the history on each reduction.
 CONTEXT_WINDOW_MESSAGES = _ctx_num("SKEIN_CONTEXT_WINDOW_MESSAGES", 40, int, low=1)
-# The pre-rename name is a fault, never a fallback: read silently, a stale
-# deployment env keeps steering the window until someone drops the fallback,
-# and the window then reverts to 40 with no report.
+# A fault, not a fallback: read in silence, the old name works until the
+# fallback is deleted, and the window then changes with no report.
 if os.getenv("SKEIN_CONTEXT_WINDOW") is not None:
     _CONTEXT_FAULTS.append("SKEIN_CONTEXT_WINDOW was renamed. Set SKEIN_CONTEXT_WINDOW_MESSAGES.")
-# share of the oldest messages folded into a summary when it fires (summarize).
-# bounds mirror the SDK's own clamp, so the configured number is the real one
+# The share of the oldest messages that one summary replaces. The SDK clamps to
+# the same bounds, so this is the number in effect.
 CONTEXT_SUMMARY_RATIO = _ctx_num("SKEIN_CONTEXT_SUMMARY_RATIO", 0.3, float, low=0.1, high=0.8)
-# recent messages never summarized away (summarize). Set too high, the SDK
-# finds nothing to summarize on an overflow and cuts the largest text blocks
-# instead, so the ceiling is a typo guard rather than a preference
+# Recent messages that are never summarized. If this is too high, the SDK finds
+# nothing to summarize and cuts the largest text blocks.
 CONTEXT_PRESERVE_RECENT = _ctx_num("SKEIN_CONTEXT_PRESERVE_RECENT", 10, int, low=0, high=1000)
-# opening messages the SDK holds during a turn. INERT on Skein's persisted
-# sessions (agents/session_store.py): session restore replays from an offset
-# that skips exactly these messages, so the pin does not survive a turn
-# boundary. Wired for when it does.
+# Has no effect on a stored chat: a restore starts after these messages
+# (agents/team_agent.py::_conversation_manager).
 CONTEXT_PIN_FIRST = _ctx_num("SKEIN_CONTEXT_PIN_FIRST", 0, int, low=0, high=1000)
-# compress before an overflow instead of after. The threshold is 70% of the
-# MODEL's TOKEN context window - NOT of CONTEXT_WINDOW_MESSAGES, which is a
-# message count. The SDK resolves known ids from its own table
-# (strands/models/_defaults.py) and assumes 200k for the rest; a MODELS
-# entry's context_tokens overrides both (agents/team_agent.py::_model), which
-# is what makes this fire correctly on a small local model.
+# Compress before the context is full, at 70% of the model's tokens, not of
+# CONTEXT_WINDOW_MESSAGES. The SDK assumes 200k tokens for a model it does not
+# know, so a small local model needs context_tokens in its entry.
 CONTEXT_PROACTIVE = _flag("SKEIN_CONTEXT_PROACTIVE", False)
 
 CORS_ORIGINS = [
@@ -1242,30 +1094,16 @@ CORS_ORIGINS = [
     if o.strip()
 ]
 
-# The zone the TEAM's rhythms run in: which hour a ritual fires, and which
-# calendar day "today" means. STORAGE is unaffected - db.now() stays UTC
-# ISO-8601 and every stored timestamp keeps that shape, because a stored local
-# time is ambiguous for one hour every autumn.
-#
-# An IANA name, never a fixed offset: "EST" is UTC-5 all year, so a team that
-# writes it gets rituals an hour late for eight months of the year.
-# America/New_York carries the DST rule and is what a US East Coast team means.
-#
-# A bad zone degrades to UTC and reports, the way a bad model provider degrades
-# to mock: a typo here must not take down the API. The scheduler reads TZ_NAME
-# (main.py) and every human-facing date reads db.today().
+# The team's zone: the hour of a ritual, and which day "today" is. Stored times
+# stay UTC. An IANA name: "EST" is UTC-5 all year, and rituals run an hour late
+# in summer. A bad zone gives UTC and a report.
 TZ_NAME = os.getenv("SKEIN_TZ", "").strip() or "UTC"
 TZ_ERROR = ""
-# the rejected value, for the boot log only - never for TZ_ERROR, which
-# /api/health serves to every signed-in caller. AUTH_ERROR makes the same
-# split for the same reason, and main.py logs both rejected values.
+# The rejected value, for the boot log only: every signed-in user reads
+# TZ_ERROR.
 TZ_REJECTED = ""
-# tzinfo, not ZoneInfo: the fallback below must never need tzdata. ZoneInfo
-# is an ordinary tzdata lookup even for "UTC", so a slim/alpine/distroless
-# image with no /usr/share/zoneinfo raises INSIDE the handler that exists to
-# recover - and a raise at module scope means `import app.config` fails and
-# the whole REST API is dead at boot, which is the opposite of degrading.
-# datetime.UTC is a fixed offset built into the interpreter.
+# tzinfo, not ZoneInfo: ZoneInfo("UTC") needs tzdata too. On an image without
+# it, the fallback below raises, and the whole API is down.
 TZ: tzinfo = UTC
 
 
@@ -1291,17 +1129,11 @@ except ValueError:
     )
     TZ_NAME, TZ = "UTC", UTC
 except (ZoneInfoNotFoundError, KeyError, OSError):
-    # Two different faults reach here and an operator fixes them differently:
-    # a name with no zone data (a typo), and a HOST with no zone data at all
-    # (a slim image missing the tzdata package, where every name fails). Say
-    # which by testing a name that certainly exists in any real database.
+    # A name with no data and a host with no zone data need different fixes. A
+    # name that every zone database has tells them apart.
     TZ_REJECTED = TZ_NAME
     try:
         ZoneInfo("America/New_York")
-        # This branch is reached only after America/New_York RESOLVED, so the
-        # host does have zone data and one NAME does not. Saying the host is
-        # broken here would give both faults the same wrong answer, which is
-        # the split the comment above exists to make.
         TZ_ERROR = (
             "SKEIN_TZ names a time zone this host has no data for."
             " Check the spelling against the IANA database."
@@ -1315,124 +1147,79 @@ except (ZoneInfoNotFoundError, KeyError, OSError):
         )
     TZ_NAME, TZ = "UTC", UTC
 
-# Ceilings for turns NO HUMAN IS WATCHING (services/agent_runner.py). A chat
-# turn is bounded by the person in it; an overnight run is bounded only here.
-#
-# The RUNNER is off by default (empty allowlist below), because an operator
-# turns unattended runs on deliberately. The token ceiling is 0, meaning no
-# ceiling, for the same reason: one that shipped enabled would refuse work on
-# a deployment that never asked for the runner.
-#
-# The wall clock is NOT one of those. It defaults to 300 and its floor is 30,
-# so SKEIN_AGENT_RUN_SECONDS=0 does not disable it - _ctx_num clamps out of
-# range values back to the default and records a fault. A zero-second bound
-# on a turn would mean every turn is abandoned, which is not a setting
-# anybody wants; backend/.env.example documents the same split.
-#
-# Tokens, not dollars: an unpriced model costs NULL (SKEIN_MODEL_PRICES is
-# empty by default and Ollama Cloud bills by subscription), so a dollar
-# ceiling binds on nothing exactly where a keyless deployment needs it most.
+# Once an agent has spent this many tokens today, the runner starts no new turn
+# for it (services/usage.py). 0: no limit. Tokens, not dollars: a model with no
+# price costs NULL, so a dollar limit never applies to it.
 AGENT_DAILY_TOKENS = _ctx_num("SKEIN_AGENT_DAILY_TOKENS", 0, int, low=0, high=100_000_000)
-# Wall-clock bound on one unattended turn. The provider socket timeout caps a
-# STALL; it never caps a turn that keeps making progress in a loop it cannot
-# finish, which is the shape of a runaway.
+# The provider's socket timeout ends a silent call. This bounds a turn that
+# makes progress and never finishes. 0 is out of range and gives the default.
 AGENT_RUN_SECONDS = _ctx_num("SKEIN_AGENT_RUN_SECONDS", 300, int, low=30, high=3600)
-# In-turn bounds the SDK enforces at each loop boundary (strands Limits):
-# unlike the wall clock, these stop the turn CLEANLY - prior tool calls
-# complete and the stop reason is named in the run record. The wall clock
-# stays the outer backstop, because a turn stuck on one socket never reaches
-# a turn boundary for these to fire at. Admin-tunable via services/tuning.py.
+# The SDK checks these between steps, so the turn ends cleanly. The wall clock
+# above is for a turn that is stuck in one step.
 AGENT_RUN_TURNS = _ctx_num("SKEIN_AGENT_RUN_TURNS", 30, int, low=1, high=500)
 AGENT_RUN_TOKENS = _ctx_num("SKEIN_AGENT_RUN_TOKENS", 200_000, int, low=1_000, high=10_000_000)
-# Context offload: a chat tool result over this many (estimated) tokens is
-# stored in session_offload and replaced in context by a preview plus a
-# retrieval tool, so one fat read_artifact stops taxing every later turn of
-# the thread. 0 disables the plugin. Chat agents only - the wake runner's
-# narrow tool contract and a persona's declared allowlist both exclude it
-# (agents/team_agent.py::build_agent names the two contracts).
+# A larger tool result in a chat is stored, and the context keeps a preview and
+# a tool to read the rest. 0: off. Not for the wake runner or a persona with
+# its own tool list (team_agent._offloader_plugins).
 OFFLOAD_RESULT_TOKENS = _ctx_num("SKEIN_OFFLOAD_RESULT_TOKENS", 2500, int, low=0, high=1_000_000)
 OFFLOAD_PREVIEW_TOKENS = _ctx_num("SKEIN_OFFLOAD_PREVIEW_TOKENS", 1000, int, low=0, high=1_000_000)
-# Workspace-wide daily cap on delegation-triggered wake turns. Bounded by
-# default on purpose: the wake path bypasses the runner allowlist, the token
-# ceiling defaults to 0, and a strong caller can mint fresh agent names - so
-# without an aggregate cap one authenticated loop converts delegations into
-# an unbounded provider bill. 0 removes the cap.
+# The daily limit of delegation wakes, for the whole workspace. Not 0 by
+# default: a wake does not need the allowlist below, and a strong caller can
+# create new agent names, so one loop makes an unlimited bill.
 AGENT_WAKES_PER_DAY = _ctx_num("SKEIN_AGENT_WAKES_PER_DAY", 24, int, low=0, high=10000)
 # After the last _ctx_num: a fault from a later call is reported nowhere.
 CONTEXT_STRATEGY_ERROR = " ".join(_CONTEXT_FAULTS)
-# Agents the runner may wake, comma-separated. Empty = the runner is OFF.
-# An allowlist, never "every agent with open work": a runner that discovers
-# its own fleet grows one every time somebody delegates to a new name.
+# The agents that the runner can wake on its schedule. Empty: none. A list, not
+# every agent with open work: that grows each time someone delegates to a new
+# name.
 AGENT_RUNNER = [a.strip() for a in os.getenv("SKEIN_AGENT_RUNNER", "").split(",") if a.strip()]
 
-# Background jobs (blocker sweep, daily digest, daily backup). Disabled in tests.
-# More than one process can run the scheduler: services/jobs.py::run_job
-# leases each firing, so a second process skips a firing the first one holds.
+# The background jobs (services/jobs.py). Several processes can run it: run_job
+# leases each firing.
 SCHEDULER_ENABLED = _flag("SKEIN_SCHEDULER", True)
 
-# Optional integrations: each one activates only when its config is set.
-
-# MCP servers for the real agent, JSON list:
-# [{"name": "github", "url": "https://.../mcp/", "auth_token_env": "GITHUB_MCP_TOKEN"}]
-# The fault has no /health field of its own: MCP is an optional agent shell,
-# and agents/mcp_tools.py already logs a bad list rather than raising.
+# The team's MCP servers, a JSON list: [{"name": "github", "url":
+# "https://.../mcp/", "auth_token_env": "GITHUB_MCP_TOKEN"}]. A fault is only
+# in the log (agents/mcp_tools.py), not on /api/health.
 MCP_SERVERS, MCP_SERVERS_ERROR, MCP_SERVERS_SOURCE = _structured("SKEIN_MCP_SERVERS")
 
-# OpenTelemetry OTLP endpoint (e.g. http://jaeger:4318). Empty = disabled.
+# OTLP endpoint, such as http://jaeger:4318. Empty: off.
 OTEL_ENDPOINT = os.getenv("SKEIN_OTEL_ENDPOINT", "")
 
-# Opt-in prebuilt tools from strands-agents-tools for the real agent,
-# comma-separated (e.g. "calculator,current_time,batch"). Only
-# allowlisted names load - see app/agents/extra_tools.py.
+# Tools from strands-agents-tools, such as "calculator,current_time". Only the
+# names in agents/extra_tools.py load.
 EXTRA_TOOLS = tuple(t.strip() for t in os.getenv("SKEIN_EXTRA_TOOLS", "").split(",") if t.strip())
 
-# How a caller proves who they are. routes/deps.py resolves identity per mode,
-# and main.py::_perimeter_auth refuses a request with no valid credential for it.
-#   trusted-header  identity is the self-asserted X-User header (trusted
-#                   network / local dev). Personal API keys still work and are the only
-#                   STRONG identity. Opt-in only: scripts/skein.sh,
-#                   docker-compose.yml and the e2e runner set it for dev.
-#   api-key         every request needs a personal API key (sk-skein-…).
-#   oidc            humans present an IdP-issued JWT, validated in-process
-#                   against the issuer's JWKS (app/oidc.py). Personal API
-#                   keys still work for automation (CLI, MCP, hooks).
-# An unknown mode fails CLOSED - every /api request is refused and /health
-# says why. A typo of "oidc" must not silently open the deployment, so this
-# is the one config fault that does NOT degrade to a working default. The
-# UNSET default is api-key for the same reason: a deployment that never set
-# the variable must demand a credential, not trust whatever X-User arrives
-# (pinned in tests/test_auth_modes.py).
+# How a caller proves who they are (routes/deps.py, main.py::_perimeter_auth).
+#   trusted-header  the X-User header, which anyone can type. For development on
+#                   a trusted network. A personal API key is the only strong
+#                   identity.
+#   api-key         every request needs a personal API key.
+#   oidc            people send a token from the identity provider (app/oidc.py),
+#                   and automation sends a personal API key.
+# An unknown mode refuses every /api request: a typo of "oidc" must not open the
+# deployment. Unset is api-key for the same reason (tests/test_auth_modes.py).
 AUTH_MODES = ("trusted-header", "api-key", "oidc")
 AUTH_MODE = os.getenv("SKEIN_AUTH_MODE", "api-key").strip().lower() or "api-key"
-# Fernet key that seals per-person credentials (mcp_servers.auth_token_sealed,
-# services/credentials.py). A credential, so env-only and in the Secret: the
-# sealed column travels in every backup, and this key is what keeps that
-# ciphertext. Unset, personal MCP tokens are refused with the variable name.
+# The Fernet key that seals each person's credentials
+# (services/credentials.py). In the Secret only: every backup holds the sealed
+# column. Unset, a personal MCP token is refused.
 CREDENTIAL_KEY = os.getenv("SKEIN_CREDENTIAL_KEY", "").strip()
-# how many trusted proxies sit in front of this process and append to
-# X-Forwarded-For (an OpenShift/k8s ingress router = 1). At 0 the header is
-# ignored: per-address rate caps key on the socket peer, which behind a
-# router is the router - one signin bucket for the whole team. Trusting
-# MORE hops than actually exist hands every caller a spoofable bucket key,
-# so a bad value degrades to 0, never up.
+# How many trusted proxies add to X-Forwarded-For. An OpenShift router is 1. At
+# 0, everyone behind a router shares one sign-in limit. Too high, a caller can
+# choose the address that their limit is counted on, so a bad value gives 0.
 try:
     TRUST_PROXY_HOPS = max(0, int(os.getenv("SKEIN_TRUST_PROXY_HOPS", "").strip() or 0))
 except ValueError:
     TRUST_PROXY_HOPS = 0
 
-# Thread-pool sizes, applied at startup (main.py lifespan). The defaults 8
-# and 16 have no PostgreSQL measurement behind them: measure before you trust
-# or change them. The pool sizes
-# derive from these two values (db.py::_max_size), so raising one raises that too.
-# Raising them is for requests that queue on genuinely-blocking work (a 5s
-# embedding call).
+# THREAD_POOL runs each sync route and run_in_threadpool call. TOOL_THREADS
+# runs each sync agent tool: unset, Python sizes it from the CPU count. The
+# database pool grows with both (db.py::_max_size).
 #
-# THREAD_POOL is anyio's limiter: every sync route handler and every
-# run_in_threadpool call. TOOL_THREADS is the event loop's default executor:
-# every sync @tool via asyncio.to_thread - unset, it sizes itself
-# min(32, cpu + 4), so the ceiling is 8 on a 4-vCPU deploy VM and 32 on a
-# dev box, and nobody chooses either. The floor is 2, never 0 or 1: a
-# single-thread pool deadlocks the first tool that itself waits on the pool.
+# The defaults have no PostgreSQL measurement behind them, so measure before a
+# change. The floor is 2: with one thread, a tool that waits on the pool never
+# ends.
 try:
     THREAD_POOL = max(2, int(os.getenv("SKEIN_THREAD_POOL", "").strip() or 8))
 except ValueError:
@@ -1443,48 +1230,39 @@ except ValueError:
     TOOL_THREADS = 16
 AUTH_ERROR = ""
 if AUTH_MODE not in AUTH_MODES:
-    # states the fault and the fix, and does NOT echo the rejected value:
-    # this message reaches unauthenticated callers in the 503 body and on
-    # /health. main.py logs the value for whoever runs the server.
+    # Without the rejected value: callers with no identity read this in the
+    # 503. main.py logs it.
     AUTH_ERROR = f"SKEIN_AUTH_MODE is not a known mode. Set it to one of: {', '.join(AUTH_MODES)}."
 
-# Administrators: the only identities the roster / team-config / export
-# surfaces accept (deps.AdminUser). Empty + trusted-header mode = every key
-# holder administers - the historical scarcity model, where the operator
-# mints each key by hand. api-key and oidc modes remove that scarcity, so
-# there an empty set keeps the admin surfaces locked until it is set.
+# The administrators, with the group in SKEIN_OIDC_ADMIN_GROUP. If neither is
+# set, every key holder is one in trusted-header mode, because the operator
+# mints each key, and nobody is in the other modes (routes/deps.py::_is_admin).
 ADMINS = frozenset(a.strip() for a in os.getenv("SKEIN_ADMINS", "").split(",") if a.strip())
 
-# OIDC (SKEIN_AUTH_MODE=oidc): validation is local - signature against the
-# issuer's JWKS, then iss / aud / exp. No sidecar, no per-request IdP call.
+# Tokens are checked here, against the issuer's keys, without a sidecar.
 OIDC_ISSUER = os.getenv("SKEIN_OIDC_ISSUER", "").strip().rstrip("/")
 OIDC_AUDIENCE = os.getenv("SKEIN_OIDC_AUDIENCE", "").strip()
-# empty = derived from <issuer>/.well-known/openid-configuration at first use
+# empty: from the issuer's discovery document
 OIDC_JWKS_URL = os.getenv("SKEIN_OIDC_JWKS_URL", "").strip()
 OIDC_USERNAME_CLAIM = os.getenv("SKEIN_OIDC_USERNAME_CLAIM", "").strip() or "preferred_username"
 OIDC_GROUPS_CLAIM = os.getenv("SKEIN_OIDC_GROUPS_CLAIM", "").strip() or "groups"
-# Where the groups claim is read: the access token itself, or the issuer's
-# userinfo endpoint (for an ATM that does not stamp groups into the token).
-# Env-only: it decides who is an admin. An unknown value is refused below,
-# not degraded - silently reading the token would drop every group.
+# Where the groups are: in the access token, or at the userinfo endpoint.
+# Env-only, because it decides who is an administrator. An unknown value is
+# refused below: read as "token", it drops every group.
 OIDC_GROUPS_SOURCE = os.getenv("SKEIN_OIDC_GROUPS_SOURCE", "").strip() or "token"
 OIDC_USERINFO_URL = os.getenv("SKEIN_OIDC_USERINFO_URL", "").strip()
-# IdP group that grants admin, alongside SKEIN_ADMINS
 OIDC_ADMIN_GROUP = os.getenv("SKEIN_OIDC_ADMIN_GROUP", "").strip()
-# Browser sign-in (authorization code + PKCE). The web app is a PUBLIC client:
-# there is no client secret anywhere in this codebase, because a secret shipped
-# to a browser is not a secret. Empty client id = the API accepts IdP tokens
-# but the web app shows no sign-in button.
+# Browser sign-in, with PKCE. The web app is a public client, so there is no
+# client secret. Empty: the API takes tokens, and the web app has no sign-in
+# button.
 OIDC_CLIENT_ID = os.getenv("SKEIN_OIDC_CLIENT_ID", "").strip()
 OIDC_SCOPES = os.getenv("SKEIN_OIDC_SCOPES", "").strip() or "openid profile"
-# Endpoint overrides. Empty = read from the issuer's discovery document, the
-# same one SKEIN_OIDC_JWKS_URL overrides.
+# empty: from the discovery document
 OIDC_AUTHORIZE_URL = os.getenv("SKEIN_OIDC_AUTHORIZE_URL", "").strip()
 OIDC_TOKEN_URL = os.getenv("SKEIN_OIDC_TOKEN_URL", "").strip()
-# Clock-skew tolerance (seconds) on exp/nbf/iat. PingFederate stamps nbf at
-# issue time, so a pod one second behind the IdP refuses every fresh token
-# with ImmatureSignatureError - intermittently, right after sign-in. A bad
-# value degrades to the default, never to zero.
+# Seconds of clock difference to accept. PingFederate sets nbf to the issue
+# time, so with 0 a server one second behind refuses each new token. A bad
+# value gives the default, never 0.
 try:
     OIDC_LEEWAY = int(os.getenv("SKEIN_OIDC_LEEWAY", "").strip() or 30)
 except ValueError:
@@ -1499,24 +1277,21 @@ if not AUTH_ERROR and AUTH_MODE == "oidc":
     elif OIDC_GROUPS_SOURCE not in ("token", "userinfo"):
         AUTH_ERROR = "SKEIN_OIDC_GROUPS_SOURCE must be token or userinfo"
 
-# Optional shared bearer token for the whole API (set when exposing beyond
-# a trusted network). Only read in trusted-header mode - the other modes
-# carry a per-caller credential on every request, which is strictly stronger.
+# One token for the whole API, in trusted-header mode only. It proves no
+# identity (routes/deps.py::is_shared_token).
 API_TOKEN = os.getenv("SKEIN_API_TOKEN", "")
 
-# Dedicated secret for the ICS calendar feed URL (?token=...). Calendar
-# clients put the URL in configs/logs, so it must NEVER be the API token.
-# When API_TOKEN is set but this is not, the feed is disabled (fail closed).
+# The secret in the calendar feed URL. Never the API token: calendar clients
+# write the URL to logs. Empty: the feed is off, except in trusted-header mode
+# without an API token.
 ICS_TOKEN = os.getenv("SKEIN_ICS_TOKEN", "")
 
-# Shared secret for Gitea (HMAC-SHA256 over the raw body). Empty
-# disables the endpoint: the webhook moves tasks, so an unsigned caller must
-# never reach it. Its own secret, never the API token - the forge stores it
-# in a repository setting that every repo admin can read.
+# Gitea's secret (HMAC-SHA256 of the raw body). Empty: the endpoint is off,
+# because it moves tasks. Never the API token: every administrator of the
+# repository can read it.
 FORGE_WEBHOOK_SECRET = os.getenv("SKEIN_FORGE_WEBHOOK_SECRET", "")
 
-# Shared token for GitLab project webhooks (the X-Gitlab-Token header). Empty
-# disables the endpoint. Never FORGE_WEBHOOK_SECRET: GitLab sends this value
-# in plaintext in every request, as a client sends a Bearer key, while the
-# Gitea secret never leaves the forge (docs/intent/gitlab-forge.md, D2).
+# GitLab's token (X-Gitlab-Token). Empty: the endpoint is off. Never the Gitea
+# secret: GitLab sends this in plain text on every request
+# (docs/intent/gitlab-forge.md, D2).
 GITLAB_WEBHOOK_TOKEN = os.getenv("SKEIN_GITLAB_WEBHOOK_TOKEN", "")
