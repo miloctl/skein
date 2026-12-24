@@ -528,6 +528,44 @@ def test_cluster_guard_refuses_the_shipped_single_replica_base():
         module.validate_deployment(deployment, [], [], [])
 
 
+def test_the_maintenance_pod_reaches_the_volumes_and_never_starts_the_application():
+    """An operator uses this file during an outage, so the first run of it
+    must not be the first time that somebody reads it."""
+    import copy
+
+    import yaml
+
+    spec = importlib.util.spec_from_file_location(
+        "maintenance_pod", ROOT / "scripts/contract/validate_maintenance_pod.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    pod = yaml.safe_load((ROOT / "deploy/k8s/maintenance-pod.yaml").read_text())
+    base = yaml.safe_load_all((ROOT / "deploy/k8s/base/backend.yaml").read_text())
+    deployment = next(row for row in base if row["kind"] == "Deployment")
+    assert module.faults(pod, deployment) == []
+
+    def broken(change):
+        other = copy.deepcopy(pod)
+        change(other, other["spec"]["containers"][0])
+        return module.faults(other, deployment)
+
+    assert broken(lambda _pod, box: box.pop("command")) == ["command"]
+    assert broken(lambda _pod, box: box.update(args=["uvicorn"])) == ["command"]
+    assert broken(lambda _pod, box: box.update(image="skein:latest")) == ["image digest"]
+    assert broken(lambda _pod, box: box["volumeMounts"].pop()) == ["mounts"]
+    assert broken(lambda other, _box: other["metadata"]["labels"].update(app="skein-backend")) == [
+        "label"
+    ]
+    password = next(item for item in pod["spec"]["containers"][0]["env"] if "PASS" in item["name"])
+    superuser = copy.deepcopy(password)
+    superuser["valueFrom"]["secretKeyRef"]["key"] = "POSTGRES_PASSWORD"
+    assert broken(lambda _pod, box: box["env"].append(superuser)) == ["database credentials"]
+    # the two documents that name the pod name the file
+    for guide in (OPERATOR, README):
+        assert "maintenance-pod.yaml" in guide.read_text()
+
+
 @pytest.mark.parametrize("environment", ["dev", "prod"])
 def test_upgrade_card_changes_tags_and_matching_digests(tmp_path, environment):
     for path in (OPERATOR, README):

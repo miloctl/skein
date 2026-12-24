@@ -171,7 +171,7 @@ Do not treat a skipped or blocked cluster gate as a pass.
 
 Daily at 03:00 team time (the `timezone` field on `/api/health`). The last
 14 full database dumps stay local. If the mirror is configured and available,
-the last 30 core public-schema dumps stay there. These dumps contain all core
+the last 14 core public-schema dumps stay there. These dumps contain all core
 `public` tables and their rows except browser-session rows. They exclude
 `private`, extension schemas, and artifact bytes. Protect them like the database. Artifact bytes need a
 separate storage backup. Before a risky change, take one by hand: sign in as
@@ -185,13 +185,14 @@ curl -X POST -H "Authorization: Bearer <admin-api-key>" \
 
 The database dump and artifact storage snapshot are not atomic by default. For
 a coordinated recovery point, stop every process with Skein database
-credentials and scale the backend to zero. Use a one-shot pod labeled
-`app=skein-maintenance` with PostgreSQL credentials and the `skein-data` mount.
+credentials and scale the backend to zero. Start the one-shot pod in
+`maintenance-pod.yaml` (`README.md`, "The maintenance pod"). It has the
+PostgreSQL credentials and the volumes, and it does not start the application.
 Use the full-database `pg_dump` command in `README.md` with
 `--exclude-table-data=public.browser_sessions` and no schema filter.
 Keep all writers stopped until the storage snapshot completes.
 
-Read the restore procedure in `README.md` before recovery.
+Read the restore procedure in `README.md` before recovery. It runs in the same pod.
 Before application startup, run its SQL to invalidate restored keys and browser sessions
 and mark restored agent requests as `completion_unknown`.
 Apply it to external full copies too. The SQL skips tables absent from older backups.

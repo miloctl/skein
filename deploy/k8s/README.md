@@ -435,11 +435,10 @@ request or retention, patch both recovery volumes with the same calculation.
 The daily database dump and an external storage snapshot are not one atomic
 recovery point. For a coordinated manual point, stop every process with Skein
 database credentials, including standalone MCP and extension workers. Scale
-the backend to zero. From a one-shot pod labeled `app=skein-maintenance`, with
-PostgreSQL credentials and the `skein-data` mount, run a full-database `pg_dump`
-with no schema filter. Set the PostgreSQL connection variables for the intended
-source database first. Exclude browser sessions so a restore cannot reactivate
-revoked sessions:
+the backend to zero. From the maintenance pod (below), run a full-database
+`pg_dump` with no schema filter. The pod sets the PostgreSQL connection
+variables. Check that they name the intended source database. Exclude browser
+sessions so a restore cannot reactivate revoked sessions:
 
 ```sh
 set -euo pipefail
@@ -457,6 +456,46 @@ This full manual dump needs the same access controls as the database.
 It matches no retention pattern, so nothing prunes it: delete it once the
 recovery point it was made for is verified, or it holds every private row for
 as long as the file exists.
+
+### The maintenance pod
+
+`maintenance-pod.yaml` in this directory is the one-shot pod for a coordinated
+backup and for the restore below. It has the PostgreSQL client tools of the
+backend image, both volumes, and the credentials of the application role. It
+does not start the application. It is in no kustomization on purpose: ArgoCD
+would keep it running.
+
+1. Scale the backend to zero. The volumes attach to one node, so the pod can
+   stay `Pending` while the backend runs.
+2. Copy the file, and replace its `image` with the exact reference that the
+   backend Deployment uses:
+
+   ```sh
+   oc get deployment skein-backend -n <namespace> \
+       -o jsonpath='{.spec.template.spec.containers[0].image}'
+   ```
+
+   If the overlay sets another database host or port, change `PGHOST` and
+   `PGPORT` too. For a restore, set `PGDATABASE` in the file to the clean
+   database from step 3 of the restore. The file names the live database, and
+   `pg_restore --clean` deletes what it finds there.
+3. Start the pod and open a shell in it:
+
+   ```sh
+   oc apply -n <namespace> -f maintenance-pod.yaml
+   oc wait -n <namespace> --for=condition=Ready pod/skein-maintenance --timeout=5m
+   oc rsh -n <namespace> skein-maintenance bash
+   psql -Atc 'SELECT current_user, current_database()'
+   ```
+
+   Stop if the reply does not name the application role and the database that
+   you expect.
+
+4. When the work is complete, delete the pod before you start the backend:
+   `oc delete pod skein-maintenance -n <namespace>`.
+
+The pod does not hold the bootstrap superuser. The database administrator keeps
+that credential and does step 3 of the restore.
 
 ### Disposable local restore contract
 
@@ -500,7 +539,10 @@ Local success does not replace the target-cluster role and storage handoff.
    `USAGE` and `CREATE` on `public`. Pre-create `private` and each declared
    `ext_*` schema with the Skein role as owner. Do not grant database-wide
    `CREATE` to the Skein role.
-4. Before the load, compare the dump against its recorded digest.
+4. Start the maintenance pod (above). Do steps 4 to 8 in its shell. The dumps
+   and their anchor log are in `/data/backups`, and the mirror is in
+   `/backup-mirror`.
+   Before the load, compare the dump against its recorded digest.
    For a manual dump, use the digest recorded with the storage snapshot identifier.
    Each Skein-generated backup appends `backup=<file> sha256=<hex>` to
    `activity-anchors.log` beside the dumps and on the mirror.
@@ -509,18 +551,19 @@ Local success does not replace the target-cluster role and storage handoff.
    This check detects an accident, not an attacker who can write both files.
 
    ```
+   cd /data/backups
    grep "backup=database-<date>-<backup-id>.dump" activity-anchors.log
    sha256sum database-<date>-<backup-id>.dump
    ```
 
-5. Switch `PGUSER` and `PGPASSWORD` to the Skein application role. Remove schema
-   creation entries from the archive list because the administrator already
-   created the permitted schemas. Then restore the recovery unit:
+5. The pod connects as the Skein application role, and `PGDATABASE` must be the
+   clean database from step 3. Remove schema creation entries from the archive
+   list because the administrator already created the permitted schemas. Then
+   restore the recovery unit:
 
    ```
    set -euo pipefail
-   export PGHOST=skein-db PGPORT=5432 PGUSER=<skein-app-role> PGDATABASE=…
-   export PGPASSWORD=…
+   test "$PGDATABASE" = <clean-database>
    pg_restore --list database-<date>-<backup-id>.dump > restore.full.list
    test -s restore.full.list
    grep -q ' SCHEMA - private ' restore.full.list
@@ -608,12 +651,22 @@ Local success does not replace the target-cluster role and storage handoff.
    a new baseline over lost history. Then remove lines with a greater sequence.
    Keep the matching line and all earlier lines. Never trim these logs for
    another reason.
-9. Set `SKEIN_SCHEDULER=0`, keep ingress closed, and scale the backend to one.
+9. Delete the maintenance pod, because its volumes attach to one node.
+   If the clean database has a new name, set `POSTGRES_DB` in `skein-db-secret` to it.
+   Set `SKEIN_SCHEDULER=0`, keep ingress closed, and scale the backend to one.
    Boot applies newer migrations without scheduled jobs or catch-up jobs.
    The scheduler flag does not stop shared-chat startup recovery or explicit chat requests.
    Delegation startup recovery can also return an interrupted follow-up request to `pending`.
    Step 7 prevents both queues from replaying restored work.
    Check health through maintenance access and record the restore in a note.
+   For SQL after this step, use the client tools in the backend pod:
+
+   ```sh
+   oc rsh -n <namespace> deployment/skein-backend
+   PGPASSWORD="$SKEIN_DB_PASSWORD" psql -h "$SKEIN_DB_HOST" -p "$SKEIN_DB_PORT" \
+       -U "$SKEIN_DB_USER" "$SKEIN_DB_NAME"
+   ```
+
 10. Reconcile `job_runs` one job at a time. `job_outcomes` does not store the
    claim `run_key`, so no generic join proves that a claim has its effect. Check
    each catch-up job's activity and domain receipt. Remove a claim only when its
