@@ -527,8 +527,8 @@ def test_machine_identity_reservation_refuses_a_concurrent_human_request(
     monkeypatch.setattr(config, "AUTH_MODE", "trusted-header")
     monkeypatch.setattr(config, "AUTH_ERROR", "")
 
-    def pause_machine_after_collision_check(name: str, *, ignore: str = "") -> None:
-        original_refuse_fold_collision(name, ignore=ignore)
+    def pause_machine_after_collision_check(name: str, **kwargs) -> None:
+        original_refuse_fold_collision(name, **kwargs)
         if current_thread().name == "machine-reservation":
             machine_checked.set()
             assert human_attempted.wait(timeout=2)
@@ -588,8 +588,8 @@ def test_human_identity_reservation_blocks_a_concurrent_folded_machine_claim(fre
     results: dict[str, dict] = {}
     errors: dict[str, BaseException] = {}
 
-    def pause_human_after_collision_check(name: str, *, ignore: str = "") -> None:
-        original_refuse_fold_collision(name, ignore=ignore)
+    def pause_human_after_collision_check(name: str, **kwargs) -> None:
+        original_refuse_fold_collision(name, **kwargs)
         if current_thread().name == "human-reservation":
             human_checked.set()
             assert machine_attempted.wait(timeout=2)
@@ -645,9 +645,9 @@ def test_rename_rechecks_folded_ownership_inside_its_write_transaction(fresh_db,
     rename_checks = 0
     errors: dict[str, BaseException] = {}
 
-    def pause_after_rename_preflight(name: str, *, ignore: str = "") -> None:
+    def pause_after_rename_preflight(name: str, **kwargs) -> None:
         nonlocal rename_checks
-        original_refuse_fold_collision(name, ignore=ignore)
+        original_refuse_fold_collision(name, **kwargs)
         if current_thread().name == "rename-user" and name == "TARGET-USER":
             rename_checks += 1
             if rename_checks == 1:
