@@ -102,7 +102,13 @@ async def execute_tool(
         )
 
     try:
-        resource = contribution.resource(validated) if contribution.resource else context.resource
+        # Off the event loop, as each call below: the package's code can ask the
+        # database for the project of its record.
+        resource = (
+            await asyncio.to_thread(contribution.resource, validated)
+            if contribution.resource
+            else context.resource
+        )
     except (TypeError, ValueError) as exc:
         log_private_fault("tool", contribution.name, exc)
         return await _finish_off_loop(
@@ -164,13 +170,13 @@ async def execute_tool(
             resource,
             fingerprint,
         )
-        preview = (
-            dict(contribution.review_preview(validated))
-            if contribution.review_preview is not None
-            else {}
-        )
 
         def file_proposal() -> ToolExecution:
+            preview = (
+                dict(contribution.review_preview(validated))
+                if contribution.review_preview is not None
+                else {}
+            )
             proposal = review.propose_extension_invocation(
                 "tool",
                 {
