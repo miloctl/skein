@@ -22,6 +22,7 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Behavior
 
+- A person who is removed from a crew keeps the pages they had. If they had written a task in one of its engagements, This week, Planning, Activity, Insights and other pages answered "workplace policy denied", also with no policy installed.
 - A comment, a meeting agenda or a report that names a finding (`finding #12`) no longer shows the finding's text to a reader when a workplace rule denies the promise, question, task, meeting or engagement that the text quotes. Before, the link carried the text, and only the finding was checked. The reference stays in the comment as plain text. The same applies if the quoted record was deleted, or if the reader cannot read it. A finding about a series of meetings follows the same rule there and on the manager's queue: the reader must be able to read each meeting. A finding of that kind from before the upgrade no longer shows in those two places. If the series still has no outcome, Skein makes a new finding in the next week.
 - The reply of a flock, a slash command or a refused message in chat now tells a proxy to pass it on as it arrives, as the reply of a normal message already did. Before, an nginx proxy with its default settings held it back until the last member had answered. An OpenShift route was not affected.
 - A bad value in `SKEIN_EMBED_MIN_SCORE`, or a `SKEIN_TZ` that stops at a region such as `America/Argentina`, no longer stops the server from starting. A bad zone gives UTC, and `/api/health` reports it. A bad score turns semantic search off, and `/api/health` reports it if semantic search is set up. Before, `nan` as the score also removed the limit in silence.
@@ -37,6 +38,7 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Operations
 
+- The frontend moves to Next.js 16.5.3, which closes the Next.js advisories of 2026-12-15 (fixed in 16.5.2). No way to use them against Skein is known. Rebuild and redeploy the frontend image. A workplace package must change its exact `next` pin to 16.5.3.
 - After the upgrade, read `/api/health` once. It can report a bad value that an earlier version ignored in silence (see Behavior).
 - Stop the old server before you start the new one, as the shipped deployment does (`strategy: Recreate`). This matters for two kinds of private job: an interval job without `period_hours`, and a cron job with a random delay. If both servers run at the same time, such a job can run one time on each. If it also has `catch_up`, it can run one more time at the first start after the upgrade. The jobs of Skein itself are not affected.
 

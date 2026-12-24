@@ -1162,7 +1162,7 @@ Use Node 22. Pin the frontend host, its peers, and Next directly in the workplac
   "dependencies": {
     "@miloctl/skein-extension-api": "1.0.0",
     "@miloctl/skein-frontend-host": "0.6.20",
-    "next": "16.4.5",
+    "next": "16.5.3",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
