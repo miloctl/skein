@@ -122,6 +122,8 @@ The allowed write tools are:
 - `submit_for_acceptance`
 - `raise_blocker`.
 
+A blocker from an agent can wait for review, and an agent cannot file one on a crew task. In both cases the sponsor sees no blocker yet. The wake prompt tells a blocked agent to also say what it needs with `post_comment` on its own task, which tells the sponsor at once. The `raise_blocker` answer repeats this as `next_step` when the blocker was queued or refused.
+
 The allowed read tools cover the inbox, worklog, comment threads (`read_comments`), findings, attention, context pack, workspace search, artifacts, and existing coordination records.
 
 ## Crash contract

@@ -90,10 +90,10 @@ _WAKE = (
     " Call submit_for_acceptance only when"
     " a task is genuinely finished. Do not create new tasks, and do not start"
     " anything you were not delegated. If a task is blocked, call raise_blocker"
-    " with the task id and what you need, THEN note it in report_progress and"
-    " move on - a blocker said only in prose reaches nobody: the blocker"
-    " register, My Day, and the escalation clock all read the record, not"
-    " your reply."
+    " with the task id and what you need, and ALSO say what you need with"
+    " post_comment on that task: the blocker can wait for review, and the"
+    " comment reaches your sponsor at once. Then note it in report_progress"
+    " and move on. A blocker said only in your reply reaches nobody."
 )
 
 
