@@ -146,6 +146,9 @@ _FIELDS = (
     "tools",
 )
 BEHAVIOR_FIELDS = ("model", "temperature", "tools")
+# Without one of these an unattended turn cannot find its task, take it or hand
+# it in (agent_runner._WAKE), and the turn only spends tokens.
+DELEGATE_TOOLS = frozenset({"my_agent_inbox", "claim_delegated_task", "submit_for_acceptance"})
 SCHEMA_VERSION = 1
 
 
@@ -255,8 +258,31 @@ def behavior(slug: str) -> dict:
         else:
             if not 0.0 <= temperature <= 2.0:
                 temperature = None
-    tools = [t.strip() for t in merged["tools"].split(",") if t.strip()] or None
-    return {"model": merged["model"].strip(), "temperature": temperature, "tools": tools}
+    return {
+        "model": merged["model"].strip(),
+        "temperature": temperature,
+        "tools": _tool_list(merged["tools"]),
+    }
+
+
+def _tool_list(raw: str) -> list[str] | None:
+    return [t.strip() for t in raw.split(",") if t.strip()] or None
+
+
+def delegate_slugs() -> set[str]:
+    """The personas that can hold a delegated task: the file parses, and its
+    tool list, if it has one, carries DELEGATE_TOOLS. One folder scan, because
+    the agent list asks on every load."""
+    defaults = _pack_defaults()
+    out = set()
+    for slug, path in _persona_files().items():
+        persona = _parse(path)
+        if persona is None:
+            continue
+        tools = _tool_list(_merge_behavior(persona, defaults)["tools"])
+        if tools is None or set(tools) >= DELEGATE_TOOLS:
+            out.add(slug)
+    return out
 
 
 def flock_allowed(slug: str) -> bool:
@@ -423,7 +449,7 @@ def validate_all() -> list[str]:
 
 def unlisted_model_warnings() -> list[str]:
     """Persona model overrides the model menu does not list - a soft runtime
-    warning on /health, NEVER a lint error: SKEIN_MODELS is env, and
+    warning on /api/health, NEVER a lint error: SKEIN_MODELS is env, and
     validating against an env that CI does not share would make lint results
     depend on deployment (the _known_tool_names rule). Empty when no menu is
     configured, because an absent menu constrains nothing. Names the persona

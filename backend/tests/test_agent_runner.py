@@ -900,6 +900,104 @@ def test_a_future_check_in_stays_silent(fresh_db, monkeypatch):
     assert agent_runner.sweep()["swept"] == 0
 
 
+def _told(sponsor="tester"):
+    return [
+        r["message"]
+        for r in db.query(
+            "SELECT message FROM notifications WHERE \"user\" = ? AND tier = 'digest' ORDER BY id",
+            (sponsor,),
+        )
+        if "no progress note" in r["message"] or "past its check-in" in r["message"]
+    ]
+
+
+def test_the_sweep_covers_agents_outside_the_daily_list(fresh_db, aged_delegation):
+    """The list limits what costs money. The sweep uses no model, and with it
+    bound to the same empty list, no sponsor hears that their work stopped."""
+    late = _delegated("scout")
+    quiet = _delegated("research-agent")
+    delegation.delegate_task(
+        late, agent="scout", sponsor="tester", check_in_at="2020-01-01", actor="tester"
+    )
+    assert config.AGENT_RUNNER == []
+
+    out = agent_runner.run()
+    assert out["sweep"] == {"swept": 2, "agents": 2}
+    assert out["runs"] == []  # no agent off the list buys a turn
+    told = _told()
+    assert len(told) == 2
+    assert any(f"scout holds task #{late}" in m and "check-in" in m for m in told)
+    assert any(f"research-agent holds task #{quiet}" in m for m in told)
+
+
+def test_the_sweep_is_silent_while_the_sponsor_holds_the_verdict(fresh_db, aged_delegation):
+    """The agent handed the work in, so each of the two notices blames it for
+    the time the sponsor takes."""
+    from app.services import review
+
+    task_id = _delegated("research-agent")
+    delegation.delegate_task(
+        task_id,
+        agent="research-agent",
+        sponsor="tester",
+        check_in_at="2020-01-01",
+        actor="tester",
+    )
+    filed = delegation.submit_completion(task_id, "the vendor answered", actor="research-agent")
+    assert agent_runner.sweep()["swept"] == 0
+    assert _told() == []
+
+    review.reject_change(filed["proposal_id"], "the date is missing", actor="tester")
+    assert agent_runner.sweep()["swept"] == 1
+
+
+def test_the_sweep_quotes_no_crew_task_to_a_sponsor_who_left(fresh_db, aged_delegation):
+    """The notice carries the title and the last note, and only the crew was
+    chosen to read them."""
+    from app.services import crews
+    from app.services.users import ensure_user
+
+    for name in ("tester", "mira"):
+        ensure_user(name)
+    ensure_user("research-agent", kind="agent")
+    crew = crews.create_crew("Ops", actor="mira")["id"]
+    crews.add_member(crew, "tester", actor="mira")
+    task = work.create_task("rotate the keys", actor="mira", visibility="crew", crew_id=crew)["id"]
+    delegation.delegate_task(task, agent="research-agent", sponsor="tester", actor="mira")
+    crews.remove_member(crew, "tester", actor="mira")
+
+    assert agent_runner.sweep()["swept"] == 0
+    assert _told() == []
+
+
+def test_the_daily_run_buys_no_turn_for_submitted_work(fresh_db, monkeypatch):
+    """Nothing is left for the agent to do, so the turn spends tokens and
+    files nothing. A person can still ask about the work, so an explicit wake
+    runs."""
+    first = _delegated("research-agent")
+    monkeypatch.setattr(config, "AGENT_RUNNER", ["research-agent"])
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
+    monkeypatch.setattr(
+        "app.agents.team_agent.build_agent", lambda *_a, **_k: lambda _msg, **_kw: "done"
+    )
+    delegation.submit_completion(first, "the vendor answered", actor="research-agent")
+    inbox = delegation.agent_inbox("research-agent")["delegated_tasks"]
+    assert [(t["id"], t["awaiting_acceptance"]) for t in inbox] == [(first, True)]
+
+    out = agent_runner.run_one("research-agent")
+    assert out["ran"] is False and "waits for a verdict" in out["reason"]
+    assert agent_runner.run_one("research-agent", explicit_key="1")["ran"] is True
+
+    second = _delegated("research-agent")
+    inbox = delegation.agent_inbox("research-agent")["delegated_tasks"]
+    assert {t["id"]: t["awaiting_acceptance"] for t in inbox} == {first: True, second: False}
+    assert agent_runner.run_one("research-agent")["ran"] is True
+
+
+def test_the_wake_leaves_submitted_work_alone():
+    assert "awaiting_acceptance" in agent_runner._WAKE
+
+
 def test_the_turn_runs_as_the_agent_it_woke(fresh_db, monkeypatch):
     """A ContextVar does NOT cross a bare threading.Thread.
 
@@ -1237,7 +1335,6 @@ def test_unattended_runner_does_not_wake_for_a_denied_delegated_project(
 
 def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, aged_delegation):
     from threading import Event, Thread
-    from time import sleep
 
     from app.extensions import PolicyDecision, PolicyEffect, PolicyEngine
     from app.services import engagements, notifications
@@ -1261,14 +1358,9 @@ def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, 
             paused["value"] = True
             policy_entered.set()
             assert writer_attempted.wait(5)
-            # The relink is allowed to COMMIT here. What the sweep guarantees
-            # is that the decision and the work it authorizes come from ONE
-            # read: agent_runner._due resolves each task's policy attributes
-            # once, at the top, and the run acts on those. (Not a read
-            # snapshot - sweep() wraps _due in db.transaction(), and
-            # read_transaction joins an ambient one rather than raising its
-            # isolation.) `swept == 1` at the bottom is that guarantee.
-            sleep(0.05)
+            # The relink can commit here. The sweep reads its list without a
+            # lock, so it must ask the rule again under the task's lock.
+            assert writer_done.wait(5)
         return None
 
     def relink() -> None:
@@ -1291,7 +1383,9 @@ def test_runner_sweep_serializes_policy_and_notification(fresh_db, monkeypatch, 
     result = agent_runner.sweep(PolicyEngine((deny_regulated,)))
     writer.join(5)
 
-    assert result["swept"] == 1
+    assert result["swept"] == 0
+    assert _told("sponsor") == []
+    assert db.query("SELECT 1 FROM job_runs WHERE job LIKE 'sweep-%'") == []
     assert writer_done.is_set()
     assert fresh_db.query_one("SELECT engagement_id FROM tasks WHERE id = ?", (task_id,)) == {
         "engagement_id": regulated
@@ -1449,3 +1543,39 @@ def test_the_daily_run_holds_only_the_wake_contract(fresh_db, monkeypatch):
     )
     agent_runner.run()
     assert [kw.get("allowed_tools") for kw in seen] == [WAKE_TOOLS]
+
+
+@pytest.mark.parametrize("check_in_at", ["", "2020-01-01"])
+@pytest.mark.parametrize("change", ["handover", "submission", "new check-in"])
+def test_the_sweep_acts_on_the_task_as_it_is_now(
+    fresh_db, monkeypatch, aged_delegation, change, check_in_at
+):
+    """A person can hand the work over, or the agent can hand it in, after the
+    sweep read its list. The first sponsor then hears about another person's
+    work, and the check-in date is spent."""
+    from app.services.users import ensure_user
+
+    ensure_user("mira")
+    task = _delegated("research-agent")
+
+    def delegate(sponsor, date):
+        delegation.delegate_task(
+            task, agent="research-agent", sponsor=sponsor, check_in_at=date, actor="tester"
+        )
+
+    delegate("tester", check_in_at)
+    listed = agent_runner._due("research-agent")
+    if change == "handover":
+        delegate("mira", check_in_at)
+    elif change == "submission":
+        delegation.submit_completion(task, "the vendor answered", actor="research-agent")
+    else:
+        delegate("tester", "2999-01-01")
+    monkeypatch.setattr(agent_runner, "_due", lambda *_a: listed)
+    agent_runner.sweep()
+
+    assert len(_told("tester")) == (change == "new check-in")
+    assert not any("check-in" in message for message in _told("tester"))
+    assert len(_told("mira")) == (change == "handover")
+    if change != "handover":
+        assert db.query("SELECT 1 FROM job_runs WHERE job LIKE 'sweep-checkin:%'") == []

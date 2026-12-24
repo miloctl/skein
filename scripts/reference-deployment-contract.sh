@@ -101,8 +101,14 @@ grep -A3 "livenessProbe:" "$root/deploy/k8s/base/backend.yaml" | grep -q "path: 
 } >"$source_probes"
 "$python" "$root/scripts/contract/validate_probes.py" \
   "$source_probes" skein-backend backend skein-frontend frontend
+"$python" "$root/scripts/contract/validate_maintenance_pod.py" \
+  "$root/deploy/k8s/maintenance-pod.yaml" "$root/deploy/k8s/base/backend.yaml"
 for overlay in example-prod example-dev; do
   kubectl kustomize "$root/deploy/k8s/overlays/$overlay" >"$rendered"
+  if grep -qx "kind: Pod" "$rendered"; then
+    echo "reference-deployment-contract: $overlay runs the maintenance pod, which holds database credentials, all the time" >&2
+    exit 1
+  fi
   "$python" "$root/scripts/contract/validate_probes.py" \
     "$rendered" skein-backend backend skein-frontend frontend --require-digests
   if [ "$overlay" = example-prod ]; then

@@ -8,7 +8,12 @@ from .. import config, db
 from ..services import scope, wording
 from ..services.adoption import record_use
 from ..services.api_keys import PREFIX, verify_key
-from ..services.users import ensure_human_identity, is_agent, is_content_identity
+from ..services.users import (
+    ensure_human_identity,
+    identity_roster,
+    is_agent,
+    is_content_identity,
+)
 
 # main.py's perimeter refuses the same conditions before a route runs, and
 # imports these strings. Automation clients read them too. A browser holds a
@@ -61,7 +66,7 @@ def _refuse_reserved(name: str) -> None:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
-def _refuse_inactive(name: str) -> None:
+def _refuse_inactive(name: str, roster: list[dict]) -> None:
     """services/users.py::set_active calls itself the offboarding switch and
     revokes every API key the person owns. It revoked keys and nothing else,
     so the oidc and header doors stayed open and an offboarded teammate kept
@@ -74,14 +79,14 @@ def _refuse_inactive(name: str) -> None:
     """
     from ..services.users import is_active
 
-    if not is_active(name):
+    if not is_active(name, roster):
         raise HTTPException(status_code=403, detail=INACTIVE)
 
 
-def _refuse_ambiguous(name: str) -> None:
+def _refuse_ambiguous(name: str, roster: list[dict]) -> None:
     from ..services.users import identity_collision_refusal
 
-    if refusal := identity_collision_refusal(name):
+    if refusal := identity_collision_refusal(name, roster):
         raise HTTPException(status_code=403, detail=refusal)
 
 
@@ -123,6 +128,26 @@ def _cached(request: Request | None, attr: str):
     proved yet" - a direct call, a sign-in route (main.py's open paths), or
     trusted-header mode with no credential."""
     return getattr(request.state, attr, None) if request is not None else None
+
+
+def request_roster(request: Request | None) -> list[dict]:
+    """The roster rows that the walls of one request read, in both layers.
+
+    Kept only for a read that sends no body. A write can change a person. A body
+    is read after the perimeter (main.py::BodyCap), so its sender can hold it open:
+    with kept rows, a person who is deactivated meanwhile still gets the answer.
+    """
+    rows = _cached(request, "identity_roster")
+    if rows is None:
+        rows = identity_roster()
+        if (
+            request is not None
+            and request.method in _READS
+            and "content-length" not in request.headers
+            and "transfer-encoding" not in request.headers
+        ):
+            request.state.identity_roster = rows
+    return rows
 
 
 def browser_identity(request: Request | None, authorization: str = ""):
@@ -198,9 +223,10 @@ def _resolve(
         raise HTTPException(status_code=503, detail=auth_error)
     identity = browser_identity(request, authorization)
     if identity is not None:
+        roster = request_roster(request)
         _refuse_reserved(identity.user)
-        _refuse_ambiguous(identity.user)
-        _refuse_inactive(identity.user)
+        _refuse_ambiguous(identity.user, roster)
+        _refuse_inactive(identity.user, roster)
         return identity.user, True, list(identity.groups)
     if authorization.startswith("Bearer ") and authorization[7:].startswith(PREFIX):
         owner = _cached(request, "auth_key_owner") or verify_key(authorization[7:])
@@ -212,15 +238,16 @@ def _resolve(
         if owner:
             # An agent's key on REST reaches every human route without a
             # review, with origin=human.
-            if is_agent(owner):
+            roster = request_roster(request)
+            if is_agent(owner, roster):
                 raise HTTPException(status_code=403, detail=agent_on_rest(owner))
-            _refuse_ambiguous(owner)
+            _refuse_ambiguous(owner, roster)
             # This door never calls ensure_user. A row from before the
             # reserved-name wall, or one renamed into it, writes as a system
             # actor, and the activity feed shows a system actor's rows to every
             # reader.
             _refuse_reserved(owner)
-            _refuse_inactive(owner)
+            _refuse_inactive(owner, roster)
             return owner, True, []
     if auth_mode == "oidc":
         if authorization.startswith("Bearer "):
@@ -259,10 +286,12 @@ def _resolve(
                 ) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
+            # After the bind, which can add this person's row.
+            roster = request_roster(request)
             # New content can take the name of this bound roster row after the
             # bind.
-            _refuse_ambiguous(name)
-            if is_agent(name):
+            _refuse_ambiguous(name, roster)
+            if is_agent(name, roster):
                 if is_content_identity(name):
                     raise HTTPException(
                         status_code=403,
@@ -272,7 +301,7 @@ def _resolve(
             # The perimeter's walls again, for a direct dependency call, which
             # does not pass through it.
             _refuse_reserved(name)
-            _refuse_inactive(name)
+            _refuse_inactive(name, roster)
             return name, True, groups
         raise HTTPException(status_code=401, detail=NEED_LOGIN)
     if auth_mode == "api-key":
@@ -290,10 +319,11 @@ def _resolve(
     # before the return for a read below, which makes no roster row
     if supplied_name:
         _refuse_reserved(name)
-    _refuse_inactive(name)
+    roster = request_roster(request)
+    _refuse_inactive(name, roster)
     if supplied_name:
-        _refuse_ambiguous(name)
-    if is_agent(name):
+        _refuse_ambiguous(name, roster)
+    if is_agent(name, roster):
         raise HTTPException(
             status_code=403,
             detail=f"'{name}' is an agent identity - agents authenticate with"
@@ -449,6 +479,13 @@ def is_named_admin(user: str, groups: list[str]) -> bool:
 # A read registers the person without raising the action tally
 # (adoption.record_use).
 _READS = frozenset({"GET", "HEAD", "OPTIONS"})
+# A POST that only reads: its text must not be in a URL, which proxies log.
+_READ_POSTS = frozenset({"/api/capture/preview"})
+
+
+def roster_method(request: Request) -> str:
+    """The method for the roster row and the usage count."""
+    return "GET" if request.url.path in _READ_POSTS else request.method
 
 
 def _surface(request: Request, x_client: str) -> str:
@@ -465,9 +502,9 @@ def current_user(
 ) -> str:
     """Every resolved identity also counts toward adoption telemetry (day/
     user/surface tallies - reach of the tool, never content or output)."""
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     _stash(request, user, strong, groups, authentication_source(request, authorization, strong))
-    record_use(user, _surface(request, x_client), counts=request.method not in _READS)
+    record_use(user, _surface(request, x_client), counts=roster_method(request) not in _READS)
     return user
 
 
@@ -524,10 +561,10 @@ def strong_user(
     The self-asserted X-User header is never sufficient here. A personal API
     key or a validated OIDC sign-in both qualify: each one proves the caller
     is who the record says."""
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     _require_strong(strong)
     _stash(request, user, True, groups, authentication_source(request, authorization, True))
-    record_use(user, _surface(request, x_client), counts=request.method not in _READS)
+    record_use(user, _surface(request, x_client), counts=roster_method(request) not in _READS)
     return user
 
 
@@ -543,12 +580,12 @@ def admin_user(
     context strategy, backups, the full export. Self-scoped strong surfaces
     (own keys, private notes) stay on StrongUser: locking a person out of
     their own records is not a privilege boundary, it is a dead end."""
-    user, strong, groups = _resolve(x_user, authorization, request.method, request)
+    user, strong, groups = _resolve(x_user, authorization, roster_method(request), request)
     _require_strong(strong)
     _stash(request, user, True, groups, authentication_source(request, authorization, True))
     if not _is_admin(user, groups, request):
         raise HTTPException(status_code=403, detail=wording.not_administrator(user))
-    record_use(user, _surface(request, x_client), counts=request.method not in _READS)
+    record_use(user, _surface(request, x_client), counts=roster_method(request) not in _READS)
     return user
 
 

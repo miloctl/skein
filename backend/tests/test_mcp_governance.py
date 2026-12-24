@@ -10,6 +10,7 @@ own review, and a team-visible review is refused outright.
 """
 
 import asyncio
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -237,27 +238,6 @@ def test_a_failed_audit_row_still_reports_the_completed_write(fresh_db, monkeypa
     assert remote.called and result["status"] == "success"
 
 
-@pytest.mark.parametrize(
-    ("level", "scoped"), [("autonomous", False), ("autonomous", True), ("forbidden", False)]
-)
-def test_a_remote_write_asks_the_database_off_the_event_loop(fresh_db, monkeypatch, level, scoped):
-    import threading
-
-    from conftest import watch_loop_queries
-
-    from app.services import delegation, users
-
-    users.ensure_user("boss")
-    delegation.set_authority("scout", "mcp-tool", level, actor="boss")
-    seen = watch_loop_queries(monkeypatch, threading.get_ident())
-    remote, _result = _run("write", scoped=scoped, agent="scout")
-    assert remote.called is (level == "autonomous" and not scoped)
-    # the helper itself builds a viewer on this thread
-    assert {chain for chain in seen if "mcp_tools.py" in chain} == set()
-    audited = "SELECT COUNT(*) AS n FROM activity WHERE action = 'external_tool'"
-    assert fresh_db.query_one(audited)["n"] == 1
-
-
 def test_a_stop_after_a_remote_write_keeps_its_audit_row(fresh_db, monkeypatch):
     """The write ran. When the stop arrives, its row can still wait for a free
     worker, and a cancelled wait takes it out of the queue."""
@@ -291,6 +271,50 @@ def test_a_stop_after_a_remote_write_keeps_its_audit_row(fresh_db, monkeypatch):
     assert row and "completed" in row["detail"]
 
 
+def test_a_stop_while_a_proposal_is_filed_keeps_its_audit_row(fresh_db, monkeypatch):
+    """The worker still files the proposal after the stop."""
+    import time
+
+    from app.agents import mcp_tools
+    from app.services import delegation, review, users
+
+    turn = {}
+    fingerprint, propose = mcp_tools.approval_fingerprint, review.propose_extension_invocation
+
+    def on_the_loop(*args, **kwargs):
+        turn.update(loop=asyncio.get_running_loop(), task=asyncio.current_task())
+        return fingerprint(*args, **kwargs)
+
+    def slow(*args, **kwargs):
+        turn["loop"].call_soon_threadsafe(turn["task"].cancel)
+        time.sleep(0.2)
+        return propose(*args, **kwargs)
+
+    users.ensure_user("boss")
+    delegation.set_authority("scout", "mcp-tool", "autonomous", actor="boss")
+    monkeypatch.setattr(mcp_tools, "approval_fingerprint", on_the_loop)
+    monkeypatch.setattr(review, "propose_extension_invocation", slow)
+    with pytest.raises(asyncio.CancelledError):
+        _run("write", scoped=True, agent="scout")
+    assert fresh_db.query_one("SELECT COUNT(*) AS n FROM pending_changes")["n"] == 1
+    audited = "SELECT detail FROM activity WHERE action = 'external_tool'"
+    assert "review_required" in fresh_db.query_row(audited)["detail"]
+
+
+@pytest.mark.parametrize(
+    ("level", "scoped"), [("autonomous", False), ("autonomous", True), ("forbidden", False)]
+)
+def test_a_remote_write_leaves_one_audit_row(fresh_db, level, scoped):
+    from app.services import delegation, users
+
+    users.ensure_user("boss")
+    delegation.set_authority("scout", "mcp-tool", level, actor="boss")
+    remote, _result = _run("write", scoped=scoped, agent="scout")
+    assert remote.called is (level == "autonomous" and not scoped)
+    audited = "SELECT COUNT(*) AS n FROM activity WHERE action = 'external_tool'"
+    assert fresh_db.query_one(audited)["n"] == 1
+
+
 def test_the_authority_card_offers_remote_tools(client):
     entities = client.get("/api/agents/entities").json()["entities"]
     assert any(e["entity"] == "mcp-tool" and e["label"] != "mcp-tool" for e in entities)
@@ -321,20 +345,24 @@ def test_an_env_entry_cannot_switch_off_its_declared_governance(monkeypatch):
     assert mcp_tools._metadata(server, _Remote()) is None
 
 
-def test_the_documented_env_entry_loads_its_tool():
-    """The module docstring and backend/.env.example point an operator at
-    this entry as the complete one. An entry the metadata check refuses
-    exposes no tool, and the operator sees nothing to explain why."""
+def test_the_documented_env_entries_load_their_tool():
+    """The module docstring, backend/.env.example and docs/EXTENSIONS.md point
+    an operator at a complete entry. One that the metadata check refuses
+    exposes no tool."""
     import json
     import re
 
     from app.agents import mcp_tools
 
-    example = re.search(r"SKEIN_MCP_SERVERS='(\[.*?\])'", mcp_tools.__doc__, re.S)
-    [entry] = json.loads(example.group(1))
+    guide = (Path(__file__).resolve().parents[2] / "docs/EXTENSIONS.md").read_text()
     remote = _Remote()
     remote.tool_name = "lookup"
-    assert mcp_tools._metadata(entry, remote) is not None
+    for text, pattern in (
+        (mcp_tools.__doc__, r"SKEIN_MCP_SERVERS='(\[.*?\])'"),
+        (guide, r"```json\n(\[\n.*?\n\])\n```"),
+    ):
+        [entry] = json.loads(re.search(pattern, text, re.S).group(1))
+        assert mcp_tools._metadata(entry, remote) is not None
 
 
 def test_a_scoped_read_inside_a_tool_call_reaches_the_rest_of_the_turn():

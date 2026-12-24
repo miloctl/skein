@@ -19,9 +19,13 @@ keeps its existing `minimum_core` and needs no change.
 ### Contracts
 
 - `JobExecutionContext.run_id` is now different for each scheduled run. Before, it ended in the number of a UTC time window, so two runs could have the same value (see Behavior). It is an idempotency key: use it as it is, and do not parse it. Extension API 1.0.0 is unchanged.
+- `app.extensions.run_job(app, name)` runs one contributed job in a test, with the policy check, service identity and deadline of the scheduler, and a new `run_id` for each call. It refuses a core job. Before, a package test needed the private `app.main._job_specs`. A package that uses it needs `minimum_core` 0.6.21.
+- `dispatch_events` now waits between tries. A second call still tries a first failure again at once, but later tries wait. A package test that calls it until an event is dead must set `max_attempts` to 1 or 2.
+- `create_app` now refuses a job trigger that the scheduler refuses, also with `SKEIN_SCHEDULER=0`. Before, the server failed at the first start with the scheduler on. A job with no trigger writes a warning.
 
 ### Behavior
 
+- A person who is removed from a crew keeps the pages they had. If they had written a task in one of its engagements, This week, Planning, Activity, Insights and other pages answered "workplace policy denied", also with no policy installed.
 - A comment, a meeting agenda or a report that names a finding (`finding #12`) no longer shows the finding's text to a reader when a workplace rule denies the promise, question, task, meeting or engagement that the text quotes. Before, the link carried the text, and only the finding was checked. The reference stays in the comment as plain text. The same applies if the quoted record was deleted, or if the reader cannot read it. A finding about a series of meetings follows the same rule there and on the manager's queue: the reader must be able to read each meeting. A finding of that kind from before the upgrade no longer shows in those two places. If the series still has no outcome, Skein makes a new finding in the next week.
 - The reply of a flock, a slash command or a refused message in chat now tells a proxy to pass it on as it arrives, as the reply of a normal message already did. Before, an nginx proxy with its default settings held it back until the last member had answered. An OpenShift route was not affected.
 - A bad value in `SKEIN_EMBED_MIN_SCORE`, or a `SKEIN_TZ` that stops at a region such as `America/Argentina`, no longer stops the server from starting. A bad zone gives UTC, and `/api/health` reports it. A bad score turns semantic search off, and `/api/health` reports it if semantic search is set up. Before, `nan` as the score also removed the limit in silence.
@@ -30,15 +34,50 @@ keeps its existing `minimum_core` and needs no change.
 - An interval job of a private package now runs at each interval. Before, one that did not set `period_hours` ran one time in 24 hours, because Skein counted the runs by that value.
 - If two workers run a private cron job that has a random delay (`jitter`), it runs one time and not two. A cron job with two runs in one minute runs two times and not one.
 - A scheduled job that has not claimed its run when the server stops does not run. Before, it could run after the shutdown had ended all other work. The next start runs it if the job catches up.
-- A chat message no longer makes other open chat replies wait while Skein reads a limit or a lease from the database. The same applies to a call to a remote tool, while Skein checks the rules and records the call.
+- A chat message no longer makes other open chat replies wait while Skein reads a limit or a lease from the database. The same applies to a call to a remote tool or a private tool, while Skein checks the rules and records the call.
 - A report that names a meeting (`event #3`) now links it for a reader who can open the meeting.
 - `create_app(settings)` now uses the `thread_pool` and `tool_threads` of those settings. Before, it used the environment's values.
 - If `SKEIN_MAX_TOKENS` is not a whole number, the message now says that no model runs until you correct it. Before, it said that a default of 4096 was in use.
+- The sponsor of a delegated task now hears when the work goes quiet or passes its check-in date, for every agent. Before, the morning check read only the agents in `SKEIN_AGENT_RUNNER`, which is empty by default, so it told nobody.
+- If an agent turn that a delegation, a comment or a returned task started does not finish cleanly, the sponsor gets one notice that says what happened and what to do next. Before, only the task panel showed it. A server with no model provider by choice sends no such notice.
+- An agent's inbox marks a task that waits for the sponsor's verdict. The daily run starts no turn if all of an agent's tasks wait, and the morning check does not blame the agent for that time.
+- An agent that is stuck is now told to also write what it needs as a comment on its task, which tells the sponsor at once. Before, its blocker waited for review, or was refused on a crew task, and the sponsor was not told.
+- The "Delegate to" list and the routine form no longer offer a flock, or a persona that cannot take and submit a task, such as Bosun. Before, a flock's turn ran a generic agent under the group's name, and Bosun's turn could do nothing. A routine that names one pauses at its next time and tells its owner.
+- The trust card now says that a verdict on a delegated task does not lead to a promotion. The Agents page no longer says that nothing runs an agent unattended.
+- The task panel, the routine form and the Agents page load the list of agents faster. Before, Skein read all persona and flock files again for each agent on the list.
+- If Skein cannot read the discovery document of the identity provider, the sign-in page now names one of three causes: the certificate, the host name, or no usable answer. Each names the setting to check, and the server log has the full reason. Before, each cause gave "OIDC discovery failed (URLError). Check SKEIN_OIDC_ISSUER", and the log had nothing.
+- The Operations card in Settings shows the version of the backend and of the frontend. Before, no page showed a version.
+- The digest line about several stale jobs, the message of a flock with no answer, and the messages about a bad model menu or provider now send you to `/api/health`. Before, they named `/health`, which does not have that information.
+- Pages answer faster when many people have a chat open. The identity checks of one read request now share one read of the roster. Before, each check read it again, up to nine times. A deactivated person is still refused on the next request.
+- An open private shared chat now asks only for the newest run of each agent. Before, it received up to 1,000 runs every 2 seconds. `GET /api/shared-chats/{id}/agent-runs` without `after`, or with `after=0`, now returns only those runs. With a later message id it is unchanged.
+- The list of private shared chats refreshes every 30 seconds, when you come back to the tab, and after an action in a chat. Before, it refreshed every 5 seconds. A new invitation, or a message in a room that is not open, can take up to 30 seconds to show.
+- Engagement health, the engagement page, the "Needs a call" queue and the context pack read only the tasks of open engagements. Before, they read every task, and the engagement page did it twice. The answers are the same.
+- With embeddings on, a search holds 200 vectors in memory at a time. Before, it loaded all of them, and a large workspace could pass the memory limit of the pod. The results are the same, and a search is not faster.
+- My Day, the header count, the tab title and `skein attention` now count work that an agent submitted for your verdict. Before, it sat under Team queues with "Nobody assigned these to you". The notice opens that proposal, not the general queue. A proposal that waits on you also shows when 50 older ones are in the queue.
+- A promise or decision that you kept to yourself or to a crew is on your My Day and in its count. Before, only the ones that the whole team can read were raised. A workplace policy now filters these rows too.
+- A date at the end of a `todo:`, `promised:` or `awaiting:` line is its due date. Quick capture and pasted notes read `by 2026-12-25` and `by Friday`, with or without end punctuation. The palette preview, the receipt and `skein capture` show the date or "no due date". Before, `by Friday` and a date with a period were not read as dates, and a task took no date.
+- My Day tasks show the due date, or "overdue". Before, a late task was first in the list with no reason given.
+- Quick capture says when nobody else can act on a question or a request. At "only you", one button makes that one record visible to the roster, and the remembered choice does not change. A question that the server refuses now previews as "will not file" with the reason. The receipt names the audience.
+- You can mark your promise kept or missed on My Day. "Missed" takes a second press, also on Plan the week, because the verdict is final. Before, a promise that was due soon needed Work → Health with Management view on.
+- A failed extension event is tried again after one minute, then after about 4, 16 and 64 minutes, so the default of five tries covers about 85 minutes. Before, an outage of about five minutes lost the event. While an event waits, later events of the same resource wait behind it for that subscriber, so the other system never goes back to an older state.
+- The `extension-events` job on `/api/health` stays an error while an event waits, and for one day after an event is dead. Before, it turned green one minute after the loss.
+- A private cron job that also sets an option of the scheduler, such as `misfire_grace_time`, now runs. Before, each run failed before it started.
+- An agent that reads your My Day in a chat and sees a record that only you or your crew can read now asks you before it calls a remote tool, and its proposals wait for you and not for the team. Before, only a private note or comment had this effect, and the text of a private blocker or question could leave with the next remote call.
+- If you stop a chat while a private or remote tool files its proposal, the proposal now always has its audit row.
 
 ### Operations
 
+- The frontend moves to Next.js 16.5.3, which closes the Next.js advisories of 2026-12-15 (fixed in 16.5.2). No way to use them against Skein is known. Rebuild and redeploy the frontend image. A workplace package must change its exact `next` pin to 16.5.3.
 - After the upgrade, read `/api/health` once. It can report a bad value that an earlier version ignored in silence (see Behavior).
 - Stop the old server before you start the new one, as the shipped deployment does (`strategy: Recreate`). This matters for two kinds of private job: an interval job without `period_hours`, and a cron job with a random delay. If both servers run at the same time, such a job can run one time on each. If it also has `catch_up`, it can run one more time at the first start after the upgrade. The jobs of Skein itself are not affected.
+- `/api/health` has a new field, `version`, and the server log starts with it. After an upgrade, check that it is the release that you installed. Before, an old image digest behind a new tag looked like a good upgrade.
+- The upgrade steps now include a backup immediately before the sync. An upgrade applies its migrations first, and writes no new backup if that day's backup is complete. Before, the steps did not say so, and a restore could lose everything since 03:00. The log now names each migration that was applied.
+- If a database dump or the copy to the mirror fails, the server log now has the reason. Before, it had only "returned non-zero exit status 1".
+- `deploy/k8s/maintenance-pod.yaml` is the pod for a restore and for a coordinated backup. Before, the operator had to write it. Do not add it to a kustomization.
+- The operator card now says that the mirror keeps 14 dumps. It said 30.
+- On the first morning after the upgrade, sponsors can get one notice for each old open delegation. `SKEIN_AGENT_RUNNER` still limits only the daily run, which costs money.
+- At startup, the server log warns about each policy rule action that Skein owns and does not use, and about each rule with no `skein_policy_actions`. Before, a rule with a wrong name never ran, and nothing showed it.
+- A fault in a private tool or workflow action now reaches the server log with its name, class and traceback. An omitted MCP tool names its first wrong field, never the value. Before, the log had no cause.
 
 ## 0.6.20 - 2026-12-23
 

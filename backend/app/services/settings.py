@@ -110,7 +110,7 @@ def check_menu_model(model_id: str) -> None:
     if config.EFFECTIVE_PROVIDER == "mock":
         raise ValueError("the mock provider runs no real model - configure a model provider first")
     if config.MODELS_ERROR:
-        raise ValueError("SKEIN_MODELS is unusable - fix the registry first (/health says why)")
+        raise ValueError("SKEIN_MODELS is unusable - fix the registry first (/api/health says why)")
     if not config.MODELS:
         raise ValueError("no model menu is configured - set SKEIN_MODELS")
     if model_id not in config.MODELS:

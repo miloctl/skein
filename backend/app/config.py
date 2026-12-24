@@ -882,7 +882,7 @@ AUX_MODEL = os.getenv("SKEIN_AUX_MODEL", "").strip()
 def menu_warnings() -> list[str]:
     """The env default running outside its own menu - the same drift class as
     a persona model the menu does not list (personas.unlisted_model_warnings),
-    reported beside it on /health. Legal on purpose: the menu constrains the
+    reported beside it on /api/health. Legal on purpose: the menu constrains the
     ADMIN pick, never the operator's env - so this warns, it does not fault.
     A function, not a constant, so the suite's config monkeypatching reads
     through."""
@@ -1042,7 +1042,7 @@ def _ctx_num(name: str, default, cast, low=None, high=None):
 
     Range-checked HERE rather than left to the SDK. Out of range, the managers
     either raise at construction (a negative window: every chat turn fails
-    while /health stays green) or silently clamp (a ratio above 0.8: the
+    while /api/health stays green) or silently clamp (a ratio above 0.8: the
     operator believes a number that is not in effect). Both are the same bug -
     a setting that does not mean what it says - so both are refused up front.
 
@@ -1118,7 +1118,7 @@ def _zone(name: str) -> tzinfo:
     fault. Region/City or exactly UTC, because tzdata ALSO carries fixed-offset
     keys: ZoneInfo("EST") resolves happily and is UTC-5 all year, so a team
     that writes the abbreviation they say out loud gets rituals an hour late
-    for the eight months of DST, with /health reporting green."""
+    for the eight months of DST, with /api/health reporting green."""
     if name != "UTC" and "/" not in name:
         raise ValueError(name)
     return ZoneInfo(name)

@@ -99,6 +99,7 @@ type Inbox = {
     check_in_at: string | null;
     milestone_id: number | null;
     engagement_id: number | null;
+    awaiting_acceptance: boolean;
   }[];
   open_questions: { id: number; question: string; asked_by: string }[];
   rejected_proposals: {
@@ -639,6 +640,9 @@ export default function Agents() {
                           #{t.id} {t.title}
                         </PeekLink>{" "}
                         [{t.status}]
+                        {t.awaiting_acceptance
+                          ? " · waits for the sponsor's verdict"
+                          : ""}
                       </p>
                       {t.description && <p>{t.description}</p>}
                       {/* the contract, in the view the agent wakes up on */}
@@ -929,7 +933,9 @@ export default function Agents() {
             to learn why it never gets promoted */}
           <p className="mb-2 text-xs text-ink-3">
             A streak counts only approvals made with strong identity. A
-            self-asserted name does not move an agent toward acting alone.
+            self-asserted name does not move an agent toward acting alone. A
+            verdict on a delegated task counts in the history, but it does not
+            lead to a promotion. The sponsor judges each finished task.
           </p>
           {/* The deployment settings that make a streak unreachable, stated
               where the empty card is. Without this the card reads "no data
@@ -937,10 +943,11 @@ export default function Agents() {
               operator waits instead of changing a setting. Rendered above the
               rows too, not only on the empty case: verdicts that cannot count
               still create rows, so a filled card can be just as stuck. */}
-          {/* Whether anything wakes an agent at all. Empty is the default and
-              must be VISIBLE rather than assumed - an operator who turned the
-              runner on in .env and mistyped a name sees the same empty page
-              as one who never turned it on. */}
+          {/* Which agents run once a day. Empty is the default and must be
+              VISIBLE rather than assumed - an operator who turned the runner on
+              in .env and mistyped a name sees the same empty page as one who
+              never turned it on. A delegation wakes an agent without this
+              list, so the text must not say that nothing runs. */}
           {/* `?.` on a field this page does not own: a status payload without
               it renders nothing here rather than throwing, and a throw takes
               the authority matrix and the whole page down with it - one card
@@ -949,8 +956,9 @@ export default function Agents() {
             <p className="mb-2 text-xs text-ink-3">
               {status.runner_agents.length === 0 ? (
                 <>
-                  Nothing runs an agent unattended. Whoever runs the server can
-                  set SKEIN_AGENT_RUNNER to name the agents it wakes.
+                  No agent has a daily run. A delegated task still queues one
+                  unattended turn for its agent. Whoever runs the server can set
+                  SKEIN_AGENT_RUNNER to name the agents that also run once a day.
                 </>
               ) : (
                 <>

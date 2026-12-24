@@ -1110,6 +1110,44 @@ def test_real_turn_uses_workspace_tools_and_forces_requester_attributed_review(c
     assert "Proposal queued for human review" in reply
 
 
+def test_a_room_poll_reads_only_the_newest_run_of_each_agent(client, monkeypatch):
+    """after=0 is the 2-second poll of an open room (components/shared-chat.tsx),
+    which shows one run for each agent. The older runs stay behind after=N."""
+    from app.services import chat_threads, shared_chat_agents
+
+    first, second = sorted(personas.bench_slugs())[:2]
+    room, mira = create_room(client)
+    for agent in (first, second):
+        add_agent(client, room["id"], mira, agent)
+    for n, agent in enumerate((first, second, first, first)):
+        post_message(
+            client, room["id"], mira, f"@{agent} look {n}", f"look-{n}", invoke_agent=agent
+        )
+        wait_for_terminal_run(room["id"])
+    # the last run still changes after its status is final
+    assert shared_chat_agents.wait_for_idle()
+    oldest = db.query_row("SELECT MIN(trigger_message_id) AS id FROM chat_agent_runs")["id"]
+    every = chat_threads.list_shared_agent_runs(room["id"], "mira", after=oldest - 1)
+    assert [run["agent"] for run in every] == [first, second, first, first]
+
+    returned = []
+    real = db.query
+
+    def query(sql, params=()):
+        rows = real(sql, params)
+        # the columns of this route: the drain worker still reads the table
+        if "batch_id, trigger_message_id" in sql:
+            returned.append(len(rows))
+        return rows
+
+    monkeypatch.setattr(db, "query", query)
+    polled = client.get(f"/api/shared-chats/{room['id']}/agent-runs?after=0", headers=mira)
+    assert polled.status_code == 200
+    # what the page kept of the full list: the last run of each agent
+    assert polled.json() == [every[1], every[3]]
+    assert returned == [2]
+
+
 def test_partial_reply_is_visible_while_the_agent_streams(client, monkeypatch):
     """A room polls agent-runs every 2s; the reply streamed so far rides the
     running row so the wait is not a blank "is responding…" for a minute."""
@@ -1300,44 +1338,6 @@ def test_same_second_calls_run_in_trigger_message_order(client, monkeypatch):
         time.sleep(0.02)
     assert "first ordered call" in prompts[0]
     assert "second ordered call" in prompts[1]
-
-
-def test_run_projection_keeps_the_newest_status_rows(client):
-    agent = sorted(personas.bench_slugs())[0]
-    room, mira = create_room(client)
-    add_agent(client, room["id"], mira, agent)
-    now = db.now()
-    with db.transaction():
-        for index in range(1_001):
-            message_id = db.execute(
-                "INSERT INTO chat_messages"
-                " (thread_id, role, content, created_at, author_kind, author, client_key, turn_id)"
-                " VALUES (?, 'user', 'call', ?, 'human', 'mira', ?, ?) RETURNING id",
-                (room["id"], now, f"run-key-{index}", f"turn-{index}"),
-            )
-            db.execute(
-                "INSERT INTO chat_agent_runs"
-                " (turn_id, batch_id, thread_id, trigger_message_id, agent, requested_by,"
-                " requester_subject, status, requested_at, finished_at)"
-                " VALUES (?, ?, ?, ?, ?, 'mira', '{}', 'completed', ?, ?)",
-                (
-                    f"turn-{index}",
-                    f"turn-{index}",
-                    room["id"],
-                    message_id,
-                    agent,
-                    now,
-                    now,
-                ),
-            )
-
-    rows = client.get(
-        f"/api/shared-chats/{room['id']}/agent-runs",
-        headers=mira,
-    ).json()
-    assert len(rows) == 1_000
-    assert rows[-1]["turn_id"] == "turn-1000"
-    assert all(row["turn_id"] != "turn-0" for row in rows)
 
 
 def test_one_message_runs_four_invited_agents_and_retry_stays_idempotent(client):

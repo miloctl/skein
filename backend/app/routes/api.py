@@ -4594,6 +4594,32 @@ class CaptureIn(BaseModel):
     capture_key: str = Field("", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
 
 
+def _capture_tier(body: CaptureIn, user: str, request: Request, assigned_to: str) -> str:
+    """A question to a teammate cannot be private (scope.assert_readable_by),
+    and the CLI outbox drops a refused capture for good. So with no tier sent,
+    it goes to the roster."""
+    if not body.visibility and (assigned_to or user) != user:
+        return scope.WORKSPACE
+    return body.visibility or _personal_default(request)
+
+
+@router.post("/capture/preview")
+def post_capture_preview(body: CaptureIn, user: CurrentUser, viewer: ViewerDep, request: Request):
+    """What POST /capture would do with this body. It stores and logs nothing.
+
+    The palette asks while the person types, because the date needs the team
+    clock and the assignee needs the roster."""
+    ratelimit.check("capture_preview", user)
+    with db.read_transaction():
+        _kind, _entity, payload = capture.plan(body.text, actor=user)
+        tier = _capture_tier(body, user, request, str(payload.get("assigned_to") or ""))
+        refusal = capture.refusal(
+            payload, viewer, actor=user, visibility=tier, crew_id=body.crew_id
+        )
+    # None: this kind takes no date. "": it takes one, and the line names none.
+    return {"due_date": payload.get("due_date"), "refusal": refusal}
+
+
 @router.post("/capture")
 def post_capture(
     body: CaptureIn,
@@ -4612,11 +4638,7 @@ def post_capture(
             return {"kind": "duplicate", "capture_key": body.capture_key}
         if not capture.is_private_feedback(body.text):
             _kind, entity, payload = capture.plan(body.text, actor=user)
-            # A question to a teammate cannot be private
-            # (scope.assert_readable_by), and the CLI outbox drops a refused
-            # capture for good. So with no tier sent, it goes to the roster.
-            if not body.visibility and str(payload.get("assigned_to") or user) != user:
-                visibility = scope.WORKSPACE
+            visibility = _capture_tier(body, user, request, str(payload.get("assigned_to") or ""))
             payload.update({"visibility": visibility, "crew_id": body.crew_id})
             attributes = policy_context.for_change(entity, 0, payload, actor=user)
             enforce_decision(

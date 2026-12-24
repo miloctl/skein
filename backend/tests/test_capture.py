@@ -254,3 +254,151 @@ def test_a_question_typed_to_the_mock_agent_is_asked_by_the_person(client, fresh
     assert json.loads(row["payload"])["asked_by"] == "tester"
     assert row["proposed_by"] == "agent"
     assert threads["gate"] != threads["loop"]
+
+
+def _friday(day):
+    """The Friday on or after this team day."""
+    from datetime import timedelta
+
+    return (day + timedelta(days=(4 - day.weekday()) % 7)).isoformat()
+
+
+@pytest.mark.parametrize("offset", range(7))
+def test_a_weekday_is_the_next_such_day_and_today_counts(monkeypatch, offset):
+    from datetime import date, timedelta
+
+    from app import db
+    from app.services import capture
+
+    today = date(2026, 12, 21) + timedelta(days=offset)  # from a Monday to a Sunday
+    monkeypatch.setattr(db, "today", lambda: today)
+    due, rest = capture.split_by_date("demo to client by Friday")
+    assert rest == "demo to client"
+    assert date.fromisoformat(due).weekday() == 4
+    assert 0 <= (date.fromisoformat(due) - today).days < 7
+
+
+@pytest.mark.parametrize("line", ["todo: {}", "promised: {}", "awaiting: legal - {}"])
+@pytest.mark.parametrize("tail", ["by Friday", "by friday.", "by FRIDAY!", "by {iso}", "by {iso}."])
+def test_the_date_at_the_end_of_a_line_is_its_due_date(client, fresh_db, pinned_clock, line, tail):
+    """Capture, its receipt, its preview and the pasted notes name one date,
+    and the title does not repeat it."""
+    import json
+
+    from app import db
+
+    friday = _friday(db.today())
+    text = line.format("the signed contract " + tail.format(iso=friday))
+    assert client.post("/api/capture/preview", json={"text": text}).json()["due_date"] == friday
+    assert fresh_db.query_one("SELECT 1 FROM activity") is None  # a preview leaves no trace
+    made = client.post("/api/capture", json={"text": text}).json()
+    assert made["due_date"] == friday
+    table, title = ("tasks", "title") if made["kind"] == "task" else ("promises", "promise")
+    row = fresh_db.query_one(
+        f"SELECT {title} AS said, due_date FROM {table} WHERE id = ?",  # noqa: S608 - test table names
+        (made["id"],),
+    )
+    assert row == {"said": "the signed contract", "due_date": friday}
+
+    client.post("/api/ingest", json={"text": text})
+    proposed = json.loads(fresh_db.query_row("SELECT payload FROM pending_changes")["payload"])
+    assert (proposed[title], proposed["due_date"]) == ("the signed contract", friday)
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        "send the deck by next Friday",
+        "send the deck by Friday noon",
+        "send the deck by Fridays",
+        "send the deck Friday",
+        "send the deck by 12/25",
+        "walk by the river",
+    ],
+)
+def test_words_that_are_not_clearly_a_date_stay_in_the_title(client, words):
+    text = f"todo: {words}"
+    assert client.post("/api/capture/preview", json={"text": text}).json()["due_date"] == ""
+    made = client.post("/api/capture", json={"text": text}).json()
+    assert (made["title"], made["due_date"]) == (words, "")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"text": "q: mira - where do the traces land?", "visibility": "private"},
+        {"text": "q: mira - where do the traces land?", "visibility": "crew"},
+        {"text": "todo: the deck by 2026-02-30", "visibility": "private"},
+    ],
+)
+def test_the_preview_refuses_what_the_capture_refuses(client, fresh_db, body):
+    from conftest import _strong
+
+    from app.services import crews, users
+
+    for name in ("tester", "mira"):
+        users.ensure_user(name)
+    if body["visibility"] == "crew":  # mira is not in it
+        body = {**body, "crew_id": crews.create_crew("ops", actor="tester")["id"]}
+    headers = _strong(client)
+    shown = client.post("/api/capture/preview", json=body, headers=headers).json()["refusal"]
+    filed = client.post("/api/capture", json=body, headers=headers)
+    assert filed.status_code == 400
+    assert shown and filed.json()["detail"] == shown
+
+
+def test_a_question_to_a_teammate_previews_the_audience_the_server_picks(client):
+    from conftest import _strong
+
+    from app.services import users
+
+    users.ensure_user("mira")
+    headers, text = _strong(client), "q: mira - where do the traces land?"
+    shown = client.post("/api/capture/preview", json={"text": text}, headers=headers).json()
+    assert shown == {"due_date": None, "refusal": ""}
+    made = client.post("/api/capture", json={"text": text}, headers=headers).json()
+    assert made["visibility"] == "workspace"
+    assert "due_date" not in made
+
+
+def test_a_preview_names_no_member_of_a_crew_to_an_outsider(client, fresh_db):
+    """Who is in a crew is shared inside it. The capture refuses the writer
+    first, and the preview must too: "that assignee is not in the crew" for one
+    name and nothing for the next reads off the list."""
+    from app.services import crews, users
+    from app.services.api_keys import create_key
+
+    for name in ("ava", "mira", "bo", "eve"):
+        users.ensure_user(name)
+    crew = crews.create_crew("Ops", actor="mira")["id"]
+    crews.add_member(crew, "ava", actor="mira")
+    outsider = {"Authorization": f"Bearer {create_key('eve', 'k')['key']}"}
+
+    def ask(route, name, headers):
+        body = {"text": f"q: {name} - is it ready?", "visibility": "crew", "crew_id": crew}
+        reply = client.post(route, json=body, headers=headers)
+        return reply.status_code, reply.json()
+
+    # a typed name is no proof, also the name of a member
+    for headers in (outsider, {"X-User": "ava"}):
+        member, stranger = (ask("/api/capture/preview", n, headers) for n in ("mira", "bo"))
+        assert member == stranger
+        assert member[1]["refusal"].startswith(f"no crew #{crew} for")
+    crews.remove_member(crew, "ava", actor="mira")
+    left = {"Authorization": f"Bearer {create_key('ava', 'k')['key']}"}
+    shown = ask("/api/capture/preview", "mira", left)[1]["refusal"]
+    assert ask("/api/capture", "mira", left) == (404, {"detail": shown})
+
+
+def test_a_preview_is_a_read_for_the_roster_and_for_the_usage_count(client, fresh_db, monkeypatch):
+    """The palette asks at each pause in the typing. Counted, one long line is
+    many actions, and a half-typed name becomes a person."""
+    from app.routes import deps
+
+    counted = []
+    monkeypatch.setattr(deps, "record_use", lambda *_a, counts=True: counted.append(counts))
+    headers = {"X-User": "newcomer"}
+    assert client.post("/api/capture/preview", json={"text": "todo: x"}, headers=headers).is_success
+    assert fresh_db.query_one("SELECT 1 FROM users WHERE name = 'newcomer'") is None
+    assert client.post("/api/capture", json={"text": "todo: x"}, headers=headers).is_success
+    assert counted == [False, True]

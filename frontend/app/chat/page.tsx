@@ -15,6 +15,7 @@ import {
   subscribeChatLayout,
   toggleSidebar,
 } from "@/lib/chat-layout";
+import { announceSharedChatActivity } from "@/lib/shared-chats";
 
 const LAST_KEY = "skein-last-chat";
 
@@ -166,6 +167,7 @@ export default function ChatPage() {
     } catch {}
     setSharedTitle("Private shared chat");
     setMissing("access");
+    announceSharedChatActivity();
   }, []);
   const closeChats = useCallback(() => {
     setMobileChats(false);

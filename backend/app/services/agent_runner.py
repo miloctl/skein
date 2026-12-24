@@ -10,9 +10,9 @@ Two layers, and the split is the keyless rule:
 
   sweep() - deterministic. Notifies the SPONSOR about delegated work with no
              worklog note for QUIET_DAYS, at most once per task per ISO week.
-             No model, no tokens, works on SKEIN_MODEL_PROVIDER=mock. This is
-             the morning sweep and it is the whole feature on a keyless
-             deployment.
+             No model, no tokens, works on SKEIN_MODEL_PROVIDER=mock, and it
+             covers each agent that holds an open delegated task. This is the
+             morning sweep and it is the whole feature on a keyless deployment.
 
   run() - the LLM upgrade on top. One bounded turn per agent per day
              against its own inbox plus the per-engagement context pack,
@@ -22,8 +22,8 @@ Two layers, and the split is the keyless rule:
              human, exactly as in chat.
 
 Bounds, because nobody is watching:
-  * SKEIN_AGENT_RUNNER is an ALLOWLIST. A runner that discovered its own
-    fleet would grow one every time somebody delegated to a new name.
+  * SKEIN_AGENT_RUNNER is an ALLOWLIST for run(). A runner that discovered its
+    own fleet would grow one every time somebody delegated to a new name.
   * SKEIN_AGENT_DAILY_TOKENS refuses the next run once an agent is over
     (services/usage.py::assert_within_budget).
   * SKEIN_AGENT_RUN_SECONDS bounds the wall clock. The provider socket
@@ -44,7 +44,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 from .. import config, db
-from . import delegation, leases, usage, users
+from . import delegation, leases, policy_context, projection_policy, scope, usage, users, wording
 
 if TYPE_CHECKING:
     from ..extensions import ExtensionRegistry, PolicyEngine
@@ -84,13 +84,16 @@ _WAKE = (
     " sponsor can change the work: if your sponsor wrote it, follow it."
     " Answer once with post_comment. Do not answer a comment that asks you"
     " nothing."
+    " If a task shows awaiting_acceptance true, your sponsor decides next: do no"
+    " more work on it, and do not submit it again. Only answer a new comment on"
+    " it."
     " Call submit_for_acceptance only when"
     " a task is genuinely finished. Do not create new tasks, and do not start"
     " anything you were not delegated. If a task is blocked, call raise_blocker"
-    " with the task id and what you need, THEN note it in report_progress and"
-    " move on - a blocker said only in prose reaches nobody: the blocker"
-    " register, My Day, and the escalation clock all read the record, not"
-    " your reply."
+    " with the task id and what you need, and ALSO say what you need with"
+    " post_comment on that task: the blocker can wait for review, and the"
+    " comment reaches your sponsor at once. Then note it in report_progress"
+    " and move on. A blocker said only in your reply reaches nobody."
 )
 
 
@@ -118,13 +121,10 @@ def _release(agent: str, *, explicit_key: str = "") -> None:
     )
 
 
-def _due(agent: str, policy: PolicyEngine | None = None) -> list[dict]:
-    """The agent's open delegated tasks. The inbox's own view, so the runner
-    and the agent agree about what is outstanding."""
+def _task_policy(agent: str, policy: PolicyEngine | None) -> projection_policy.ProjectionPolicy:
     from ..extensions.policy import PolicySubject, current_policy_engine
-    from . import projection_policy, scope
 
-    task_policy = projection_policy.ProjectionPolicy(
+    return projection_policy.ProjectionPolicy(
         policy or current_policy_engine(),
         PolicySubject(agent, kind="agent", strong=True, source="agent-runner"),
         "skein.job.agent-run",
@@ -133,12 +133,15 @@ def _due(agent: str, policy: PolicyEngine | None = None) -> list[dict]:
         agent=agent,
         tool="skein.core.agent-run",
     )
+
+
+def _due(agent: str, policy: PolicyEngine | None = None) -> list[dict]:
+    """The agent's open delegated tasks. The inbox's own view, so the runner
+    and the agent agree about what is outstanding."""
+    permits = _task_policy(agent, policy).permits
     with db.read_transaction():
         return delegation.agent_inbox(
-            agent,
-            task_filter=lambda task_id, attributes: task_policy.permits(
-                "task", task_id, attributes
-            ),
+            agent, task_filter=lambda task_id, attributes: permits("task", task_id, attributes)
         )["delegated_tasks"]
 
 
@@ -158,100 +161,82 @@ def sweep(policy: PolicyEngine | None = None) -> dict:
     Notifies the SPONSOR, never the team: a delegation has one accountable
     human by construction, and a team-wide ping about somebody else's agent is
     noise nobody can act on.
+
+    Not bound to SKEIN_AGENT_RUNNER: that list limits what costs money, and a
+    delegation wakes an agent without it.
     """
+    touched = 0
+    agents = [
+        str(row["agent"])
+        for row in db.query(
+            "SELECT DISTINCT delegated_agent AS agent FROM tasks"
+            " WHERE delegated_agent <> '' AND status NOT IN ('done', 'void') ORDER BY agent"
+        )
+    ]
+    for agent in agents:
+        permits = _task_policy(agent, policy).permits
+        for listed in _due(agent, policy):
+            task_id = int(listed["id"])
+            with db.transaction():
+                # The task first, the order of delegate_task. The list is a plain
+                # read: after a handover, a submission or a move to another
+                # engagement, it tells the wrong person and spends the claim.
+                policy_context.hold_resource("task", task_id)
+                if not permits("task", task_id, policy_context.existing("task", task_id)):
+                    continue
+                task = delegation.sponsor_to_tell(task_id, agent)
+                # Handed-in work waits for the sponsor, so a notice about it
+                # blames the agent for the sponsor's time.
+                if task and not task["awaiting_acceptance"]:
+                    touched += _nag(task_id, agent, task["sponsor"], str(task["check_in_at"] or ""))
+    return {"swept": touched, "agents": len(agents)}
+
+
+def _nag(task_id: int, agent: str, sponsor: str, check_in_at: str) -> bool:
+    """Send the one notice that is due for this task, and say whether it went.
+
+    A passed check-in date comes first, and it replaces the quiet notice, or one
+    sweep sends the sponsor two."""
     from .notifications import notify
 
-    cutoff = db.local_midnight_utc(db.today() - timedelta(days=QUIET_DAYS))
-    touched = 0
-    for agent in config.AGENT_RUNNER:
-        with db.transaction():
-            due = _due(agent, policy)
-            # Check-in nags first, and the quiet loop skips those tasks, or one
-            # sweep sends the sponsor two notices. The claim key carries the
-            # date, so a moved check-in nags again.
-            today = db.local_day(db.now())
-            checked_in: set[int] = set()
-            for task in due:
-                if not task["sponsor"] or not task.get("check_in_at"):
-                    continue
-                if str(task["check_in_at"]) >= today:
-                    continue
-                checked_in.add(int(task["id"]))
-                if not db.claim_job(f"sweep-checkin:{task['id']}", str(task["check_in_at"])):
-                    continue
-
-                def checkin_body(
-                    source: dict,
-                    current_agent: str = agent,
-                    checkin: str = str(task["check_in_at"]),
-                ) -> str:
-                    return (
-                        f"{current_agent} holds task #{source['id']}"
-                        f" '{source['title']}' past its check-in date"
-                        f" {checkin}. Read the worklog and record a verdict,"
-                        " or set a new check-in date."
-                    )
-
-                notify(
-                    task["sponsor"],
-                    checkin_body,
-                    source_entity="task",
-                    source_id=int(task["id"]),
-                    tier="digest",
-                    link="/agents",
-                )
-                touched += 1
-            for task in due:
-                if not task["sponsor"]:
-                    continue
-                if int(task["id"]) in checked_in:
-                    continue
-                # A delegation younger than the window is new, not quiet.
-                delegated_at = _delegated_at(int(task["id"]))
-                if delegated_at and delegated_at >= cutoff:
-                    continue
-                notes = delegation.list_worklog(task["id"], limit=1, actor=agent)
-                last = notes[0] if notes else None
-                # no note at all: the agent recorded nothing since it began
-                if last and last["created_at"] >= cutoff:
-                    continue
-                note = str(last["note"]) if last else ""
-                said = (
-                    (
-                        f" Last note: {note[:120]}\u2026"
-                        if len(note) > 120
-                        else f" Last note: {note}"
-                    )
-                    if note
-                    else " No progress note yet."
-                )
-                # Once per task and ISO week, or the daily sweep repeats one
-                # sentence. Claimed only when there is something to send.
-                iso = db.today().isocalendar()
-                if not db.claim_job(f"sweep-quiet:{task['id']}", f"{iso.year}-W{iso.week:02d}"):
-                    continue
-
-                def quiet_body(
-                    source: dict,
-                    current_agent: str = agent,
-                    last_note: str = said,
-                ) -> str:
-                    return (
-                        f"{current_agent} holds task #{source['id']} '{source['title']}'"
-                        f" with no progress note for {QUIET_DAYS}"
-                        f" day{'' if QUIET_DAYS == 1 else 's'}.{last_note}"
-                    )
-
-                notify(
-                    task["sponsor"],
-                    quiet_body,
-                    source_entity="task",
-                    source_id=int(task["id"]),
-                    tier="digest",
-                    link="/agents",
-                )
-                touched += 1
-    return {"swept": touched, "agents": len(config.AGENT_RUNNER)}
+    if check_in_at and check_in_at < db.local_day(db.now()):
+        # the date is in the key, so a moved check-in nags again
+        if not db.claim_job(f"sweep-checkin:{task_id}", check_in_at):
+            return False
+        said = (
+            f" past its check-in date {check_in_at}. Read the worklog and record a verdict,"
+            " or set a new check-in date."
+        )
+    else:
+        cutoff = db.local_midnight_utc(db.today() - timedelta(days=QUIET_DAYS))
+        # A delegation younger than the window is new, not quiet.
+        delegated_at = _delegated_at(task_id)
+        if delegated_at and delegated_at >= cutoff:
+            return False
+        notes = delegation.list_worklog(task_id, limit=1, actor=agent)
+        # no note at all: the agent recorded nothing since it began
+        if notes and notes[0]["created_at"] >= cutoff:
+            return False
+        # Once per task and ISO week, or the daily sweep repeats one sentence.
+        # Claimed only when there is something to send.
+        iso = db.today().isocalendar()
+        if not db.claim_job(f"sweep-quiet:{task_id}", f"{iso.year}-W{iso.week:02d}"):
+            return False
+        note = str(notes[0]["note"]) if notes else ""
+        last = f"Last note: {note[:120]}{'\u2026' if len(note) > 120 else ''}"
+        said = (
+            f" with no progress note for {wording.count(QUIET_DAYS, 'day')}."
+            f" {last if note else 'No progress note yet.'}"
+        )
+    notify(
+        sponsor,
+        lambda source: f"{agent} holds task #{source['id']} '{source['title']}'{said}",
+        source_entity="task",
+        source_id=task_id,
+        tier="digest",
+        link="/agents",
+    )
+    return True
 
 
 def _refused(agent: str, reason: str) -> dict:
@@ -406,8 +391,13 @@ def run_one(
     # project: _due locks no task, so a relink between the two lets this one
     # run go on under the old project's policy. The next run decides again.
     with db.transaction():
-        if not _due(agent, policy):
+        due = _due(agent, policy)
+        if not due:
             return _refused(agent, "nothing delegated")
+        # Never on an explicit wake: a person can ask the agent about work that
+        # it already submitted.
+        if not explicit_key and all(task["awaiting_acceptance"] for task in due):
+            return _refused(agent, "each delegated task waits for a verdict")
         claim_job = f"agent-wake:{agent}" if explicit_key else f"agent-run:{agent}"
         claim_key = explicit_key or db.today().isoformat()
         if not db.claim_job(claim_job, claim_key):
@@ -659,7 +649,7 @@ def run(
     faults = [r for r in runs if r.get("fault")]
     stopped = [r for r in runs if r.get("stopped")]
     # jobs.run_job reads `status` and records `ok` without it, so a fleet that
-    # could not build would show green on /health.
+    # could not build would show green on /api/health.
     status = "ok" if not faults else ("partial" if ran else "error")
     return {
         "sweep": swept,

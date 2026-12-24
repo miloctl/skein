@@ -6,7 +6,12 @@ from typing import Any
 from strands import tool
 
 from .. import db
-from ..agents.identity import agent_identity, requester_identity, workspace_only_tools
+from ..agents.identity import (
+    agent_identity,
+    force_review,
+    requester_identity,
+    workspace_only_tools,
+)
 from ..extensions.policy import (
     PolicyEffect,
     PolicyInput,
@@ -16,6 +21,7 @@ from ..extensions.policy import (
 )
 from ..services import (
     blockers,
+    comments,
     engagements,
     handoff,
     intake,
@@ -25,6 +31,7 @@ from ..services import (
     search,
 )
 from ._gate import gated_write
+from .portfolio import _delegation_reach
 
 
 @tool
@@ -36,7 +43,8 @@ def raise_blocker(
     task_id: int = 0,
     event_id: int = 0,
 ) -> str:
-    """File a blocker in the register so it gets tracked and escalated if it ages.
+    """File a blocker in the register so it gets tracked and escalated if it
+    ages. It can wait for review first. If the answer has a next_step, do it.
 
     Args:
         title: Short description of what's blocked.
@@ -54,12 +62,34 @@ def raise_blocker(
         "task_id": task_id,
         **({"event_id": event_id} if event_id else {}),
     }
-    return gated_write(
+    answer = gated_write(
         "blocker",
         "create",
         payload,
         lambda: blockers.raise_blocker(**payload, actor=agent_identity(), origin="agent"),
     )
+    return _point_to_the_thread(answer, task_id)
+
+
+def _point_to_the_thread(answer: str, task_id: int) -> str:
+    """Queued or refused, a blocker reaches no sponsor, and a comment on the
+    delegate's own task does. The step says that the task exists, so a person
+    who drives the agent must be able to read it (_delegation_reach)."""
+    out = json.loads(answer)
+    if (
+        out.get("status") == "open"
+        or comments.open_delegate(task_id) != agent_identity()
+        # post_comment refuses a consulted agent
+        or force_review()
+        or _delegation_reach(task_id)
+    ):
+        return answer
+    out["next_step"] = (
+        "Your sponsor does not see this blocker yet. If no comment of yours on"
+        f" task #{task_id} says what you need, write it with post_comment. The comment"
+        " reaches your sponsor at once."
+    )
+    return json.dumps(out)
 
 
 @tool

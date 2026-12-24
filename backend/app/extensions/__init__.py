@@ -25,7 +25,7 @@ from .contracts import (
     WorkflowActionContribution,
 )
 from .data import ExtensionStore
-from .fastapi import ExtensionRouteServices, ExtensionRouteServicesDep, registry_for
+from .fastapi import ExtensionRouteServices, ExtensionRouteServicesDep, registry_for, run_job
 from .policy import (
     PolicyDecision,
     PolicyEffect,
@@ -75,4 +75,5 @@ __all__ = [
     "assert_import_boundary",
     "execute_tool",
     "registry_for",
+    "run_job",
 ]

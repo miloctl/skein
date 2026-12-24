@@ -533,7 +533,13 @@ def cmd_capture(args):
         _queue("/api/capture", body, connection=connection)
         print("saved locally - it files on your next command that reaches the server")
         return
-    print(f"captured as {got['kind']} #{got['id']}")
+    said = f"captured as {got['kind']} #{got['id']}"
+    if "due_date" in got:  # absent for a kind that takes no date
+        said += f" · due {got['due_date']}" if got["due_date"] else " · no due date"
+    audience = {"private": "only you", "workspace": "everyone on the roster"}
+    if got.get("visibility") in audience:  # absent from an older server
+        said += f" · visible to {audience[got['visibility']]}"
+    print(said)
 
 
 def cmd_standup(args):

@@ -6,6 +6,9 @@ import concurrent.futures
 import http.server
 import io
 import json
+import logging
+import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -145,6 +148,124 @@ def test_config_reports_a_down_identity_provider_rather_than_failing(client, mon
     body = client.get("/api/auth/config").json()
     assert body["mode"] == "oidc"
     assert "discovery failed" in body["error"]
+
+
+def _self_signed_server(tmp_path):
+    """A TLS server whose certificate no CA bundle on this machine contains."""
+    from datetime import UTC, datetime, timedelta
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "idp")])
+    now = datetime.now(UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    pem = tmp_path / "idp.pem"
+    pem.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        + certificate.public_bytes(serialization.Encoding.PEM)
+    )
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+    # a refused handshake is the point here, not a server fault to print
+    server.handle_error = lambda *_args: None
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(pem)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize("fault", ["certificate", "name", "no answer"])
+def test_config_names_the_kind_of_discovery_failure_and_the_log_the_reason(
+    client, monkeypatch, tmp_path, caplog, fault
+):
+    """The three causes need three different fixes. The page is open to a
+    caller with no identity, so the reason itself stays in the log."""
+    server = None
+    if fault == "certificate":
+        server = _self_signed_server(tmp_path)
+        issuer = f"https://127.0.0.1:{server.server_port}"
+        advice, reason = "SSL_CERT_FILE", "CERTIFICATE_VERIFY_FAILED"
+    elif fault == "name":
+
+        def unknown(*_args, **_kwargs):
+            raise socket.gaierror(socket.EAI_NONAME, "Name or service not known")
+
+        monkeypatch.setattr(socket, "getaddrinfo", unknown)
+        issuer = "https://idp.test"
+        advice, reason = "does not resolve", "Name or service not known"
+    else:
+        with socket.socket() as closed:
+            closed.bind(("127.0.0.1", 0))
+            issuer = f"https://127.0.0.1:{closed.getsockname()[1]}"
+        advice, reason = "NO_PROXY", "Connection refused"
+    _as_oidc(monkeypatch, issuer=issuer)
+    # the opener of the running server reads the proxy settings of this machine
+    monkeypatch.setattr(oidc, "_OPENER", oidc._DIRECT_OPENER)
+    try:
+        body = client.get("/api/auth/config").json()
+        # inside the cooldown: the same advice, and no second log line
+        assert client.get("/api/auth/config").json() == body
+    finally:
+        if server:
+            server.shutdown()
+            server.server_close()
+    assert body["error"].startswith("OIDC discovery failed: ")
+    assert advice in body["error"]
+    others = {"SSL_CERT_FILE", "does not resolve", "NO_PROXY"} - {advice}
+    assert not [other for other in others if other in body["error"]]
+    assert reason not in body["error"]
+    lines = [r.getMessage() for r in caplog.records if "OIDC discovery failed" in r.getMessage()]
+    assert len(lines) == 1
+    assert reason in lines[0]
+
+
+def test_a_bearer_request_logs_one_discovery_failure_one_time(monkeypatch, caplog):
+    """The key lookup records the failure of the metadata read a second time."""
+    import jwt
+
+    _as_oidc(monkeypatch)
+
+    def refused(_url, timeout=None):
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(oidc, "_open", refused)
+    token = jwt.encode({"sub": "s"}, "x" * 32, algorithm="HS256", headers={"kid": "k"})
+    with pytest.raises(oidc.OIDCUnavailable, match="gave no usable answer"):
+        oidc.validate(token)
+    assert caplog.text.count("OIDC discovery failed") == 1
+
+
+def test_a_proxy_password_reaches_neither_the_log_nor_the_page(client, monkeypatch, caplog):
+    """An unescaped password makes urllib read a part of it as the port, and
+    the exception quotes that part."""
+    _as_oidc(monkeypatch)
+    proxy = {"https": "http://user:p@ss:canary/x@proxy.test:3128"}
+    monkeypatch.setattr(
+        oidc,
+        "_OPENER",
+        urllib.request.build_opener(urllib.request.ProxyHandler(proxy), oidc._SameOriginRedirect()),
+    )
+    with caplog.at_level(logging.DEBUG):
+        body = client.get("/api/auth/config").json()
+    assert "OIDC discovery failed" in body["error"]
+    assert "OIDC discovery failed: InvalidURL" in caplog.text
+    assert "canary" not in body["error"] and "canary" not in caplog.text
 
 
 def test_discovery_closes_an_http_error(monkeypatch):

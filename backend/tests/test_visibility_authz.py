@@ -969,6 +969,12 @@ _UNFILTERED_READS = {
     ),
     # --- aggregates and counts: no row's own text leaves the function ---
     "delegation.py::mission_control": "COUNT per agent, plus a MAX(created_at)",
+    "agent_runner.py::sweep": "the names of the agents that hold open work, never a task's text",
+    "delegation.py::sponsor_to_tell": (
+        "keyed on the task and its delegated_agent. It answers with the task's"
+        " own sponsor, and only when scope.can_read says that the sponsor reads"
+        " the row. No title or description leaves it"
+    ),
     "onboarding.py::checklist": "COUNT per entity, to decide which step is done",
     "comments.py::list_comments": (
         "the delegation door only: tasks.delegated_agent for the one task the"
@@ -1033,6 +1039,9 @@ _UNFILTERED_READS = {
     ),
     # --- the row's OWN reader: this is the person or agent the row is for ---
     "review.py::_sponsor_of": "reads the one column that names who reviews it",
+    "review.py::pending_changes_summary": (
+        "joins the same one column, for the rows that _readable then filters"
+    ),
     "review.py::_send_back_target": (
         "reads the status and delegate of the task a judged proposal names, to"
         " decide a wake; the reviewer passed _assert_judgeable, and no text of"

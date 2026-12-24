@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { VisibilityPicker } from "@/components/visibility-picker";
+import { useCrewName, VisibilityPicker } from "@/components/visibility-picker";
 import {
   isTierChoice,
   ONLY_YOU,
@@ -75,6 +75,18 @@ function previewKind(text: string): string {
   return "note";
 }
 
+// The kinds whose text the server reads further: a due date, or a teammate's
+// name. No other draft leaves the browser before the person files it.
+const PREVIEWED = ["question", "task", "promise", "awaiting"];
+
+/** POST /api/capture/preview (routes/api.py). The date needs the team clock
+ *  and the name needs the roster, so the browser does not parse them again.
+ *  null: this kind takes no date. "": it takes one, and the draft names none. */
+type Preview = { due_date?: string | null; refusal?: string };
+
+const dueText = (due?: string | null) =>
+  due == null ? "" : due ? ` · due ${due}` : " · no due date";
+
 const CHIPS: { prefix: string; label: string }[] = [
   { prefix: "todo:", label: "task" },
   { prefix: "q:", label: "question" },
@@ -102,11 +114,42 @@ export function CapturePalette() {
   const strong = useStrongIdentity();
   // no private default or remembered "only you" for a weak identity
   // (lib/audience.ts::useStrongIdentity)
-  const [tier, setTier] = useRememberedAudience(
+  const [remembered, setRemembered] = useRememberedAudience(
     "capture",
     strong ? ONLY_YOU : ROSTER,
     (v) => isTierChoice(v) && (strong || (v as { visibility: string }).visibility !== "private"),
   );
+  const kind = text.trim() ? previewKind(text) : "";
+  // One press shares one question or request. It is not the remembered choice:
+  // that would start the next private note at the roster.
+  const [shared, setShared] = useState(false);
+  if (shared && !text) setShared(false);
+  const forOthers = kind === "question" || kind === "request";
+  const tier = forOthers && shared ? ROSTER : remembered;
+  const unseen = forOthers && tier.visibility === "private";
+  const crewName = useCrewName(tier.visibility === "crew" ? tier.crew_id : undefined);
+  const [previewed, setPreviewed] = useState<(Preview & { body: string }) | null>(null);
+  const body = JSON.stringify({ text, ...tier });
+  // An answer about an older draft says nothing about this one.
+  const read = previewed?.body === body ? previewed : null;
+  const ready = readyToCapture(text) && !read?.refusal;
+  const asks = open && !gated && PREVIEWED.includes(kind) && readyToCapture(text);
+  useEffect(() => {
+    if (!asks) return;
+    let live = true;
+    const timer = setTimeout(() => {
+      api<Preview>("/api/capture/preview", { method: "POST", body })
+        .then((answer) => {
+          if (live) setPreviewed({ ...answer, body });
+        })
+        // With no answer, the line names the kind and claims nothing more.
+        .catch(() => {});
+    }, 250);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [asks, body]);
   const [busy, setBusy] = useState(false);
   const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -245,13 +288,15 @@ export function CapturePalette() {
   };
 
   const submit = useCallback(async () => {
-    if (!readyToCapture(text) || busy) return;
+    if (!ready || busy) return;
     setBusy(true);
     try {
-      const r = await api<{ kind: string; id: number }>("/api/capture", {
-        method: "POST",
-        body: JSON.stringify({ text, ...tier }),
-      });
+      const r = await api<{
+        kind: string;
+        id: number;
+        due_date?: string;
+        visibility?: string;
+      }>("/api/capture", { method: "POST", body });
       notifyAttentionChange();
       receiptRef.current = {
         ...r,
@@ -259,15 +304,24 @@ export function CapturePalette() {
           ? {}
           : { firstWatchGeneration: firstWatchGenerationRef.current }),
       };
-      setResult(`Captured as ${r.kind} #${r.id}`);
+      const audience = {
+        private: "only you",
+        crew: crewName ? `${crewName} only` : "one crew only",
+        workspace: "everyone on the roster",
+      }[r.visibility ?? ""];
+      setResult(
+        `Captured as ${r.kind} #${r.id}${dueText(r.due_date)}` +
+          (audience ? ` · visible to ${audience}` : ""),
+      );
       generatedDraftRef.current = "";
           setGeneratedDraft("");
       setText("");
       // the tier is remembered (lib/audience.ts), not reset: the picker in
       // this dialog shows it each time the dialog opens, and a person who
       // shares every capture does not pick the roster each time
-      // long enough for the live region to announce before the dialog goes
-      closeTimer.current = setTimeout(() => setOpen(false), 1400);
+      // long enough to read the date and the audience, and for the live
+      // region to announce them, before the dialog goes
+      closeTimer.current = setTimeout(() => setOpen(false), 2500);
     } catch (err) {
       const recovery = isUnreachable(err)
         ? " Search for the record before you try again."
@@ -276,7 +330,7 @@ export function CapturePalette() {
     } finally {
       setBusy(false);
     }
-  }, [text, busy, tier]);
+  }, [ready, busy, body, crewName]);
 
   // An edit starts the next capture. A result left standing hides the
   // "will file as" preview under an old failure, and the success auto-close
@@ -297,7 +351,6 @@ export function CapturePalette() {
   // without this the Capture button opened a box over the gate that could
   // only ever answer 401
   if (!open || gated) return null;
-  const kind = text.trim() ? previewKind(text) : "";
   const hasRealDraft = Boolean(
     text.trim() && text !== generatedDraft,
   );
@@ -383,7 +436,7 @@ export function CapturePalette() {
           placeholder="todo: ship the API · why is staging down? · blocked on vendor…"
           className="w-full resize-none rounded-lg border border-line-strong bg-transparent p-2 text-sm outline-none focus:border-thread-solid"
         />
-        <div className="mt-2 flex items-center justify-between">
+        <div className="mt-2 flex items-center justify-between gap-2">
           <span
             role={result?.startsWith("⚠️") ? "alert" : "status"}
             aria-live="polite"
@@ -393,7 +446,13 @@ export function CapturePalette() {
               (kind
                 ? kind.startsWith("⚠")
                   ? kind
-                  : `will file as: ${kind}${kind === "private feedback" ? " (requires strong identity)" : ""}`
+                  : read?.refusal
+                    ? `⚠ will not file - ${read.refusal}`
+                    : `will file as: ${kind}${dueText(read?.due_date)}` +
+                      (unseen
+                        ? ` · only you can see it, so nobody else can ${kind === "question" ? "answer" : "triage"} it`
+                        : "") +
+                      (kind === "private feedback" ? " (requires strong identity)" : "")
                 : [
                     <span
                       key="kbd"
@@ -411,12 +470,26 @@ export function CapturePalette() {
           </span>
           <button
             onClick={submit}
-            disabled={busy || !readyToCapture(text)}
+            disabled={busy || !ready}
             className="rounded-lg bg-thread-solid px-3 py-1.5 text-sm font-medium text-white hover:opacity-90 disabled:opacity-40"
           >
             Capture
           </button>
         </div>
+        {unseen && (
+          <button
+            type="button"
+            onClick={() => {
+              startEdit();
+              setShared(true);
+              // this button goes with the audience it changes
+              inputRef.current?.focus();
+            }}
+            className="mt-1 min-h-6 text-xs font-medium text-thread underline"
+          >
+            Make it visible to everyone on the roster
+          </button>
+        )}
         <div className="mt-2">
           {/* An `fb:` capture short-circuits in services/capture.py BEFORE the
               tier is read, into the private schema - one no other code
@@ -433,7 +506,10 @@ export function CapturePalette() {
           ) : (
             <VisibilityPicker
           value={tier}
-          onChange={setTier}
+          onChange={(next) => {
+            setShared(false);
+            setRemembered(next);
+          }}
           label="capture"
           allowPrivate={strong}
         />

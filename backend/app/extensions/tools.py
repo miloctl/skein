@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from inspect import isawaitable
 from typing import Any
@@ -61,6 +62,16 @@ async def _await_handler_result(result: Awaitable[Any]) -> Any:
     return await result
 
 
+async def _finish_off_loop(
+    contribution: ToolContribution, context: ToolCallContext, execution: ToolExecution
+) -> ToolExecution:
+    from .. import db
+
+    # Not to_thread(): a stop takes a row that waits for a free worker out of
+    # the queue, and a tool that ran then has no ledger row.
+    return await db._transaction_io(copy_context(), _finish, contribution, context, execution)
+
+
 async def execute_tool(
     contribution: ToolContribution,
     arguments: dict[str, Any],
@@ -72,20 +83,37 @@ async def execute_tool(
     _owner_dispatch: bool = False,
 ) -> ToolExecution:
     """Validate, authorize, execute, and validate one contributed tool."""
+    from ..public._owner_work import log_private_fault, run_bounded_work_handler
+
     if contribution.allowed_agents and context.agent not in contribution.allowed_agents:
-        return _finish(contribution, context, _refused(contribution, "deny", "agent_not_allowed"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "agent_not_allowed")
+        )
     missing = sorted(set(contribution.required_capabilities) - set(context.subject.capabilities))
     if missing:
-        return _finish(contribution, context, _refused(contribution, "deny", "capability_required"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "capability_required")
+        )
     try:
         validated = contribution.input_schema.model_validate(arguments)
     except ValidationError:
-        return _finish(contribution, context, _refused(contribution, "deny", "invalid_input"))
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "invalid_input")
+        )
 
     try:
-        resource = contribution.resource(validated) if contribution.resource else context.resource
-    except (TypeError, ValueError):
-        return _finish(contribution, context, _refused(contribution, "deny", "invalid_resource"))
+        # Off the event loop, as each call below: the package's code can ask the
+        # database for the project of its record.
+        resource = (
+            await asyncio.to_thread(contribution.resource, validated)
+            if contribution.resource
+            else context.resource
+        )
+    except (TypeError, ValueError) as exc:
+        log_private_fault("tool", contribution.name, exc)
+        return await _finish_off_loop(
+            contribution, context, _refused(contribution, "deny", "invalid_resource")
+        )
 
     policy_input = PolicyInput(
         subject=context.subject,
@@ -97,7 +125,11 @@ async def execute_tool(
         tool_effect=contribution.effect,
         tool_risk=contribution.risk,
     )
-    decision = _approved_decision or policy.decide(policy_input)
+    # The event loop carries every open chat stream, so each database call here
+    # runs on a worker thread.
+    decision = _approved_decision
+    if decision is None:
+        decision = await asyncio.to_thread(policy.decide, policy_input)
     fingerprint = approval_fingerprint(
         policy_input,
         decision,
@@ -116,13 +148,13 @@ async def execute_tool(
         "approver_capabilities": list(decision.approver_capabilities),
     }
     if _approved_decision is not None and _approved_fingerprint != fingerprint:
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status="refused", error_code="approval_stale", **common),
         )
     if decision.effect == PolicyEffect.DENY:
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status="refused", error_code="policy_denied", **common),
@@ -138,55 +170,61 @@ async def execute_tool(
             resource,
             fingerprint,
         )
-        preview = (
-            dict(contribution.review_preview(validated))
-            if contribution.review_preview is not None
-            else {}
-        )
-        proposal = review.propose_extension_invocation(
-            "tool",
-            {
-                "tool": contribution.name,
-                "version": contribution.version,
-                "resource_type": resource.type,
-                "resource_id": resource.id,
-                "agent": context.agent,
-                "preview": preview,
-            },
-            invocation,
-            summary=f"Run governed tool {contribution.name}",
-            actor=context.agent or context.subject.name,
-            requested_by=context.subject.name,
-            policy_obligations=decision.obligations,
-            approver_groups=decision.approver_groups,
-            approver_capabilities=decision.approver_capabilities,
-            review_visibility=(
-                visibility_scope.PRIVATE
-                if review.requester_judges(
-                    context.subject.name
-                    if context.subject.kind == "human" and context.subject.strong
-                    else "",
-                    decision.approver_groups,
-                    decision.approver_capabilities,
-                )
-                else resource.classification
-                if resource.classification in visibility_scope.TIERS
-                else visibility_scope.WORKSPACE
-            ),
-            review_crew_id=int(resource.attributes.get("crew_id") or 0),
-            review_owner=context.subject.name,
-            policy_input=policy_input,
-        )
-        return _finish(
-            contribution,
-            context,
-            ToolExecution(
-                status="review_required",
-                error_code="review_required",
-                review_id=int(proposal["id"]),
-                **common,
-            ),
-        )
+
+        def file_proposal() -> ToolExecution:
+            preview = (
+                dict(contribution.review_preview(validated))
+                if contribution.review_preview is not None
+                else {}
+            )
+            proposal = review.propose_extension_invocation(
+                "tool",
+                {
+                    "tool": contribution.name,
+                    "version": contribution.version,
+                    "resource_type": resource.type,
+                    "resource_id": resource.id,
+                    "agent": context.agent,
+                    "preview": preview,
+                },
+                invocation,
+                summary=f"Run governed tool {contribution.name}",
+                actor=context.agent or context.subject.name,
+                requested_by=context.subject.name,
+                policy_obligations=decision.obligations,
+                approver_groups=decision.approver_groups,
+                approver_capabilities=decision.approver_capabilities,
+                review_visibility=(
+                    visibility_scope.PRIVATE
+                    if review.requester_judges(
+                        context.subject.name
+                        if context.subject.kind == "human" and context.subject.strong
+                        else "",
+                        decision.approver_groups,
+                        decision.approver_capabilities,
+                    )
+                    else resource.classification
+                    if resource.classification in visibility_scope.TIERS
+                    else visibility_scope.WORKSPACE
+                ),
+                review_crew_id=int(resource.attributes.get("crew_id") or 0),
+                review_owner=context.subject.name,
+                policy_input=policy_input,
+            )
+            return _finish(
+                contribution,
+                context,
+                ToolExecution(
+                    status="review_required",
+                    error_code="review_required",
+                    review_id=int(proposal["id"]),
+                    **common,
+                ),
+            )
+
+        # One step with its ledger row: a stop between the two leaves a proposal
+        # that no row explains.
+        return await asyncio.to_thread(file_proposal)
 
     from ..public.work import WorkItems, _bind_execution_context
 
@@ -214,12 +252,16 @@ async def execute_tool(
         return services
 
     def invoke_owned(services: ToolHandlerContext, request: BaseModel) -> Any:
-        result = contribution.handler(services, request)
-        if isawaitable(result):
-            return asyncio.run(_await_handler_result(result))
-        return result
-
-    from ..public._owner_work import run_bounded_work_handler
+        try:
+            result = contribution.handler(services, request)
+            if isawaitable(result):
+                return asyncio.run(_await_handler_result(result))
+            return result
+        except TimeoutError as exc:
+            # Logged here: asyncio.to_thread drops the traceback of this one
+            # class, so the branch below cannot name the line.
+            log_private_fault("tool", contribution.name, exc)
+            raise
 
     try:
         if _owner_dispatch:
@@ -255,7 +297,7 @@ async def execute_tool(
         output = contribution.output_schema.model_validate(raw)
     except TimeoutError:
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code="deadline_exceeded", **common),
@@ -263,26 +305,28 @@ async def execute_tool(
     except (ExtensionToolError, PublicError) as exc:
         code = exc.code if exc.code in contribution.error_codes else "tool_error"
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code=code, detail=exc.detail, **common),
         )
-    except (TypeError, ValueError, ValidationError):
+    except (TypeError, ValueError, ValidationError) as exc:
+        log_private_fault("tool", contribution.name, exc)
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code="invalid_output", **common),
         )
-    except Exception:
+    except Exception as exc:
+        log_private_fault("tool", contribution.name, exc)
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
-        return _finish(
+        return await _finish_off_loop(
             contribution,
             context,
             ToolExecution(status=status, error_code="internal_error", **common),
         )
-    return _finish(
+    return await _finish_off_loop(
         contribution,
         context,
         ToolExecution(status="completed", output=output.model_dump(mode="json"), **common),

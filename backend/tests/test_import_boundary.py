@@ -20,8 +20,17 @@ def _package(tmp_path: Path, source: str) -> Path:
 
 def test_the_reference_extension_holds_the_boundary():
     """Atlas is the worked example the authoring guide points at. An internal
-    import here would teach every private package the wrong pattern."""
+    import here would teach every private package the wrong pattern. Its tests
+    hold it too, except the one file that signs in a directory member."""
     assert_import_boundary(ATLAS)
+    tests = sorted((ATLAS.parents[1] / "tests").glob("*.py"))
+    assert "test_atlas_extension.py" in {path.name for path in tests}
+    for path in tests:
+        if path.name == "oidc_member.py":
+            with pytest.raises(ExtensionValidationError, match=r"app\.oidc"):
+                assert_import_boundary(path)
+        else:
+            assert_import_boundary(path)
 
 
 def test_a_public_contract_import_is_accepted(tmp_path):

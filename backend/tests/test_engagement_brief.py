@@ -136,6 +136,27 @@ def test_next_actions_agree_with_the_portfolio_queue(client, fresh_db):
         assert row in whole
 
 
+def test_the_page_computes_the_portfolio_health_once(fresh_db, monkeypatch):
+    """Health reads the tasks of every open engagement, and the page needs it for
+    the color and for the queue."""
+    from app.services import engagements, portfolio, work
+
+    eng = engagements.create_engagement("Atlas", lead="ava", actor="ava")
+    work.create_milestone("Cutover", project="Atlas", due_date="2020-01-01", actor="ava")
+    calls = []
+    real = portfolio.engagement_health
+
+    def engagement_health(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(portfolio, "engagement_health", engagement_health)
+    page = _brief("ava", eng["id"])
+    assert calls == [1]
+    assert page["health"]["color"] == "yellow"
+    assert [a["kind"] for a in page["next_actions"]] == ["engagement_yellow"]
+
+
 def test_a_crew_blocker_does_not_ride_a_readable_engagement(client, fresh_db):
     from app.services import blockers, crews, engagements, users, work
 

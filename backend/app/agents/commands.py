@@ -384,7 +384,7 @@ async def _model(
     if state.get("ignored"):
         head += f" The team pick is ignored: {state['ignored']}"
     if config.MODELS_ERROR:
-        body = "SKEIN_MODELS is unusable - fix the registry first (/health says why)."
+        body = "SKEIN_MODELS is unusable - fix the registry first (/api/health says why)."
     else:
         body = "\n".join(lines) or "The menu is empty. Set SKEIN_MODELS."
     yield {"data": f"{head}\n\nPick one with `/model <id>`, or `/model default`:\n\n{body}"}
@@ -672,7 +672,7 @@ def help_text() -> str:
         # A configured provider that degraded to mock is not an unconfigured
         # one: "no provider" sends the operator to fix the wrong thing.
         why = (
-            "the configured model provider is unavailable - /health names the fault"
+            "the configured model provider is unavailable - /api/health names the fault"
             if config.MODEL_PROVIDER_ERROR
             else "no model provider configured"
         )

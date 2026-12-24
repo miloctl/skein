@@ -421,7 +421,7 @@ Things to know before you turn it on:
   changes how the model answers.
 
 A misconfigured provider never takes the app down: it degrades to the
-deterministic core, `/health` reports `provider_error`, and Team → Agents shows
+deterministic core, `/api/health` reports `provider_error`, and Team → Agents shows
 a red dot with the reason.
 
 **Free real-model tier:** `ollama` needs no API key at all when the box has a

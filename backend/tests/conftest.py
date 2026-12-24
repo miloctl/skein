@@ -1,10 +1,13 @@
+import asyncio
 import atexit
 import contextlib
 import hashlib
+import inspect
 import os
 import re
 import secrets
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -56,6 +59,7 @@ os.environ["SKEIN_BACKUP_MIRROR"] = ""
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import psycopg
 import pytest
@@ -334,6 +338,101 @@ def _worker_db(worker_id, testrun_uid):
                 os.environ["SKEIN_DATABASE_URL"] = previous_env
 
 
+# A TRUNCATE rewrites the files of each table, and that was most of the suite's
+# set-up time. A test fills only a few tables. The replica role skips the
+# foreign keys and the ledger's guards. The sequences restart because tests
+# assert on ids ("task #1").
+_EMPTY_USED_TABLES = """
+DO $reset$ DECLARE r record; used boolean; BEGIN
+  SET LOCAL session_replication_role = replica;
+  FOR r IN SELECT format('%I.%I', schemaname, tablename) AS name FROM pg_tables
+           WHERE schemaname NOT IN ('pg_catalog', 'information_schema')
+             AND tablename <> 'schema_version' LOOP
+    EXECUTE 'SELECT EXISTS (SELECT 1 FROM ' || r.name || ')' INTO used;
+    IF used THEN EXECUTE 'DELETE FROM ' || r.name; END IF;
+  END LOOP;
+  FOR r IN SELECT format('%I.%I', schemaname, sequencename) AS name, start_value
+           FROM pg_sequences WHERE last_value IS NOT NULL LOOP
+    PERFORM setval(r.name, r.start_value, false);
+  END LOOP;
+END $reset$"""
+
+
+def _empty_every_table(db):
+    with db.pool().connection() as conn:
+        if conn.execute("SELECT current_setting('is_superuser') AS su").fetchone()["su"] == "on":
+            conn.execute(_EMPTY_USED_TABLES)
+            return
+        # A role with only CREATEDB cannot set the replica role. One statement,
+        # so foreign keys never order it.
+        names = conn.execute(
+            "SELECT string_agg(format('%I.%I', schemaname, tablename), ', ') AS t FROM pg_tables"
+            " WHERE schemaname NOT IN ('pg_catalog', 'information_schema')"
+            "   AND tablename <> 'schema_version'"
+        ).fetchone()["t"]
+        conn.execute(f"TRUNCATE {names} RESTART IDENTITY CASCADE")
+
+
+# Part of a call chain -> why it can wait for the database on the event loop.
+_LOOP_EXCEPTIONS = {
+    "main.py:lifespan": "the boot and the shutdown serve no request",
+    "chat.py:_close_turn": "a stopped stream cannot await, and the answer is lost",
+    "chat.py:_release_turn": "the same stopped stream, and the lock would stay held",
+    "chat.py:_run_member > usage.py": "a stopped member cannot await, and the spend is lost",
+    "team_agent.py:_record_spend_sync": "the same for a consult whose generator is closed",
+    ":execute_reviewed_": "routes/api.py gives an approval a loop of its own",
+    "readiness.py:database_ready": "it waits 10 ms at most, and busy workers must not fail it",
+}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _loop_queries():
+    """The database calls that application code makes on an event loop, as call
+    chains. A call by a coroutine of a test is not such a call.
+    It sees db.pool() only: not a query on a transaction that is already open,
+    and no other blocking call."""
+    from app import db
+
+    real, seen = db.pool, SimpleNamespace(faults=[], excused=[])
+
+    def pool():
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop()
+            stack = [f for f, _ in traceback.walk_stack(sys._getframe(1))]
+            on_loop = inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+            caller = next((f for f in stack if f.f_code.co_flags & on_loop), None)
+            of_a_test = caller is not None and "/tests/" in caller.f_code.co_filename
+            # asyncio.run() by application code is a loop of its own on a worker
+            # thread, and no chat stream is on it.
+            files = [f.f_code.co_filename for f in stack]
+            run = next((i for i, f in enumerate(files) if f.endswith("asyncio/runners.py")), None)
+            own_loop = run is not None and any("/app/" in f for f in files[run:])
+            chain = " > ".join(
+                f"{Path(f.f_code.co_filename).name}:{f.f_code.co_name}"
+                for f in reversed(stack)
+                if "/app/" in f.f_code.co_filename
+            )
+            if not (of_a_test or own_loop):
+                excused = any(part in chain for part in _LOOP_EXCEPTIONS)
+                (seen.excused if excused else seen.faults).append(chain)
+        return real()
+
+    db.pool = pool
+    yield seen
+    db.pool = real
+
+
+@pytest.fixture(autouse=True)
+def _no_database_call_on_the_event_loop(_loop_queries):
+    """One loop carries every open chat stream, so a wait for a connection there
+    stops them all. Collected and not raised: the chat turns an exception into
+    an answer."""
+    _loop_queries.faults.clear()
+    yield
+    faults = _loop_queries.faults
+    assert faults == [], "use run_in_threadpool, or name the exception in conftest.py"
+
+
 @pytest.fixture()
 def fresh_db(tmp_path, monkeypatch, _worker_db):
     from app import config, db
@@ -347,20 +446,8 @@ def fresh_db(tmp_path, monkeypatch, _worker_db):
     # files persist across tests within a worker while the DB resets, and a
     # test that restores a reused thread id reads a previous test's session
     monkeypatch.setattr(config, "SESSIONS_DIR", tmp_path / "sessions")
-    # TRUNCATE every table in one statement, so foreign keys never order it and
-    # one round trip covers the reset. RESTART IDENTITY because tests assert on
-    # ids ("task #1"), which a continuing sequence would break on the second
-    # test in a worker.
-    tables = db.query(
-        "SELECT quote_ident(table_schema) || '.' || quote_ident(table_name) AS t"
-        " FROM information_schema.tables"
-        " WHERE table_schema NOT IN ('pg_catalog', 'information_schema')"
-        "   AND table_type = 'BASE TABLE' AND table_name != 'schema_version'"
-    )
-    if tables:
-        names = ", ".join(r["t"] for r in tables)
-        db.execute(f"TRUNCATE {names} RESTART IDENTITY CASCADE")
-    # 008_activity_chain_guards.sql records the existing unchained count once. TRUNCATE removes
+    _empty_every_table(db)
+    # 008_activity_chain_guards.sql records the existing unchained count once. The reset removes
     # that migration-owned mark, so restore the empty post-migration state. A
     # verifier must never recreate it from rows that arrived later.
     db.execute(
@@ -640,21 +727,3 @@ def wait_for_lock_waiter():
     ):
         assert time.monotonic() < deadline, "nothing waits for the lock"
         time.sleep(0.02)
-
-
-def watch_loop_queries(monkeypatch, loop_thread):
-    """The database calls made on the event loop's thread, as call chains. One
-    loop carries every open stream, so a wait for a connection there stops them
-    all."""
-    from app import db
-
-    real, seen = db.pool, set()
-
-    def pool():
-        if threading.get_ident() == loop_thread:
-            frames = [f for f in traceback.extract_stack() if "/app/" in f.filename]
-            seen.add(" > ".join(f"{Path(f.filename).name}:{f.name}" for f in frames))
-        return real()
-
-    monkeypatch.setattr(db, "pool", pool)
-    return seen

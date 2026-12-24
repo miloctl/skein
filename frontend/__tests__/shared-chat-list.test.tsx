@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   user: "mira",
@@ -94,7 +94,47 @@ beforeEach(() => {
   state.requests.length = 0;
 });
 
+afterEach(() => vi.useRealTimers());
+
+const asked = (path: string) => state.requests.filter((request) => request.path === path).length;
+
 describe("private shared chat list", () => {
+  it("refreshes the lists every 30 seconds and asks who the reader is only once", async () => {
+    vi.useFakeTimers();
+    render(<SharedChatList activeId="" onOpen={() => {}} />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByRole("button", { name: "Open Launch room, 3 unread" })).toBeTruthy();
+
+    await act(() => vi.advanceTimersByTimeAsync(29_000));
+    expect(asked("/api/shared-chats")).toBe(1);
+
+    state.rooms = [{ ...state.rooms[0], unread_count: 4 }];
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(screen.getByRole("button", { name: "Open Launch room, 4 unread" })).toBeTruthy();
+    expect(asked("/api/shared-chats")).toBe(2);
+    expect(asked("/api/shared-chats/invitations")).toBe(2);
+    expect(asked("/api/whoami")).toBe(1);
+  });
+
+  it("refreshes at once when the reader comes back to the tab", async () => {
+    render(<SharedChatList activeId="" onOpen={() => {}} />);
+    await screen.findByRole("button", { name: "Open Launch room, 3 unread" });
+
+    state.rooms = [{ ...state.rooms[0], unread_count: 4 }];
+    act(() => void document.dispatchEvent(new Event("visibilitychange")));
+    expect(await screen.findByRole("button", { name: "Open Launch room, 4 unread" })).toBeTruthy();
+  });
+
+  it("asks again who the reader is after an identity change", async () => {
+    render(<SharedChatList activeId="" onOpen={() => {}} />);
+    await screen.findByRole("button", { name: "Open Launch room, 3 unread" });
+
+    state.strong = false;
+    act(() => void window.dispatchEvent(new Event("skein-identity-change")));
+    expect(await screen.findByRole("link", { name: "Open Settings & access" })).toBeTruthy();
+    expect(asked("/api/shared-chats")).toBe(1);
+  });
+
   it("states the strong-identity boundary instead of showing a false empty list", async () => {
     state.strong = false;
     render(<SharedChatList activeId="" onOpen={() => {}} />);

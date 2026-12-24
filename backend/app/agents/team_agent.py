@@ -419,7 +419,7 @@ def _bench_block(extensions: ExtensionRegistry | None = None) -> str:
     An empty bench renders an explicit line rather than nothing: a silent gap
     reads to the model as "this deployment has no specialists", and it then
     tells the user consulting is impossible when the real cause is an
-    unmounted overlay (config.py::overlay_errors reports that on /health).
+    unmounted overlay (config.py::overlay_errors reports that on /api/health).
     """
     from ..services.personas import list_personas
 

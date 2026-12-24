@@ -229,6 +229,81 @@ For example, `PATCH /api/tasks/{task_id}` is
 `skein.rest.patch.tasks`. A policy rule can return `permit`, `deny`, or
 `review`. A deny returns `POLICY_DENIED`.
 
+One change has a different action at each door, and a rule sees only the
+actions that it names. For example, a new task is `skein.rest.post.tasks` from a page,
+`skein.rest.post.capture` from quick capture, `task.create` from an agent, and
+`work.task.create` from a package. A rule that must cover these four doors names
+all four. This is the action of each public command:
+
+| Action | `WorkItems` method |
+|---|---|
+| `work.task.read` | `get_task` |
+| `work.task.create` | `create_task` |
+| `work.task.update` | `update_task` |
+| `work.blocker.read` | `get_blocker` |
+| `work.blocker.create` | `create_blocker` |
+| `work.blocker.update` | `update_blocker` |
+| `work.promise.read` | `get_promise` |
+| `work.promise.create` | `create_promise` |
+| `work.promise.update` | `update_promise` |
+
+This is the action of each agent write that goes through the review gate. The
+MCP tools of Skein use the same actions:
+
+| Action | Agent tool |
+|---|---|
+| `absence.create` | `add_absence` |
+| `blocker.create` | `raise_blocker` |
+| `blocker.update` | `resolve_blocker` |
+| `blocker_edit.update` | `edit_blocker` |
+| `comment.create` | `post_comment` |
+| `decision.create` | `record_decision` |
+| `decision.update` | `supersede_decision` |
+| `delegation.create` | `delegate_task` |
+| `document.create` | `create_document` |
+| `document_edit.update` | `edit_document` |
+| `engagement.update` | `update_engagement` |
+| `event.create` | `schedule_event` |
+| `event_cancel.update` | `cancel_event` |
+| `event_edit.update` | `update_event` |
+| `intake.create` | `submit_intake_request` |
+| `intake_edit.update` | `edit_intake_request` |
+| `lesson.create` | `record_lesson` |
+| `memory.create` | `remember` |
+| `memory_forget.update` | `forget_memory` |
+| `milestone.create` | `create_milestone` |
+| `milestone.update` | `update_milestone` |
+| `note.create` | `save_note` |
+| `note_delete.update` | `delete_note` |
+| `note_edit.update` | `edit_note` |
+| `playbook.create` | `start_engagement_from_playbook` |
+| `promise.create` | `add_promise` |
+| `promise_edit.update` | `edit_promise` |
+| `promise_settle.update` | `mark_promise` |
+| `question.create` | `ask_question` |
+| `question.update` | `answer_question` |
+| `question_assign.update` | `assign_question` |
+| `standup.create` | `post_standup` |
+| `task.create` | `create_task` |
+| `task.update` | `update_task` |
+
+The other actions have these forms:
+
+| Caller | Action |
+|---|---|
+| An agent tool that reads, and the five writers with their own rules | `skein.tool.<tool-name>` |
+| An MCP tool of Skein that reads, or that works on a delegated task | `skein.mcp.<subject>.<verb>` |
+| A scheduled job of Skein | `skein.job.<job-name>` |
+| The `/briefing`, `/delta` and `/search` chat commands | `skein.chat.<subject>.read` |
+| A shared MCP server's tool | The `policy_action` of its entry |
+| A personal MCP server's tool | `mcp:read` or `mcp:write` |
+
+At startup, Skein compares the actions of each rule with the names that the
+application uses. If a name matches nothing, and it starts with `skein.` or has
+the form of a public command or an agent write, the server log has a warning
+with the rule and the name. Skein does not warn about any other unknown name,
+because a frontend or another package can use it.
+
 Where a review goes next depends on what the rule named. A rule on a **public
 work command** holds the command: Skein stores it, answers
 `REVIEW_REQUIRED` with the `review_id` that a human can approve, and runs the
@@ -269,8 +344,9 @@ The existing strong-identity, administrator, visibility, authority, and review
 checks still run. A workplace permit cannot remove a core denial. Deny is
 stronger than review, and review is stronger than permit.
 
-Declare the stable actions that a policy rule can inspect. Put an `actions`
-tuple on the callable rule object. Keep the `PolicyContribution(name, rule)`
+Declare the stable actions that a policy rule can inspect. Put a
+`skein_policy_actions` tuple on the callable rule object. Skein ignores an
+attribute with the name `actions`. Keep the `PolicyContribution(name, rule)`
 constructor compatible with extension API 1.0 cores. The reference Atlas
 package uses this form:
 
@@ -298,7 +374,11 @@ A callable with no `skein_policy_actions` tuple keeps the extension API 1.0
 behavior. It can inspect every action. The namespaced attribute does not
 reinterpret an existing callable's unrelated `actions` member. Skein treats
 unclassified free-form text as unsafe when an applicable workplace rule
-exists. A scoped rule does not disable unrelated core readouts.
+exists. A rule with no tuple applies to every action, so it closes each readout
+that Skein cannot judge row by row, also when the rule returns `None`. Examples
+are the week, planning, Insights, Activity, and portfolio forecast pages, and the
+digest. Skein writes a warning for such a rule at startup. A scoped rule does not
+disable unrelated core readouts.
 
 Auth bootstrap endpoints keep their specialized gates. Signed forge requests
 first pass signature checks. Skein then evaluates
@@ -599,6 +679,12 @@ scheduled job wrapper records the machine code and retryable value. It does
 not log the detail or the chained adapter error. Read the Contracts section
 of CHANGELOG.md for the minimum core version that includes this behavior.
 
+If a tool or a workflow action raises any other exception, the result holds
+only a short code, such as `internal_error`. The server log has a line with the
+contribution name, the exception class, and the traceback. That line leaves out
+the exception message, because a message can quote the input. If you need the
+text, log it in your handler.
+
 Unknown effects fail closed. A review decision creates a durable proposal.
 Skein stores the executable arguments outside the review queue. A qualified
 human can approve the proposal and run the exact saved call. Before each
@@ -674,6 +760,39 @@ same-named tools from different servers because a model could not select them
 safely.
 Approval and rejection use current MCP metadata. If the tool is removed,
 approval fails. A qualified reviewer can still reject the stale proposal.
+
+`SKEIN_MCP_SERVERS` is a JSON list of servers. `SKEIN_MCP_SERVERS_FILE` reads
+the same list from a YAML file. Each tool under `tools` uses the name that the
+server gives it, and all eleven fields are mandatory:
+
+```json
+[
+  {
+    "name": "ops",
+    "url": "https://mcp.internal.example/mcp",
+    "auth_token_env": "OPS_MCP_TOKEN",
+    "tools": {
+      "lookup": {
+        "version": "1.0.0",
+        "effect": "read",
+        "risk": "low",
+        "policy_action": "ops.lookup",
+        "allowed_agents": [],
+        "required_capabilities": [],
+        "output_schema": {"type": "object"},
+        "timeout_seconds": 30,
+        "error_codes": [],
+        "receipt": "required",
+        "provenance": "service"
+      }
+    }
+  }
+]
+```
+
+`receipt` is always `required`, and `provenance` is always `service`. If a field
+is missing or not valid, Skein omits the tool. The server log then names the
+tool, the server, and the first wrong field. It never prints the value.
 
 MCP metadata must use a non-empty policy action and arrays for allowlists,
 capabilities, and error codes. A remote tool cannot use the same model-facing
@@ -781,9 +900,39 @@ pairs both need core `0.2.2`.
 subscription to an event type or schema version outside the catalog.
 
 Subscribers select event types, schema versions, and visibility tiers. The
-dispatcher retries failures. It records one delivery receipt for each event
-and subscriber. A subscriber must also use the event ID as the idempotency key
-for its external side effect.
+dispatcher records one delivery receipt for each event and subscriber. A
+subscriber must also use the event ID as the idempotency key for its external
+side effect.
+
+The dispatcher runs one time each minute. If a handler raises, Skein tries that
+event again for that subscriber. `EventContribution.max_attempts` sets the
+number of tries. The default is 5, and the limits are 1 and 100. The wait grows
+after each failure:
+
+| After failure | The next try is |
+|---|---|
+| 1 | At the next run, one minute later |
+| 2 | About 4 minutes later |
+| 3 | About 16 minutes later |
+| 4 and each later one | About 64 minutes later |
+
+Five tries thus cover an outage of about 85 minutes, and ten tries cover almost
+seven hours. After the last failure the event is dead for that subscriber, and
+nothing sends it again. A policy refusal and the timeout of a write make it dead
+at once.
+
+While an event waits, later events of the same resource wait behind it for that
+subscriber. Events of other resources, and other subscribers, continue. An event
+can thus arrive more than one hour after the change. Read the current state in
+the handler, and do not rebuild it from the event.
+
+The `extension-events` job on `/api/health` reports an error while an event
+waits for another try, and for one day after an event is dead. The line of that
+job in the server log counts them as `waiting` and `dead_last_day`. To repair the remote after a dead event,
+run your synchronization job.
+
+In a test, a second call of `dispatch_events` tries a first failure again at
+once. To test a dead event, set `max_attempts` to 1 or 2.
 
 If synchronization and event subscribers update the same remote entity, put
 both updates in one extension-owned outbox. Claim one row. Commit the claim
@@ -808,6 +957,31 @@ synchronous and bounded by their declared timeout. A timed-out write reports
 unsupported for a scheduled job. Use `JobExecutionContext.run_id` as the
 idempotency key for external writes in that run. Each scheduled run has its own
 value. Do not parse it.
+
+```python
+from app.extensions import JobContribution
+
+JobContribution(
+    "atlas.workplace.sync",
+    import_work,
+    service_identity="atlas-sync",
+    policy_action="atlas.integration.sync",
+    effect="write",
+    risk="high",
+    trigger={"trigger": "cron", "hour": 6, "minute": 30},
+    period_hours=24,
+    timeout_seconds=300,
+)
+```
+
+`trigger` holds the arguments of the APScheduler `add_job` method. Use
+`{"trigger": "interval", "minutes": 15}` for a fixed interval. Skein reads a
+cron time in the time zone of the deployment. `period_hours` is the time that
+you expect between two runs, and the health page uses it to find a late job.
+Skein reads each trigger when it composes the application, also with
+`SKEIN_SCHEDULER=0`. If the scheduler refuses the trigger, the application does
+not start, and the error names the job. A job with no trigger runs one time when
+the scheduler starts and never again. Skein writes a warning for it.
 
 A random delay (`jitter`) does not change which run it is. An interval job runs
 at most one time in each interval, for all workers together. In the hour that
@@ -1162,7 +1336,7 @@ Use Node 22. Pin the frontend host, its peers, and Next directly in the workplac
   "dependencies": {
     "@miloctl/skein-extension-api": "1.0.0",
     "@miloctl/skein-frontend-host": "0.6.20",
-    "next": "16.4.5",
+    "next": "16.5.3",
     "react": "19.3.0",
     "react-dom": "19.3.0"
   },
@@ -1266,6 +1440,7 @@ A private extension repository must run these checks:
 - Policy tests for permit, deny, and review
 - Route authorization tests against the composed application
 - Tool gating, schema, timeout, and receipt tests
+- Scheduled job tests for the result, a policy denial, and a remote failure
 - Event retry and idempotency tests
 - Fresh and upgraded extension migration tests
 - Content validation
@@ -1288,8 +1463,18 @@ The public packages export the surfaces these tests need:
   coroutine, so a synchronous test awaits it with `asyncio.run`. Build its
   `ToolCallContext` from `registry_for(app).service_subject(...)` or a
   `PolicySubject`, and inspect the returned `ToolExecution`.
+- `app.extensions.run_job(app, name)` runs one contributed job now and returns
+  its result. It uses the same path as the scheduler: the policy check, the
+  service identity, the deadline, and a new `run_id` for each call. It does not
+  claim a scheduled run or record a job outcome. It refuses the name of a core
+  job. A `JobExecutionContext` that a test builds cannot write. This surface
+  requires the core release that added it (`CHANGELOG.md`).
 - `app.public.dispatch_events` delivers pending outbox events to the
   contributions you pass it, and returns the delivery counts.
+
+Skein has no public helper that signs in a member of a directory group. The
+reference package keeps that step in one file, `oidc_member.py`, and its
+import-boundary test covers each other test file.
 
 Start the composed application with `TestClient` before a test touches the
 database. The application lifespan applies core and extension migrations.

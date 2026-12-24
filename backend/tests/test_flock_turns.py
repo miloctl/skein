@@ -261,6 +261,17 @@ def test_a_failing_member_leaves_the_other_sections_intact(client, fresh_db, mon
     assert by_slug["backend-architect"] == "ok" and by_slug["minimal-change-engineer"] == "ok"
 
 
+def test_a_flock_with_no_answer_points_at_the_page_that_names_the_fault(client, monkeypatch):
+    from app.routes import chat as chat_route
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("no provider")
+
+    monkeypatch.setattr(chat_route, "build_agent", broken)
+    out = _read_chat(client, "/flock engineering keep going", thread="silent")
+    assert "No member of the flock answered. Read /api/health for a provider error." in out
+
+
 def test_every_ungated_writer_refuses_in_a_flock(client, fresh_db):
     """Derived from test_gate_coverage.py's list, NOT hand-written: those five
     tools skip tools/_gate.py by design, so force_review never reaches them and

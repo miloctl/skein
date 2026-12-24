@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
+import traceback
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -30,6 +32,29 @@ from .work import (
 )
 
 _ResultT = TypeVar("_ResultT")
+
+log = logging.getLogger("skein.extensions")
+
+
+def log_private_fault(kind: str, name: str, exc: BaseException) -> None:
+    """Log where a private package failed: each class and line, no message.
+
+    A KeyError or a validation error quotes the input, and a declared
+    PublicError carries a provider's text, so str(exc) must not be added."""
+    chain: list[BaseException] = []
+    cause: BaseException | None = exc
+    while cause is not None and cause not in chain:
+        chain.append(cause)
+        cause = cause.__cause__ or cause.__context__
+    log.error(
+        "private %s %r failed: %s",
+        kind,
+        name,
+        "caused by ".join(
+            f"{type(item).__name__}\n{''.join(traceback.format_tb(item.__traceback__))}"
+            for item in chain
+        ).rstrip(),
+    )
 
 
 class _DeadlineExpired(Exception):

@@ -147,7 +147,7 @@ knots:
     knot: Angler's Loop
     set: loops
     pitch: Assigned questions notify the assignee and wait visibly.
-    how: "Type `q: who owns the staging cert?` in quick capture, or assign one in Work → Browse → Open questions."
+    how: "Type `q: who owns the staging cert?` in quick capture. If only you can see it, nobody else can answer it. Then select \"Make it visible to everyone on the roster\". You can also assign one in Work → Browse → Open questions."
     link: /dashboard#browse-open-questions
     since: 2026-07-31
 
@@ -240,7 +240,7 @@ knots:
     knot: Water Bowline
     set: loops
     pitch: Promises with an audience and a due date, ledgered until settled.
-    how: "`promised: demo to client by Friday` records what your team owes. `awaiting: legal - redlines by Friday` records what somebody owes your team."
+    how: "`promised: demo to client by Friday` records what your team owes. `awaiting: legal - redlines by Friday` records what somebody owes your team. End the line with `by` and a weekday or YYYY-MM-DD. The preview shows the due date."
     link: /portfolio
     since: 2026-07-31
 
@@ -521,8 +521,8 @@ knots:
     knot: Ashley Stopper
     set: stoppers
     pitch: Open promises are noise until settled - kept, missed, or withdrawn all count.
-    how: Work → Health, the Promises card. Honest beats pretty.
-    link: /portfolio
+    how: "On My Day, select mark kept or mark missed on your promise. Work → Plan the week has the same buttons for an overdue one. For all other promises, open Work → Health, turn on Management view, and use the Promises card."
+    link: /
     since: 2026-07-31
 
   - id: resolve_blocker

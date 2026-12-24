@@ -65,6 +65,24 @@ def test_job_stale_finding_fires(fresh_db, monkeypatch):
     assert len(stale) == 1 and stale[0]["subject"] == "daily-digest"
 
 
+def test_several_stale_jobs_point_the_digest_reader_at_the_job_list(fresh_db, monkeypatch):
+    """The open /health carries no job list, so a reader sent there finds nothing."""
+    from app import config
+    from app.services.insights import digest_findings, run_findings
+
+    monkeypatch.setattr(config, "SCHEDULER_ENABLED", True)
+    for job in ("daily-digest", "daily-backup"):
+        fresh_db.execute(
+            "INSERT INTO job_outcomes (job, status, detail, duration_ms, created_at)"
+            " VALUES (?, 'ok', '', 0, ?)",
+            (job, _iso_hours_ago(100)),
+        )
+    run_findings(actor="tester")
+    (line,) = [f["message"] for f in digest_findings() if f["rule_id"] == "job_stale"]
+    assert line.startswith("2 scheduled jobs")
+    assert line.endswith("see /api/health.")
+
+
 def test_job_stale_finding_suppressed_when_scheduler_off(fresh_db, monkeypatch):
     from app import config
     from app.services.insights import run_findings
@@ -381,6 +399,14 @@ def test_a_random_delay_does_not_give_two_workers_two_firings():
     at = datetime(2026, 9, 7, 11, 1, 30, tzinfo=UTC)
     trigger = {"trigger": "cron", "hour": 7, "jitter": 120}
     assert {_key(trigger, at) for _ in range(20)} == {"2026-09-07T07:00-04:00"}
+
+
+def test_an_option_of_the_scheduler_is_not_a_part_of_the_schedule():
+    """add_job takes it, so composition accepts it. In the key it raised, and
+    the job then never ran."""
+    at = datetime(2026, 9, 7, 11, 0, 5, tzinfo=UTC)
+    trigger = {"trigger": "cron", "hour": 7, "misfire_grace_time": 60}
+    assert _key(trigger, at) == "2026-09-07T07:00-04:00"
 
 
 def test_two_firings_in_one_minute_have_two_keys():

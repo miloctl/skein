@@ -976,13 +976,22 @@ def test_a_reader_who_left_loses_no_answer_and_holds_no_lock(client, monkeypatch
         assert [row["content"] for row in saved] == ["hello", "the first half"]
 
 
-def test_a_chat_turn_asks_the_database_off_the_event_loop(client, monkeypatch):
-    import threading
+def test_a_question_for_a_teammate_is_filed_from_chat(client):
+    """Finding the teammate reads the roster, which must be off the event loop
+    (conftest.py checks that)."""
+    from app import db
+    from app.services import users
 
-    from conftest import watch_loop_queries
+    users.ensure_user("mira")
+    _read_chat(client, "q: mira - is it ready?")
+    rows = db.query("SELECT question, assigned_to FROM questions")
+    assert rows == [{"question": "is it ready?", "assigned_to": "mira"}]
 
-    seen = watch_loop_queries(monkeypatch, client.portal.call(threading.get_ident))
-    for message in ("hello", "q: mira - is it ready?", "/flock engineering assess this", "/delta"):
-        sent = client.post("/api/chat", json={"thread_id": "t-loop", "message": message})
-        assert '"type": "error"' not in sent.text
-    assert seen == set()
+
+def test_a_turn_that_ends_normally_uses_no_exception_of_the_event_loop(client, _loop_queries):
+    """conftest.py excuses the close and the release of a STOPPED stream. A
+    normal turn on them holds every open chat for its writes."""
+    _loop_queries.excused.clear()
+    for message in ("hello", "/flock engineering assess this", "/delta"):
+        assert '"type": "done"' in _read_chat(client, message)
+    assert _loop_queries.excused == []

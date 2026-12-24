@@ -14,6 +14,7 @@ import { PeekLink } from "@/components/task-peek";
 import { actionError, api, loadError } from "@/lib/api";
 import { ManageToggle, useManageMode } from "@/components/manage-toggle";
 import { PersonInput } from "@/components/person-input";
+import { PromiseVerdict } from "@/components/promise-verdict";
 import { isDatalistPick } from "@/lib/datalist-pick";
 import { ReceiptLine } from "@/components/receipt";
 import { RoutinesCard } from "@/components/routines-card";
@@ -186,28 +187,7 @@ function QueueActions({ q, onDone }: { q: Intervention; onDone: () => void }) {
       </span>
     );
   if (q.kind === "promise_overdue")
-    return (
-      <span className="mt-0.5 flex gap-1.5">
-        {(["kept", "missed"] as const).map((s) => (
-          <button
-            key={s}
-            disabled={busy}
-            onClick={() =>
-              run(
-                api(`/api/promises/${q.entity_id}/status`, {
-                  method: "POST",
-                  body: JSON.stringify({ status: s }),
-                }),
-                `Promise #${q.entity_id} marked ${s}.`,
-              )
-            }
-            className={chip}
-          >
-            mark {s}
-          </button>
-        ))}
-      </span>
-    );
+    return <PromiseVerdict id={q.entity_id} label={q.title} onDone={onDone} />;
   if (q.kind === "decision_stale")
     return (
       <span className="mt-0.5 flex gap-1.5">
@@ -854,7 +834,7 @@ export default function Planning() {
             Skein chases an overdue one once a day. If two chases get no
             answer, it tells the team once, and it names nobody. Capture one
             with &quot;awaiting: acme corp - the signed SOW by
-            YYYY-MM-DD&quot;.
+            Friday&quot;, or by YYYY-MM-DD.
           </p>
         </SupportingSection>
       ) : null}

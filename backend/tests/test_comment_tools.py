@@ -422,6 +422,83 @@ def test_the_wake_prompt_names_only_tools_the_wake_turn_holds():
     assert named <= WAKE_TOOLS
 
 
+def _raise(**kwargs) -> dict:
+    from app.tools import platform
+
+    fn = getattr(platform.raise_blocker, "_tool_func", None) or platform.raise_blocker.__wrapped__
+    return json.loads(fn(title="No login for the vendor site", **kwargs))
+
+
+def _raise_as(agent: str, **kwargs) -> dict:
+    token = set_agent_identity(agent)
+    try:
+        return _raise(**kwargs)
+    finally:
+        reset_agent_identity(token)
+
+
+@pytest.mark.parametrize("tier", ["workspace", "crew"])
+def test_a_blocker_that_reaches_nobody_yet_points_to_the_task_thread(fresh_db, monkeypatch, tier):
+    """On a workspace task the blocker waits for review, and on a crew task
+    the agent cannot file it. A comment tells the sponsor in both cases."""
+    monkeypatch.setattr(config, "AGENT_REVIEW", True)
+    users.ensure_user("ava")
+    scoped = {}
+    if tier == "crew":
+        scoped = {"visibility": "crew", "crew_id": crews.create_crew("Ops", actor="ava")["id"]}
+    task = _delegated(**scoped)
+
+    out = _raise_as("scout", task_id=task)
+    assert ("error" in out) is (tier == "crew")
+    assert (out.get("status") == "pending") is (tier == "workspace")
+    assert db.query("SELECT 1 FROM blockers") == []
+    assert "post_comment" in out["next_step"] and f"task #{task}" in out["next_step"]
+
+    assert "error" not in _as("scout", "post_comment", body="I need the login.", task_id=task)
+    assert db.query_one(
+        "SELECT 1 FROM notifications WHERE \"user\" = 'ava' AND message LIKE 'scout commented on%'"
+    )
+
+
+def test_a_blocker_names_the_thread_only_to_a_delegate_who_can_use_it(fresh_db, monkeypatch):
+    monkeypatch.setattr(config, "AGENT_REVIEW", True)
+    task = _delegated()
+    users.ensure_user("bard", kind="agent")
+    assert "next_step" not in _raise_as("bard", task_id=task)  # not the delegate
+    assert "next_step" not in _raise_as("scout")  # no task named
+    # post_comment refuses a consulted agent
+    set_force_review(True)
+    try:
+        assert "next_step" not in _raise_as("scout", task_id=task, detail="asked in a flock")
+    finally:
+        set_force_review(False)
+    # a blocker that landed is in the register, and its owner hears of it
+    monkeypatch.setattr(config, "AGENT_REVIEW", False)
+    landed = _raise_as("scout", task_id=task)
+    assert landed["status"] == "open" and "next_step" not in landed
+
+
+def test_a_blocker_confirms_no_crew_task_to_a_person_who_cannot_read_it(fresh_db, monkeypatch):
+    """`/as scout` hands anyone the delegate's identity, and task ids are
+    sequential. The step names the task, so it says that the task exists."""
+    monkeypatch.setattr(config, "AGENT_REVIEW", True)
+    users.ensure_user("ava")
+    crew = crews.create_crew("Ops", actor="ava")["id"]
+    task = _delegated(visibility="crew", crew_id=crew)
+    with _turn("raj"):
+        hidden = _raise_as("scout", task_id=task)
+        absent = _raise_as("scout", task_id=task + 900)
+    assert hidden == {"error": f"no task #{task}"}
+    assert absent == {"error": f"no task #{task + 900}"}
+
+
+def test_the_wake_sends_a_stuck_agent_to_the_task_thread():
+    from app.services.agent_runner import _WAKE
+
+    stuck = _WAKE[_WAKE.index("If a task is blocked") :]
+    assert "raise_blocker" in stuck and "post_comment" in stuck
+
+
 def test_a_crew_blocker_takes_no_gated_comment(fresh_db, monkeypatch):
     from app.services import blockers
 

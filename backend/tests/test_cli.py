@@ -424,6 +424,34 @@ def test_a_capture_survives_a_dead_server_and_files_later(monkeypatch, capsys, t
     assert not (tmp_path / "outbox.jsonl").exists()
 
 
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ("todo: renew the cert by 2027-01-15", "task #1 · due 2027-01-15"),
+        ("todo: renew the cert soon", "task #1 · no due date"),
+        ("req: a dashboard", "request #1"),
+    ],
+)
+def test_the_capture_receipt_names_the_date_and_the_audience(
+    client, monkeypatch, capsys, text, said
+):
+    from conftest import _strong
+
+    cli = _load_cli()
+    for headers, audience in (
+        (_strong(client), "only you"),
+        ({"X-User": "tester"}, "everyone on the roster"),
+    ):
+        monkeypatch.setattr(
+            cli,
+            "api_quiet",
+            lambda m, p, b, headers=headers, **k: client.post(p, json=b, headers=headers).json(),
+        )
+        cli.cmd_capture(Namespace(text=[text], team=False))
+        assert capsys.readouterr().out.strip() == f"captured as {said} · visible to {audience}"
+        said = said.replace("#1", "#2")
+
+
 def test_queued_capture_stays_with_its_original_connection(monkeypatch, tmp_path):
     cli = _load_cli()
     monkeypatch.setattr(cli, "CONFIG_PATH", tmp_path / "config.json")

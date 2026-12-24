@@ -68,8 +68,8 @@ a real extension needs them:
   with ZERO subscribers (2026-08-13), but an event whose type matches one
   composed extension and not a second, disabled one is still finalized
   without the disabled subscriber. Durable targets snapshot the intended
-  subscribers at emission; they also carry per-target leases, backoff, and
-  an operator redrive.
+  subscribers at emission; they also carry per-target leases and an operator
+  redrive.
 - A field-guide contribution slot, so a private extension's user-visible
   navigation and cards can ship a discovery card the way every core
   feature must (`backend/fieldguide/knots.yaml`). Version 1 has no such
@@ -241,6 +241,13 @@ stops claiming to be an agent.
   re-adding a pull_request trigger; consider rootless docker for the runner.
   Ops work on the runner host, not a repo change. (The proxy-aware client
   addresses item that lived beside this one shipped: `SKEIN_TRUST_PROXY_HOPS`.)
+- **An automatic dump before the migrations** [M, owner decision] - the start
+  applies pending migrations before it checks the daily backup, so the backup
+  before an upgrade is a manual step (`deploy/k8s/OPERATOR.md`, step 5).
+  Decide first if a failed dump stops the boot or only logs an error. Two facts
+  for the build: `admin.backup()` writes activity and digest rows, so it cannot
+  run unchanged on an older schema, and retention keeps 14 dumps by count, so a
+  pod that restarts again and again must not write one dump for each restart.
 - **The Postgres service image and Docker Hub's anonymous pull limit** [S,
   owner decision] - every database job pulls `postgres:17-alpine` from Docker
   Hub unauthenticated, three jobs per run, and GitHub's shared runner IPs
@@ -391,7 +398,7 @@ Still open from that review:
 - **G6's evidence pack** - trigger unchanged: worth building when a
   real promotion decision is near, and that needs verdict volume the
   runner has not produced yet (`SKEIN_AGENT_RUNNER` is empty by
-  default, so no deployment runs unattended turns). A promotion
+  default, so only a delegation starts an unattended turn). A promotion
   decision needs what was approved, not how many times. [M]
 
 The suggested order this section carried (manager frame, then CLI,
@@ -930,6 +937,12 @@ were repaired in the same pass. What follows was found and not repaired.
   `mttr_regression` rule reads `current: {'n': 9, 'median_hours': 30.0, 'p85_hours':
   30.0}` in the manager queue. `intervention._finding_receipt` has words for a list and a
   stored row, and none for a group of numbers.
+- **Crew text in an agent's own inbox does not mark the turn** - `my_agent_inbox`
+  and the worklog tool can return a crew task's title and notes, and only
+  `read_comments`, `search_notes` and `get_attention` call `note_scoped_read`. A
+  later remote call or team proposal can then carry that text out. A mark there
+  stops an unattended agent from writing on its own crew task, so decide first
+  what such a turn can still do.
 - **Five invisible marks hide `fb:`** - when five U+FEFF marks, each with a
   blank after it, come before `fb:`, Python counts five words and
   `private_notes.FB_GUARD` does not match. Quick capture says "private

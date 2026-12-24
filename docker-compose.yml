@@ -27,7 +27,7 @@ services:
       POSTGRES_DB: skein
       # The role the app connects as - created by the init script below with
       # NOSUPERUSER, because a superuser can run shell commands on this
-      # container through SQL. /health reports it if the app ever connects as
+      # container through SQL. /api/health reports it if the app ever connects as
       # one anyway.
       SKEIN_APP_USER: skein
       SKEIN_APP_PASSWORD: ${SKEIN_DB_PASSWORD:?set SKEIN_DB_PASSWORD}

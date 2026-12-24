@@ -52,7 +52,7 @@ The frontend root pins these exact dependencies:
 
 - `@miloctl/skein-frontend-host@0.6.20`
 - `@miloctl/skein-extension-api@1.0.0`
-- `next@16.4.5`
+- `next@16.5.3`
 - `react@19.3.0`
 - `react-dom@19.3.0`
 
@@ -101,13 +101,13 @@ The contract does these operations:
 5. It starts the application against the same database.
 6. It compares fresh and upgraded core and Atlas schemas.
 
-The Atlas test suite imports only these public surfaces:
+The Atlas source and its tests import only these public surfaces:
 
 - `app.extensions`
 - `app.public`
 - `app.main.create_app`
 
-The import-boundary test refuses other `app.*` imports.
+The import-boundary test refuses other `app.*` imports in both folders. It skips one file, `backend/tests/oidc_member.py`. That file replaces three functions of the private module `app.oidc` to sign in a member of a directory group. Skein has no public helper for this step, so a core release can break that file.
 
 ## Run backend tests from a copied consumer root
 

@@ -143,6 +143,11 @@ also_copy = [
     ".env.example",
 ]
 
+[tool.coverage.run]
+# The default tracer makes the CI test step about 40% longer. It measures lines
+# only on Python 3.12, and the CI floor counts lines.
+core = "sysmon"
+
 [tool.pytest.ini_options]
 addopts = "-n auto"
 # a bare `pytest` otherwise also collects mutants/tests/ whenever the

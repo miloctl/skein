@@ -153,7 +153,15 @@ def reserved_name_rows() -> list[str]:
     return stuck
 
 
-def refuse_fold_collision(name: str, *, ignore: str = "") -> None:
+def identity_roster() -> list[dict]:
+    """The rows that the wall checks below read. A caller with several checks
+    passes them in, so the checks share one read (routes/deps.py::request_roster).
+    Never pass them to a check that decides a write: that one reads under the
+    identity lock, or two claimants both see the name as free."""
+    return db.query("SELECT name, kind, active FROM users")
+
+
+def refuse_fold_collision(name: str, *, ignore: str = "", roster: list[dict] | None = None) -> None:
     """One folded name, one roster row - checked wherever a row is created OR
     moved. Checked only in ensure_user, rename_user is the back door:
     renaming a human onto an agent's name bricks them at every door,
@@ -167,7 +175,7 @@ def refuse_fold_collision(name: str, *, ignore: str = "") -> None:
     one - and the collision then arrives through the very guard meant to stop
     it. is_agent states the same rule."""
     target = fold(name)
-    for row in db.query("SELECT name, kind FROM users"):
+    for row in identity_roster() if roster is None else roster:
         # The exact name belongs to the callers, which look it up themselves.
         # This guard is for the variants that lookup cannot see.
         if row["name"] in (ignore, name):
@@ -183,10 +191,10 @@ def refuse_fold_collision(name: str, *, ignore: str = "") -> None:
             )
 
 
-def refuse_ambiguous_identity(name: str) -> None:
+def refuse_ambiguous_identity(name: str, roster: list[dict] | None = None) -> None:
     """Fail closed when an upgraded roster already has a folded duplicate."""
     try:
-        refuse_fold_collision(name)
+        refuse_fold_collision(name, roster=roster)
     except ValueError as exc:
         # An exact row with a folded peer is inherited, ambiguous ownership.
         # With no exact row it is an ordinary collision, and its message is
@@ -273,18 +281,18 @@ def reserve_content_identities(slugs: set[str]) -> tuple[set[str], list[dict]]:
     return accepted, conflicts
 
 
-def refuse_human_machine_claim(name: str) -> None:
+def refuse_human_machine_claim(name: str, roster: list[dict] | None = None) -> None:
     """Refuse a human name owned by content, including inherited rows."""
     refuse_authenticated_name(name)
-    refuse_ambiguous_identity(name)
+    refuse_ambiguous_identity(name, roster)
     if fold(name) in _content_machine_claims():
         raise ValueError(IDENTITY_COLLISION)
 
 
-def identity_collision_refusal(name: str) -> str:
+def identity_collision_refusal(name: str, roster: list[dict] | None = None) -> str:
     """Generic perimeter refusal for ambiguous human identity ownership."""
     try:
-        refuse_human_machine_claim(name)
+        refuse_human_machine_claim(name, roster)
     except ValueError as exc:
         return str(exc)
     return ""
@@ -639,17 +647,28 @@ def get_theme(name: str) -> str:
     return row["theme"] if row else ""
 
 
-def is_delegatable_agent_identity(name: str, owner: str) -> bool:
+def delegatable_content() -> set[str]:
+    """Folded content names that can hold a delegated task. No flock: the
+    runner knows personas only, so a flock's turn runs a generic agent under
+    the name of the group."""
+    from . import personas
+
+    return {fold(slug) for slug in personas.delegate_slugs()}
+
+
+def is_delegatable_agent_identity(name: str, owner: str, content: set[str] | None = None) -> bool:
+    """`content` is delegatable_content(), for a caller in a loop: without it
+    each content agent reads all persona files again."""
     if owner in ("", GENERIC_AGENT_OWNER):
         return True
     if owner == "core":
         return name in ROSTER_CORE_AGENT_SUBJECTS
     if owner == CONTENT_OWNER:
-        return fold(name) in _accepted_content_machine_claims()
+        return fold(name) in (delegatable_content() if content is None else content)
     return False
 
 
-def is_agent(name: str) -> bool:
+def is_agent(name: str, roster: list[dict] | None = None) -> bool:
     """Does ANY row with this name belong to an agent?
 
     Case-insensitive, and asking about the SET rather than about one row.
@@ -663,9 +682,8 @@ def is_agent(name: str) -> bool:
         return False
     # Folded in Python: no collation reproduces users.fold, and this wall must
     # agree with resolve_teammate about which names are equal.
-    return any(
-        fold(r["name"]) == target for r in db.query("SELECT name FROM users WHERE kind = 'agent'")
-    )
+    rows = identity_roster() if roster is None else roster
+    return any(r["kind"] == "agent" and fold(r["name"]) == target for r in rows)
 
 
 def is_human(name: str) -> bool:
@@ -696,7 +714,7 @@ def is_content_identity(name: str) -> bool:
     )
 
 
-def is_active(name: str) -> bool:
+def is_active(name: str, roster: list[dict] | None = None) -> bool:
     """Is this identity allowed through a door? True when NO row exists - a
     first-ever sign-in has not been added to the roster yet, and reads never
     mint rows. Folded like is_agent above, or `ALICE` walks past the check that
@@ -705,8 +723,8 @@ def is_active(name: str) -> bool:
     target = fold(name)
     if not target:
         return True
-    rows = [r for r in db.query("SELECT name, active FROM users") if fold(r["name"]) == target]
-    return all(r["active"] for r in rows)
+    rows = identity_roster() if roster is None else roster
+    return all(r["active"] for r in rows if fold(r["name"]) == target)
 
 
 def is_claimable(name: str) -> bool:
@@ -1458,12 +1476,15 @@ def set_active(name: str, active: bool, *, actor: str = "system") -> dict:
                 )
                 # The unattended queue too: a wake left pending would run after
                 # the identity is gone.
-                db.execute(
+                from .agent_wakeups import tell_sponsor
+
+                for wake in db.query(
                     "UPDATE agent_wakeups SET status = 'refused', finished_at = ?,"
                     " rerun_requested = 0, reason = 'agent_unavailable'"
-                    " WHERE agent = ? AND status = 'pending'",
+                    " WHERE agent = ? AND status = 'pending' RETURNING *",
                     (db.now(), name),
-                )
+                ):
+                    tell_sponsor(wake)
             else:
                 db.execute(
                     "UPDATE chat_agent_runs SET status = 'refused', finished_at = ?,"

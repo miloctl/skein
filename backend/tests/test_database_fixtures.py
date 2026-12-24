@@ -534,3 +534,22 @@ def test_health_reports_membership_in_the_host_reaching_roles(monkeypatch):
     assert warnings and "pg_read_server_files" in warnings[0] and "Revoke" in warnings[0]
     monkeypatch.setattr(db, "query", lambda *a, **k: [])
     assert db.privilege_warnings() == []
+
+
+def test_a_database_call_on_the_event_loop_fails_its_test(fresh_db, _loop_queries):
+    """The autouse check reads this list. A coroutine of the application is a
+    fault, also through a sync helper, and one of the test is not."""
+    import asyncio
+
+    source = "def ask(db):\n    db.query('SELECT 1')\nasync def handler(db):\n    ask(db)\n"
+    application: dict = {}
+    exec(compile(source, "/srv/app/probe.py", "exec"), application)  # noqa: S102 - the string above
+
+    async def of_the_test():
+        fresh_db.query("SELECT 1")
+
+    asyncio.run(of_the_test())
+    assert _loop_queries.faults == []
+    asyncio.run(application["handler"](fresh_db))
+    assert _loop_queries.faults[0].startswith("probe.py:handler > probe.py:ask")
+    _loop_queries.faults.clear()

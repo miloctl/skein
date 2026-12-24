@@ -56,6 +56,29 @@ def test_the_boot_log_names_what_a_response_must_not(fresh_db, monkeypatch, capl
     assert "Mars/Olympus" in caplog.text and "typed-secret" in caplog.text
 
 
+def test_the_running_version_is_in_the_log_and_behind_the_perimeter(fresh_db, monkeypatch, caplog):
+    """A new tag with the old digest keeps the old image, and only the version
+    shows it. A migration that stops the boot must not hide it either."""
+    from app.extensions.contracts import SKEIN_CORE_VERSION
+
+    line = f"Skein {SKEIN_CORE_VERSION} starts"
+    caplog.set_level(logging.INFO)
+    with _boot() as client:
+        body = client.get("/api/health", headers={"X-User": "mira"}).json()
+        assert body["version"] == SKEIN_CORE_VERSION
+    assert caplog.messages.count(line) == 1
+
+    caplog.clear()
+
+    def broken():
+        raise RuntimeError("bad migration")
+
+    monkeypatch.setattr(db, "init_db", broken)
+    with pytest.raises(RuntimeError, match="bad migration"), _boot():
+        pass
+    assert line in caplog.messages
+
+
 def test_the_boot_warns_about_a_setting_that_does_not_do_what_it_says(fresh_db, caplog):
     caplog.set_level(logging.WARNING)
     with _boot(auth_mode="api-key", auth_error="", api_token="shared", mcp_user="newcomer"):

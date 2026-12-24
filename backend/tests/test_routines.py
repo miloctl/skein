@@ -533,6 +533,29 @@ def test_a_routine_whose_agent_is_gone_does_not_resume(people, fresh_db):
     assert _row(fresh_db, rid)["status"] == "paused"
 
 
+def test_a_routine_whose_agent_lost_its_tools_pauses_and_says_so(
+    client, fresh_db, monkeypatch, tmp_path
+):
+    """A persona file is read live, so an edit can remove the tools that a
+    delegate needs after the routine was saved. Without the pause the refusal
+    repeats every five minutes and nobody hears it."""
+    from app import config
+    from app.services import routines, users
+
+    users.ensure_user("mira")
+    rid = _routine(agent="technical-writer")["id"]
+    (tmp_path / "technical-writer.md").write_text(
+        "---\nname: Writer\ndescription: Reads only\ntools: field_guide\n---\nRead."
+    )
+    monkeypatch.setattr(config, "PERSONAS_OVERLAY", tmp_path)
+    assert routines.fire_due(rid, _due(fresh_db, rid)) == "paused"
+    assert _tasks(fresh_db, rid) == []
+    assert _row(fresh_db, rid)["paused_reason"] == "fire_refused"
+    assert _notices(fresh_db, "mira", "%could not create or delegate the task. Check the agent%")
+    with pytest.raises(ValueError, match="That agent cannot take routine work"):
+        routines.resume_routine(rid, actor="mira")
+
+
 def test_a_routine_renamed_before_the_locks_waits_for_the_next_tick(people, fresh_db, monkeypatch):
     """A firing reads the names, then locks them. If a rename lands between,
     it holds the wrong identities, and a rename of the new one can deadlock

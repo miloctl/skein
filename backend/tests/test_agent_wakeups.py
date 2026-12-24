@@ -4,6 +4,7 @@ import threading
 import time
 
 import pytest
+from conftest import _delegated_task
 
 
 @pytest.fixture(autouse=True)
@@ -445,6 +446,138 @@ def test_an_unknown_completion_drops_the_delegation_queued_mid_run(fresh_db):
         agent_wakeups.enqueue("backend-architect", 81, requested_by="sponsor")
     agent_wakeups.finish(claim, {"ran": False, "fault": True, "completion_unknown": True})
     assert agent_wakeups.status("backend-architect")["status"] == "completion_unknown"
+
+
+def _told(fresh_db, task: int) -> list[dict]:
+    """The sponsor's notices about how a wake ended."""
+    return fresh_db.query(
+        "SELECT tier, message, link FROM notifications WHERE \"user\" = 'mira'"
+        " AND message LIKE ? ORDER BY id",
+        (f"Task #{task} 'probe' (scout): %",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "says", "again"),
+    [
+        ({"ran": True, "stopped": "limit_turns"}, "step or token limit", True),
+        ({"ran": True, "stopped": "limit_total_tokens"}, "step or token limit", True),
+        ({"ran": True, "stopped": "cancelled"}, "runs were paused", True),
+        ({"ran": True, "outcome": "nothing_filed"}, "filed nothing", True),
+        ({"ran": True, "outcome": "write_refused"}, "Skein refused it", True),
+        ({"ran": True, "outcome": "write_failed"}, "the write failed", True),
+        ({"fault": True, "completion_unknown": True}, "can have written records", True),
+        ({"fault": True, "reason": "could not build: KeyError"}, "before the model turn", True),
+        (
+            {"fault": True, "reason": "the turn failed before any tool ran: X"},
+            "wrote nothing",
+            True,
+        ),
+        ({"fault": True, "reason": "run failed: X"}, "The agent run failed", True),
+        ({"reason": "wake cap"}, "daily cap on automatic agent turns", True),
+        ({"reason": "the daily ceiling of 5 tokens is spent"}, "token budget is spent", True),
+        ({"reason": "a turn for this agent is already running"}, "already running", True),
+        ({"reason": "forbidden on tasks"}, "task authority is forbidden", False),
+        ({"reason": "identity deactivated"}, "it is deactivated", False),
+        ({"reason": "nothing delegated"}, "The agent did not start", False),
+    ],
+)
+def test_a_wake_that_did_not_finish_cleanly_tells_the_sponsor_once(fresh_db, result, says, again):
+    """The last thing a sponsor heard was that the agent started. The reason
+    was on the task panel only, for whoever opened it."""
+    from app.services import agent_wakeups
+
+    task = _delegated_task(fresh_db)
+    claim = agent_wakeups.claim_next()
+    agent_wakeups.finish(claim, {"ran": False, "fault": False, **result})
+    agent_wakeups.finish(claim, {"ran": False, "fault": False, **result})  # a stale finisher
+
+    (notice,) = _told(fresh_db, task)
+    assert notice["tier"] == "digest" and notice["link"] == f"?task={task}"
+    assert says in notice["message"]
+    # the one act that starts another turn, and only where it can work
+    assert ("write @scout in a comment on the task" in notice["message"]) is again
+
+
+@pytest.mark.parametrize("error", ["", "SKEIN_MODEL_PROVIDER=openai requires a key"])
+def test_a_missing_provider_is_told_only_when_it_is_a_fault(fresh_db, monkeypatch, error):
+    """A deployment with no provider by choice works, and there each delegation
+    ends this way."""
+    from app import config
+    from app.services import agent_wakeups
+
+    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", error)
+    task = _delegated_task(fresh_db)
+    refused = {"ran": False, "fault": False, "reason": "no model provider - sweep only"}
+    agent_wakeups.finish(agent_wakeups.claim_next(), refused)
+    told = [notice["message"] for notice in _told(fresh_db, task)]
+    assert len(told) == bool(error)
+    assert all("no model provider is available" in message for message in told)
+
+
+@pytest.mark.parametrize("ending", ["clean", "paused", "rerun", "taken back", "moved", "closed"])
+def test_a_wake_with_nothing_to_tell_stays_silent(fresh_db, ending):
+    from app.services import agent_wakeups, delegation, work
+
+    task = _delegated_task(fresh_db)
+    claim = agent_wakeups.claim_next()
+    result = {"ran": True, "fault": False, "outcome": "nothing_filed"}
+    if ending == "clean":
+        result.pop("outcome")
+    elif ending == "paused":
+        result = {"ran": False, "fault": False, "paused": True}
+    elif ending == "rerun":
+        # the agent gets another turn over the same inbox
+        with fresh_db.transaction():
+            agent_wakeups.enqueue("scout", task, requested_by="mira")
+    elif ending == "taken back":
+        work.update_task(task, assignee="mira", actor="mira")
+    elif ending == "moved":
+        _mint(fresh_db, "bard", "agent")
+        delegation.delegate_task(task, "bard", "mira", actor="mira")
+    else:
+        work.update_task(task, status="done", actor="mira")
+    agent_wakeups.finish(claim, result)
+    assert _told(fresh_db, task) == []
+
+
+def test_a_turn_that_handed_the_work_in_needs_no_second_notice(fresh_db):
+    """The sponsor already holds the request for a verdict. A wake that did
+    not start is another matter: somebody asked the agent about that work."""
+    from app.services import agent_wakeups, comments, delegation
+
+    task = _delegated_task(fresh_db)
+    claim = agent_wakeups.claim_next()
+    delegation.submit_completion(task, "the probe is written", actor="scout")
+    agent_wakeups.finish(claim, {"ran": True, "fault": False, "stopped": "limit_turns"})
+    assert _told(fresh_db, task) == []
+
+    comments.add_comment("@scout which file is it in?", task_id=task, actor="mira")
+    agent_wakeups.finish(
+        agent_wakeups.claim_next(), {"ran": False, "fault": False, "reason": "wake cap"}
+    )
+    assert len(_told(fresh_db, task)) == 1
+
+
+def test_a_wake_lost_with_its_process_tells_the_sponsor_once(fresh_db):
+    from app.services import agent_wakeups
+
+    task = _delegated_task(fresh_db)
+    assert agent_wakeups.claim_next()
+    fresh_db.execute("UPDATE agent_wakeups SET lease_until = ''")
+    assert agent_wakeups.reclaim_expired() == 1
+    assert agent_wakeups.reclaim_expired() == 0
+    (notice,) = _told(fresh_db, task)
+    assert "can have written records" in notice["message"]
+
+
+def test_a_deactivated_agent_tells_the_sponsor_of_its_queued_task(fresh_db):
+    from app.services import users
+
+    task = _delegated_task(fresh_db)
+    users.set_active("scout", False, actor="mira")
+    (notice,) = _told(fresh_db, task)
+    assert "it is deactivated" in notice["message"]
 
 
 def _two_wakes(fresh_db, monkeypatch) -> list[str]:
