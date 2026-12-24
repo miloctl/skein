@@ -18,18 +18,27 @@ keeps its existing `minimum_core` and needs no change.
 
 ### Contracts
 
-- `JobExecutionContext.run_id` is now different for each scheduled run of a cron job. Before, it was the number of the UTC time window, so two runs could have the same value (see Behavior). It is an idempotency key: use it as it is, and do not parse it. Extension API 1.0.0 is unchanged.
+- `JobExecutionContext.run_id` is now different for each scheduled run. Before, it ended in the number of a UTC time window, so two runs could have the same value (see Behavior). It is an idempotency key: use it as it is, and do not parse it. Extension API 1.0.0 is unchanged.
 
 ### Behavior
 
-- A comment, a meeting agenda or a report that names a finding (`finding #12`) no longer shows the finding's text to a reader when a workplace rule denies the promise, question, task or engagement that the text quotes. Before, the link carried the text, and only the finding was checked. The reference stays in the comment as plain text. Without workplace rules, nothing changes.
+- A comment, a meeting agenda or a report that names a finding (`finding #12`) no longer shows the finding's text to a reader when a workplace rule denies the promise, question, task, meeting or engagement that the text quotes. Before, the link carried the text, and only the finding was checked. The reference stays in the comment as plain text. The same applies if the quoted record was deleted, or if the reader cannot read it. A finding about a series of meetings follows the same rule there and on the manager's queue: the reader must be able to read each meeting. A finding of that kind from before the upgrade no longer shows in those two places. If the series still has no outcome, Skein makes a new finding in the next week.
 - The reply of a flock, a slash command or a refused message in chat now tells a proxy to pass it on as it arrives, as the reply of a normal message already did. Before, an nginx proxy with its default settings held it back until the last member had answered. An OpenShift route was not affected.
-- A bad value in `SKEIN_EMBED_MIN_SCORE`, or a `SKEIN_TZ` that stops at a region such as `America/Argentina`, no longer stops the server from starting. A bad score turns semantic search off and a bad zone gives UTC, and `/api/health` reports each one. Before, `nan` as the score also removed the limit in silence.
-- A bad value in an agent limit is now reported on `/api/health` and the Agents page: `SKEIN_AGENT_DAILY_TOKENS`, `SKEIN_AGENT_WAKES_PER_DAY`, the three `SKEIN_AGENT_RUN_*` settings and the two `SKEIN_OFFLOAD_*` settings. Before, Skein used the default and said nothing. The default of the daily token limit is no limit, so a typo there removed the limit. After the upgrade, read `/api/health` once.
-- A scheduled job of a private package no longer misses a run when the clocks change. A daily job at 19:30 in New York did not run on the day after daylight time started, and its status stayed green. The same applies to each daily job whose time crosses midnight UTC when the clocks change. The jobs of Skein itself were not affected.
+- A bad value in `SKEIN_EMBED_MIN_SCORE`, or a `SKEIN_TZ` that stops at a region such as `America/Argentina`, no longer stops the server from starting. A bad zone gives UTC, and `/api/health` reports it. A bad score turns semantic search off, and `/api/health` reports it if semantic search is set up. Before, `nan` as the score also removed the limit in silence.
+- A bad value in an agent limit is now reported on `/api/health` and the Agents page: `SKEIN_AGENT_DAILY_TOKENS`, `SKEIN_AGENT_WAKES_PER_DAY`, the three `SKEIN_AGENT_RUN_*` settings and the two `SKEIN_OFFLOAD_*` settings. Before, Skein used the default and said nothing. The default of the daily token limit is no limit, so a typo there removed the limit. The same report now covers an offload preview that is not smaller than the offload limit. Skein then ignores both values.
+- A scheduled job of a private package no longer misses a run when the clocks change. A daily job at 19:30 in New York did not run on the day that daylight time started, and its status stayed green. The same applies to each daily job whose time crosses midnight UTC when the clocks change. The jobs of Skein itself were not affected. In the hour that autumn repeats, a cron job that runs at each hour of the day runs in both passes. Any other cron job runs in the first pass only.
+- An interval job of a private package now runs at each interval. Before, one that did not set `period_hours` ran one time in 24 hours, because Skein counted the runs by that value.
+- If two workers run a private cron job that has a random delay (`jitter`), it runs one time and not two. A cron job with two runs in one minute runs two times and not one.
+- A scheduled job that has not claimed its run when the server stops does not run. Before, it could run after the shutdown had ended all other work. The next start runs it if the job catches up.
+- A chat message no longer makes other open chat replies wait while Skein reads a limit or a lease from the database. The same applies to a call to a remote tool, while Skein checks the rules and records the call.
+- A report that names a meeting (`event #3`) now links it for a reader who can open the meeting.
+- `create_app(settings)` now uses the `thread_pool` and `tool_threads` of those settings. Before, it used the environment's values.
 - If `SKEIN_MAX_TOKENS` is not a whole number, the message now says that no model runs until you correct it. Before, it said that a default of 4096 was in use.
 
 ### Operations
+
+- After the upgrade, read `/api/health` once. It can report a bad value that an earlier version ignored in silence (see Behavior).
+- Stop the old server before you start the new one, as the shipped deployment does (`strategy: Recreate`). This matters for two kinds of private job: an interval job without `period_hours`, and a cron job with a random delay. If both servers run at the same time, such a job can run one time on each. If it also has `catch_up`, it can run one more time at the first start after the upgrade. The jobs of Skein itself are not affected.
 
 ## 0.6.20 - 2026-12-23
 

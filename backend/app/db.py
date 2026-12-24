@@ -778,8 +778,8 @@ def savepoint() -> Iterator[None]:
 
 
 # One process applies the migrations at a time. The number must only be stable
-# and used nowhere else.
-_MIGRATION_LOCK = 4_216_017  # int4, see _advisory
+# and used nowhere else. It must fit an int4.
+_MIGRATION_LOCK = 4_216_017
 
 
 @contextmanager
@@ -913,9 +913,11 @@ def claim_job(job: str, run_key: str, *, lease_seconds: int = 0) -> str | bool:
     """A permanent receipt, or a unique token for one leased acquisition."""
     from .services import leases
 
+    # The token first, because it refuses after the shutdown. until() asks the
+    # database, and that opens the closed pool again.
+    token = leases.new_token() if lease_seconds else ""
     lease = leases.until(lease_seconds) if lease_seconds else ""
     owner = leases.PROCESS_ID if lease_seconds else ""
-    token = leases.new_token() if lease_seconds else ""
     claimed = (
         execute_rowcount(
             "INSERT INTO job_runs (job, run_key, created_at, lease_owner, lease_until, lease_token)"
@@ -1027,7 +1029,7 @@ UNCHAINED_FALLBACKS = "activity_unchained_fallbacks"
 # hold_activity_chain() is the exception and takes it first. Its transaction
 # can write only what no appender locks before this one: today, activity rows
 # and their app_settings marks.
-_ACTIVITY_LOCK = 4_216_018  # int4, see _advisory
+_ACTIVITY_LOCK = 4_216_018  # must fit an int4
 _ACTIVITY_FALLBACK_LOCK = 4_216_019
 
 

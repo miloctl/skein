@@ -921,11 +921,6 @@ were repaired in the same pass. What follows was found and not repaired.
 
 ## Found by the pre-merge council (2026-12-23)
 
-- **A finding about a meeting names it to a reader whom a workplace rule
-  denies** - `insights._r_meeting_no_outcome` stores the title and no event
-  id, so `intervention._quoted_record` has nothing to judge, and the manager
-  queue shows the title. Store the ids of the events, and require permission
-  for each. Trigger: a deployment with a rule that denies single events.
 - **A late flock writes into a new chat with the same id** - the owner
   deletes a chat while a flock answers, then starts one with the same id (the
   default chat keeps its id). `flocks.record_trace`, `chat_threads.log_message`

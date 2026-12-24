@@ -36,8 +36,17 @@ class LeaseLost(RuntimeError):
         )
 
 
+class Closed(LeaseLost):
+    """The server is stopping, so no new work can start."""
+
+
 def new_token() -> str:
-    return f"{_generation}:{uuid4().hex}"
+    # The token first: stop() sets the flag before it changes the generation.
+    # In the other order, a claim that races it gets a valid token.
+    token = f"{_generation}:{uuid4().hex}"
+    if _stop.is_set():
+        raise Closed()
+    return token
 
 
 def _current(token: str) -> bool:
@@ -89,14 +98,18 @@ def tracked(token: str, *, table: str) -> Iterator[None]:
 
 
 @contextmanager
-def held(token: str, *, table: str = "job_runs") -> Iterator[None]:
-    """Register the real worker lifetime and inherit every enclosing fence."""
+def held(token: str, *, table: str = "job_runs", preflight: bool = True) -> Iterator[None]:
+    """Register the real worker lifetime and inherit every enclosing fence.
+
+    A caller on the event loop passes preflight=False and runs check() on a
+    worker thread: a wait for a connection there stops every chat stream."""
     if db.in_transaction():
         raise RuntimeError("execution ownership must precede the domain transaction")
     with tracked(token, table=table):
         context_token = _guards.set(tuple(sorted({*_guards.get(), (table, token)})))
         try:
-            check()
+            if preflight:
+                check()
             yield
         finally:
             # ASGI can finalize an abandoned generator in a different context.
@@ -241,11 +254,12 @@ def start(*, wake_kicks: bool, recover: bool = True) -> dict:
 def stop(timeout: float = 5.0) -> None:
     """Call after drains stop. Revoke any daemon that outlives the lifespan."""
     global _thread, _sweeper, _recovery, _generation
+    # Before the generation changes (new_token).
+    _stop.set()
     # Revoke copied contexts even if PostgreSQL is unavailable or an old tool
     # still holds its acquisition row. Its transaction must not commit later.
     _generation = uuid4().hex
     _recovery = False
-    _stop.set()
     for thread in (_thread, _sweeper):
         if thread is not None:
             thread.join(timeout)

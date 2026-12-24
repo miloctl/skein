@@ -237,6 +237,60 @@ def test_a_failed_audit_row_still_reports_the_completed_write(fresh_db, monkeypa
     assert remote.called and result["status"] == "success"
 
 
+@pytest.mark.parametrize(
+    ("level", "scoped"), [("autonomous", False), ("autonomous", True), ("forbidden", False)]
+)
+def test_a_remote_write_asks_the_database_off_the_event_loop(fresh_db, monkeypatch, level, scoped):
+    import threading
+
+    from conftest import watch_loop_queries
+
+    from app.services import delegation, users
+
+    users.ensure_user("boss")
+    delegation.set_authority("scout", "mcp-tool", level, actor="boss")
+    seen = watch_loop_queries(monkeypatch, threading.get_ident())
+    remote, _result = _run("write", scoped=scoped, agent="scout")
+    assert remote.called is (level == "autonomous" and not scoped)
+    # the helper itself builds a viewer on this thread
+    assert {chain for chain in seen if "mcp_tools.py" in chain} == set()
+    audited = "SELECT COUNT(*) AS n FROM activity WHERE action = 'external_tool'"
+    assert fresh_db.query_one(audited)["n"] == 1
+
+
+def test_a_stop_after_a_remote_write_keeps_its_audit_row(fresh_db, monkeypatch):
+    """The write ran. When the stop arrives, its row can still wait for a free
+    worker, and a cancelled wait takes it out of the queue."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import anyio.to_thread
+
+    from app.services import delegation, users
+
+    async def answers_while_every_worker_is_busy(self, tool_use, invocation_state, **kwargs):
+        self.called = True
+        gate, loop = threading.Event(), asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 1
+        self.busy = [
+            loop.run_in_executor(None, gate.wait, 5),
+            asyncio.ensure_future(anyio.to_thread.run_sync(gate.wait, 5)),
+        ]
+        await asyncio.sleep(0)
+        loop.call_later(0.1, asyncio.current_task().cancel)
+        loop.call_later(0.3, gate.set)
+        yield {"toolUseId": tool_use["toolUseId"], "status": "success", "content": []}
+
+    users.ensure_user("boss")
+    delegation.set_authority("scout", "mcp-tool", "autonomous", actor="boss")
+    monkeypatch.setattr(_Remote, "stream", answers_while_every_worker_is_busy)
+    with pytest.raises(asyncio.CancelledError):
+        _run("write", scoped=False, agent="scout")
+    row = fresh_db.query_one("SELECT detail FROM activity WHERE action = 'external_tool'")
+    assert row and "completed" in row["detail"]
+
+
 def test_the_authority_card_offers_remote_tools(client):
     entities = client.get("/api/agents/entities").json()["entities"]
     assert any(e["entity"] == "mcp-tool" and e["label"] != "mcp-tool" for e in entities)

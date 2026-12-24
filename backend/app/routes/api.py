@@ -1330,6 +1330,7 @@ _ARTIFACT_THREAD_DESTINATIONS = {
     "lesson": ("skein.rest.get.lessons", "lessons", False, True),
     "finding": ("skein.rest.get.insights", "insights", False, False),
     "intake": ("skein.rest.get.intake", "intake", False, True),
+    "event": ("skein.rest.get.events", "events", True, True),
 }
 
 

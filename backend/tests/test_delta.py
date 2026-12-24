@@ -553,6 +553,11 @@ def test_chat_delta_is_non_consuming(client):
     text = str(first)
     assert "Recent changes" in text
     assert "last looked" not in text
+    # a headline with no receipt under it is a claim nobody can check
+    for item in delta.brief("ava", _viewer())["items"]:
+        assert item["receipts"]
+        shown = "\n".join([item["headline"], *(f"  - {r['message']}" for r in item["receipts"])])
+        assert shown in first[-1]["data"]
     assert db.query("SELECT * FROM app_settings ORDER BY key") == before
 
 

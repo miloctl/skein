@@ -9,6 +9,7 @@ receipt - is pinned here instead.
 
 import asyncio
 import json
+import threading
 
 import pytest
 
@@ -956,14 +957,14 @@ def test_the_deadline_bounds_the_whole_answer_not_each_piece(real_provider, monk
     no more tools for a turn that has moved on."""
     from app.services import tuning
 
-    monkeypatch.setattr(tuning, "member_deadline", lambda: 0.2)
+    monkeypatch.setattr(tuning, "member_deadline", lambda: 0.5)
     stopped: list[bool] = []
 
     class Dribbles(_Answering):
         async def stream_async(self, message):
             try:
-                for _ in range(40):
-                    await asyncio.sleep(0.05)
+                for _ in range(200):
+                    await asyncio.sleep(0.01)
                     yield {"data": "word "}
             except asyncio.CancelledError:
                 stopped.append(True)
@@ -1174,13 +1175,29 @@ def test_a_rate_limited_consult_returns_the_refusal(real_provider, monkeypatch):
     built = []
     monkeypatch.setattr(team_agent, "build_agent", lambda *a, **k: built.append(1) or _Answering())
 
+    asked_on = []
+
     def refuse(surface, user, cost=1):
+        asked_on.append(threading.get_ident())
         raise ratelimit.RateLimited("chat is over its limit. Wait 60 seconds.", 60)
 
     monkeypatch.setattr(ratelimit, "check", refuse)
     out = json.loads(asyncio.run(_drain(consult("code-reviewer", "q")))[-1])
+    assert asked_on and threading.get_ident() not in asked_on, "the cap reads the database"
     assert "over its limit" in out["error"]
     assert not built, "a refused consult still built (and would have run) the specialist"
+
+
+def test_a_consult_asks_the_database_off_the_event_loop(real_provider, monkeypatch):
+    from conftest import watch_loop_queries
+
+    agent = team_agent.build_agent("t-loop")
+    consult = _consult_tool(agent)
+    monkeypatch.setattr(team_agent, "build_agent", lambda *a, **k: _Answering())
+    seen = watch_loop_queries(monkeypatch, threading.get_ident())
+    events = asyncio.run(_drain(consult("code-reviewer", "q")))
+    assert json.loads(events[-1])["answer"]
+    assert seen == set()
 
 
 def test_a_held_slug_returns_the_error_instead_of_raising(real_provider, monkeypatch):

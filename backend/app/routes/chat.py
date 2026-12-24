@@ -885,7 +885,7 @@ async def _run_member(
         # Without a deadline, a provider that accepts the connection and never
         # answers holds this task, a worker and the reader's stream, and hides
         # the members that did answer.
-        async with asyncio.timeout(_member_deadline()):
+        async with asyncio.timeout(await run_in_threadpool(_member_deadline)):
             async for event in agent.stream_async(message):
                 if "data" in event:
                     out.put_nowait({"type": "text", "text": event["data"]})
@@ -1102,7 +1102,7 @@ async def _flock_stream(
                 # A member's deadline, for the same reason: a merge that never
                 # answers holds the stream open after every member has
                 # finished.
-                async with asyncio.timeout(_member_deadline()):
+                async with asyncio.timeout(await run_in_threadpool(_member_deadline)):
                     async for event in synth.stream_async(f"Question: {message}\n{merged}"):
                         if "data" in event:
                             transcript.append(event["data"])
@@ -1174,8 +1174,8 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
     # Database work in this route goes through run_in_threadpool: the coroutine
     # and its generators run on the event loop of every open stream, so one
     # blocking call stops them all.
-    ratelimit.check("chat", user)
-    subject = subject_for(request, user)
+    await run_in_threadpool(ratelimit.check, "chat", user)
+    subject = await run_in_threadpool(subject_for, request, user)
     # the transcript uses the base thread id, which every persona session
     # shares
     ui_thread = re.sub(r"[^A-Za-z0-9_-]", "", req.thread_id)[:64]
@@ -1344,11 +1344,6 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                 # A follow-up question goes to the agent, so its session needs
                 # this exchange. Not during an agent turn: its in-memory
                 # message index collides with these rows.
-                #
-                # Accepted: an agent turn that starts between this check and
-                # the write still races, and one exchange is overwritten. To
-                # close that, the SDK's writes must be in our transaction for a
-                # whole turn.
                 if chat_threads.model_turn_active(ui_thread):
                     logging.getLogger("skein.chat").info(
                         "session bridge skipped, agent turn in flight (thread=%s)", ui_thread
@@ -1405,7 +1400,8 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         # many `chat` slots. The check at the top already took one. Not in the
         # `try` above: its `except ValueError` turns the cap into text, and
         # this route answers it with a 429.
-        ratelimit.check(
+        await run_in_threadpool(
+            ratelimit.check,
             "chat",
             user,
             cost=len(flock_def["members"]) + int(flock_def["synthesis"]) - 1,
@@ -1490,7 +1486,8 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
         # its own sentence: a turn that still runs is not a busy database
         raise HTTPException(status_code=503, detail=str(exc), headers={"Retry-After": "5"}) from exc
     try:
-        with leases.held(turn_key):
+        with leases.held(turn_key, preflight=False):
+            await run_in_threadpool(leases.check)
             # build_agent reads the whole session transcript from the database
             agent = await run_in_threadpool(
                 build_agent,
@@ -1526,9 +1523,19 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
 
         return _event_stream(error_stream())
 
+    released = False
+
+    def _release_turn() -> None:
+        nonlocal released
+        if not released:
+            with contextlib.suppress(Exception):
+                chat_threads.finish_model_turn(thread_id, turn_key)
+                released = True
+
     async def stream():
         try:
-            with leases.held(turn_key):
+            with leases.held(turn_key, preflight=False):
+                await run_in_threadpool(leases.check)
                 seen_tools: set[str] = set()
                 # `headed`: the tool calls whose section has a heading.
                 # `consulted`: who answered, so the turn guard does not report
@@ -1712,6 +1719,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                     await run_in_threadpool(_close_turn)
                     # before the done frame, never after: _summarize_title says why
                     await _summarize_title(ui_thread, user)
+                    await run_in_threadpool(_release_turn)
                 except Exception as exc:  # surface model/config errors to the UI
                     logging.getLogger("skein.chat").warning(
                         "chat stream failed (thread=%s user=%s error=%s)",
@@ -1723,6 +1731,7 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                     transcript.append(f"\n\n> {fault}\n")
                     yield _sse({"type": "error", "message": fault})
                     await run_in_threadpool(_close_turn)
+                    await run_in_threadpool(_release_turn)
                 finally:
                     # An abandoned stream is finalized in another context,
                     # where reset raises. The identity is per task, so it
@@ -1738,21 +1747,18 @@ async def chat(req: ChatRequest, request: Request, user: CurrentUser, viewer: Vi
                         pass
                     # Sync, for a stopped stream: an await in a cancelled scope
                     # raises, and the usage row and the partial answer are
-                    # lost. After a normal close, _close_turn's flag makes this
-                    # do nothing.
+                    # lost. After a normal close, the flags make both do
+                    # nothing.
                     try:
                         _close_turn()
                     finally:
-                        with contextlib.suppress(Exception):
-                            chat_threads.finish_model_turn(thread_id, turn_key)
+                        _release_turn()
                 yield _sse({"type": "done"})
         finally:
             # For a stop on an await before the inner finally (the masthead,
             # the user row, the consult budget), where nothing else releases
-            # the lock. The release checks its token, so a second one does
-            # nothing.
-            with contextlib.suppress(Exception):
-                chat_threads.finish_model_turn(thread_id, turn_key)
+            # the lock.
+            _release_turn()
 
     # When a client leaves while the agent is built, the generator never starts,
     # and no finally in it runs. A lock that stays held answers every resend

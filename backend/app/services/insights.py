@@ -1247,8 +1247,8 @@ def _r_meeting_no_outcome() -> list[dict]:
         " AND starts_at >= ? AND starts_at < ?",
         (since, _iso(_today())),
     ):
-        g = series.setdefault(row["title"], {"instances": 0, "hours": 0.0, "timed": 0})
-        g["instances"] += 1
+        g = series.setdefault(row["title"], {"ids": [], "hours": 0.0, "timed": 0})
+        g["ids"].append(row["id"])
         start, end = row["starts_at"] or "", row["ends_at"] or ""
         if "T" not in start or "T" not in end:
             continue
@@ -1261,7 +1261,7 @@ def _r_meeting_no_outcome() -> list[dict]:
 
     out = []
     for title, g in series.items():
-        if g["instances"] < OUTCOME_SILENT_WEEKS:
+        if len(g["ids"]) < OUTCOME_SILENT_WEEKS:
             continue
         if names_someone(title, roster):
             continue
@@ -1271,16 +1271,18 @@ def _r_meeting_no_outcome() -> list[dict]:
             _finding(
                 "meeting_no_outcome",
                 "medium",
-                f'"{title[:60]}" ran {g["instances"]} times in'
+                f'"{title[:60]}" ran {len(g["ids"])} times in'
                 f" {OUTCOME_SILENT_WEEKS} weeks with no outcome recorded."
                 f"{cost} Record what came out of it, or cancel the series.",
                 {
                     "title": title[:120],
-                    "instances": g["instances"],
+                    # who can read the title (refs.findings_to_show)
+                    "event_ids": g["ids"],
+                    "instances": len(g["ids"]),
                     "attendee_hours": hours,
                     "instances_timed": g["timed"],
                 },
-                n=int(g["instances"]),
+                n=len(g["ids"]),
                 window=f"{OUTCOME_SILENT_WEEKS}w",
                 subject=f"meeting-{title[:60]}",
             )

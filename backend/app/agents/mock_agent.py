@@ -61,14 +61,16 @@ class MockAgent:
 
         yield {"current_tool_use": {"toolUseId": "mock-capture", "name": "capture"}}
         try:
-            ratelimit.check("capture", self.user)
+            await run_in_threadpool(ratelimit.check, "capture", self.user)
             # The gate decides on the agent, and the content is the person's
             # own words. Attributed to the agent, "q: @mira ..." reaches Mira
             # as a question the agent asked.
             agent_actor = self.persona or "agent"
             # the default of a REST capture (routes/api.py::_personal_default)
             tier = scope.PRIVATE if strong_requester() else scope.WORKSPACE
-            kind, entity, payload = capture.plan(text, actor=self.user, origin="agent")
+            kind, entity, payload = await run_in_threadpool(
+                capture.plan, text, actor=self.user, origin="agent"
+            )
             payload["visibility"] = tier
             # off the event loop, which carries every open chat stream
             encoded = await run_in_threadpool(

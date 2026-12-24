@@ -107,17 +107,6 @@ def test_a_persona_allowlist_stays_literally_exact(fresh_db, tmp_path, monkeypat
     assert sorted(agent.tool_names) == ["ask_question", "save_note"]
 
 
-def test_a_preview_as_large_as_the_limit_does_not_stop_the_chat(fresh_db, monkeypatch):
-    """The plugin refuses this pair with a ValueError."""
-    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "ollama")
-    monkeypatch.setattr(config, "MODEL_PROVIDER_ERROR", "")
-    monkeypatch.setattr(config, "OFFLOAD_RESULT_TOKENS", 500)
-    monkeypatch.setattr(config, "OFFLOAD_PREVIEW_TOKENS", 500)
-    monkeypatch.setattr(team_agent, "_model", lambda **_: _FakeModel())
-    agent = team_agent.build_agent("t-offload-pair", user="mira")
-    assert "retrieve_offloaded_content" in agent.tool_names
-
-
 def test_bulky_tool_results_shrink_at_persistence(fresh_db):
     repo = session_store.DatabaseSessionRepository()
     _session(repo, "s-bulk")

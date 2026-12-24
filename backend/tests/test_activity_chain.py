@@ -1694,6 +1694,7 @@ def test_a_stuck_ledger_lock_does_not_hold_a_finished_write(fresh_db, monkeypatc
 def test_a_fallback_row_waits_for_an_adoption_that_counts_them(fresh_db, monkeypatch):
     """Without the wait, adoption can take the row before its count, and the
     late count then explains a row that no fallback wrote."""
+    from conftest import wait_for_lock_waiter
 
     def no_chain(*_args, **_kwargs):
         raise LockNotAvailable("forced fallback")
@@ -1704,7 +1705,8 @@ def test_a_fallback_row_waits_for_an_adoption_that_counts_them(fresh_db, monkeyp
     with db.transaction():
         db.hold_activity_fallbacks()
         writer.start()
-        assert not done.wait(0.5)
+        wait_for_lock_waiter()
+        assert not done.is_set()
     assert done.wait(5)
     writer.join(5)
 

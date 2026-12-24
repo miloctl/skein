@@ -7,9 +7,11 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 from .. import config, db
 from . import leases
@@ -354,18 +356,31 @@ def _outcome_detail(result: object) -> str:
     return str(result)
 
 
+_firing: ContextVar[str] = ContextVar("skein_job_firing", default="")
+
+
+def current_firing() -> str:
+    """The firing that run_job claimed for the body that runs now.
+
+    A handler uses it as its idempotency key. Read from the clock a second
+    time, two firings can get one key, and the second one does nothing."""
+    return _firing.get() or uuid4().hex
+
+
 def fire_key(spec: JobSpec, now: datetime | None = None) -> str:
     """The firing this run stands for, agreed by every process.
 
     A cron job keys on its latest scheduled time, so two processes firing
     together and a boot catch-up hours later all name the same run. An
     interval job fires relative to each process's own start, so it keys on
-    the period window instead."""
+    the interval window instead."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     if spec.trigger.get("trigger") == "cron":
         from apscheduler.triggers.cron import CronTrigger
 
-        fields = {k: v for k, v in spec.trigger.items() if k != "trigger"}
+        # Without jitter: APScheduler draws it again for each trigger, so two
+        # processes get two keys for one firing, and both run it.
+        fields = {k: v for k, v in spec.trigger.items() if k not in ("trigger", "jitter")}
         fields.setdefault("timezone", spec.timezone or config.TZ_NAME)
         trigger = CronTrigger(**fields)
         # Two periods back: at 06:00, a 07:00-and-15:00 job last fired 15 hours
@@ -378,9 +393,20 @@ def fire_key(spec: JobSpec, now: datetime | None = None) -> str:
             # firing forever.
             cursor = fire.astimezone(UTC) + timedelta(seconds=1)
         if latest is not None:
-            return latest.isoformat(timespec="minutes")
-    seconds = max(int(spec.period_hours * 3600), 60)
-    return str(int(now.timestamp()) // seconds)
+            at = {f.name: f for f in trigger.fields}
+            # Autumn repeats an hour. A job at each hour of the day has two
+            # firings there, and any other job has one.
+            hourly = all(at["hour"].get_next_value(latest.replace(hour=h)) == h for h in range(24))
+            if latest.fold and not hourly:
+                latest = latest.replace(fold=0)
+            # The first firing of a minute has no seconds in its name, as in
+            # 0.6.20: with another name, an old and a new server both run it.
+            first = at["second"].get_next_value(latest.replace(second=0))
+            return latest.isoformat(timespec="minutes" if latest.second == first else "seconds")
+    units = ("weeks", "days", "hours", "minutes", "seconds")
+    every = timedelta(**{unit: spec.trigger[unit] for unit in units if unit in spec.trigger})
+    window = every or timedelta(hours=spec.period_hours)
+    return str(timedelta(seconds=now.timestamp()) // window)
 
 
 def run_job(spec: JobSpec) -> None:
@@ -391,8 +417,10 @@ def run_job(spec: JobSpec) -> None:
     because an exception cannot undo an external effect. Acquisition failures
     never escape into startup or the scheduler."""
     active = None
+    firing = None
     try:
         key = fire_key(spec)
+        firing = _firing.set(key)
         active = db.claim_job(f"active:{spec.name}", "running", lease_seconds=leases.LEASE_SECONDS)
         if not active:
             log.info("job %s: skipped, another firing is running", spec.name)
@@ -402,11 +430,17 @@ def run_job(spec: JobSpec) -> None:
                 _run_retryable(spec, key)
             else:
                 _run_once(spec, key)
+    except leases.Closed:
+        # No outcome row: it opens the closed pool again. The next start runs
+        # this firing if the job catches up.
+        log.info("job %s: skipped, the server is stopping", spec.name)
     except Exception as exc:
         with contextlib.suppress(Exception):
             record_outcome(spec.name, "error", f"{type(exc).__name__}: {exc}")
         log.exception("job %s: acquisition or settlement failed", spec.name)
     finally:
+        if firing:
+            _firing.reset(firing)
         if active:
             try:
                 db.release_job(f"active:{spec.name}", "running", active)

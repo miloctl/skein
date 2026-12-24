@@ -1037,9 +1037,8 @@ if CONTEXT_STRATEGY not in CONTEXT_STRATEGIES:
 
 
 def _ctx_num(name: str, default, cast, low=None, high=None):
-    """Operator input parsed the same way MAX_TOKENS is: a bad value degrades
-    to the default and says so, rather than raising at import and taking the
-    REST API down with it.
+    """A bad value degrades to the default and says so, rather than raising at
+    import and taking the REST API down with it.
 
     Range-checked HERE rather than left to the SDK. Out of range, the managers
     either raise at construction (a negative window: every chat turn fails
@@ -1056,19 +1055,26 @@ def _ctx_num(name: str, default, cast, low=None, high=None):
         # nan passes every < and > check. isfinite() raises OverflowError for a
         # 309-digit integer.
         if not math.isfinite(value):
-            _CONTEXT_FAULTS.append(f"{name} is not a real number. Skein uses {default}.")
+            _CONTEXT_FAULTS.append(
+                f"{name} is not a real number. Skein ignores it. The default is {default}."
+            )
             return default
     except (ValueError, OverflowError):
-        _CONTEXT_FAULTS.append(f"{name} is not a usable number. Skein uses {default}.")
+        _CONTEXT_FAULTS.append(
+            f"{name} is not a usable number. Skein ignores it. The default is {default}."
+        )
         return default
     if (low is not None and value < low) or (high is not None and value > high):
         bounds = f"{low} to {high}" if high is not None else f"{low} or more"
-        _CONTEXT_FAULTS.append(f"{name}={value} is outside {bounds}. Skein uses {default}.")
+        _CONTEXT_FAULTS.append(
+            f"{name}={value} is outside {bounds}. Skein ignores it. The default is {default}."
+        )
         return default
     return value
 
 
-# Counts messages, not tokens. 0 clears the history on each reduction.
+# Counts messages, not tokens. 0 is refused: the SDK then clears the history
+# on each reduction.
 CONTEXT_WINDOW_MESSAGES = _ctx_num("SKEIN_CONTEXT_WINDOW_MESSAGES", 40, int, low=1)
 # A fault, not a fallback: read in silence, the old name works until the
 # fallback is deleted, and the window then changes with no report.
@@ -1163,6 +1169,13 @@ AGENT_RUN_TOKENS = _ctx_num("SKEIN_AGENT_RUN_TOKENS", 200_000, int, low=1_000, h
 # its own tool list (team_agent._offloader_plugins).
 OFFLOAD_RESULT_TOKENS = _ctx_num("SKEIN_OFFLOAD_RESULT_TOKENS", 2500, int, low=0, high=1_000_000)
 OFFLOAD_PREVIEW_TOKENS = _ctx_num("SKEIN_OFFLOAD_PREVIEW_TOKENS", 1000, int, low=0, high=1_000_000)
+if OFFLOAD_RESULT_TOKENS and OFFLOAD_PREVIEW_TOKENS >= OFFLOAD_RESULT_TOKENS:
+    # The SDK plugin refuses the pair, and then every chat turn fails.
+    _CONTEXT_FAULTS.append(
+        "SKEIN_OFFLOAD_PREVIEW_TOKENS must be less than SKEIN_OFFLOAD_RESULT_TOKENS."
+        " Skein ignores both. The defaults are 1000 and 2500."
+    )
+    OFFLOAD_RESULT_TOKENS, OFFLOAD_PREVIEW_TOKENS = 2500, 1000
 # The daily limit of delegation wakes, for the whole workspace. Not 0 by
 # default: a wake does not need the allowlist below, and a strong caller can
 # create new agent names, so one loop makes an unlimited bill.
@@ -1194,11 +1207,12 @@ EXTRA_TOOLS = tuple(t.strip() for t in os.getenv("SKEIN_EXTRA_TOOLS", "").split(
 #   trusted-header  the X-User header, which anyone can type. For development on
 #                   a trusted network. A personal API key is the only strong
 #                   identity.
-#   api-key         every request needs a personal API key.
+#   api-key         a personal API key is the only credential.
 #   oidc            people send a token from the identity provider (app/oidc.py),
 #                   and automation sends a personal API key.
-# An unknown mode refuses every /api request: a typo of "oidc" must not open the
-# deployment. Unset is api-key for the same reason (tests/test_auth_modes.py).
+# An unknown mode refuses every /api request that needs an identity: a typo of
+# "oidc" must not open the deployment. Unset is api-key for the same reason
+# (tests/test_auth_modes.py).
 AUTH_MODES = ("trusted-header", "api-key", "oidc")
 AUTH_MODE = os.getenv("SKEIN_AUTH_MODE", "api-key").strip().lower() or "api-key"
 # The Fernet key that seals each person's credentials
@@ -1214,8 +1228,9 @@ except ValueError:
     TRUST_PROXY_HOPS = 0
 
 # THREAD_POOL runs each sync route and run_in_threadpool call. TOOL_THREADS
-# runs each sync agent tool: unset, Python sizes it from the CPU count. The
-# database pool grows with both (db.py::_max_size).
+# runs each sync agent tool, and has its own number because Python's default
+# grows with the CPU count. The database pool grows with both
+# (db.py::_max_size).
 #
 # The defaults have no PostgreSQL measurement behind them, so measure before a
 # change. The floor is 2: with one thread, a tool that waits on the pool never

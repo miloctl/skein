@@ -3,6 +3,7 @@ MCP gating, and the optional API token."""
 
 import time
 from datetime import UTC
+from types import SimpleNamespace
 
 import pytest
 
@@ -906,7 +907,9 @@ def test_a_shared_server_that_is_down_is_not_ready_and_loads_off_the_verdict(
     assert backing_off.value.code == "MCP_SERVER_UNAVAILABLE"
     assert backing_off.value.retry_after > 10
     # rounded down, the last second of a backoff reads as a connect in progress
-    monkeypatch.setitem(m._retry_state, "a", (1, time.monotonic() + 0.9))
+    now = time.monotonic()
+    monkeypatch.setattr(m, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setitem(m._retry_state, "a", (1, now + 0.9))
     with pytest.raises(m.MCPServerNotReady) as last_second:
         m._governed("fake-tool", "a")
     assert last_second.value.code == "MCP_SERVER_UNAVAILABLE"
