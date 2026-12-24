@@ -27,7 +27,7 @@ from ..extensions.policy import (
     approval_fingerprint,
     policy_input_data,
 )
-from ._owner_work import run_bounded_work_handler
+from ._owner_work import log_private_fault, run_bounded_work_handler
 from .errors import PublicError
 
 
@@ -734,7 +734,8 @@ class WorkflowEngine:
                 )
             _log_action_outcome(context, contribution, step_path, "failed")
             return self._failed(state, step.name, code)
-        except (TypeError, ValueError, ValidationError):
+        except (TypeError, ValueError, ValidationError) as exc:
+            log_private_fault("workflow action", contribution.name, exc)
             if contribution.effect in ("write", "unknown"):
                 _log_action_outcome(context, contribution, step_path, "completion_unknown")
                 return WorkflowResult(
@@ -746,7 +747,8 @@ class WorkflowEngine:
                 )
             _log_action_outcome(context, contribution, step_path, "failed")
             return self._failed(state, step.name, "INVALID_ACTION_OUTPUT")
-        except Exception:
+        except Exception as exc:
+            log_private_fault("workflow action", contribution.name, exc)
             if contribution.effect in ("write", "unknown"):
                 _log_action_outcome(context, contribution, step_path, "completion_unknown")
                 return WorkflowResult(

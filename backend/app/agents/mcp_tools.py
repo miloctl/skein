@@ -25,6 +25,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextvars import copy_context
@@ -952,60 +953,66 @@ def _derived_metadata(remote_tool, server_row: int | None = None) -> MCPToolMeta
     )
 
 
+def _strings(value: Any) -> bool:
+    return isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value)
+
+
+def _positive(value: Any) -> bool:
+    try:
+        return float(value) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+# In the order of the documented entry: the log names the first wrong field.
+_FIELD_CHECKS: dict[str, Callable[[Any], bool]] = {
+    "version": lambda value: (
+        len(str(value).split(".")) == 3 and all(part.isdigit() for part in str(value).split("."))
+    ),
+    "effect": lambda value: value in ("none", "read", "write"),
+    "risk": lambda value: value in ("low", "medium", "high", "critical"),
+    "policy_action": lambda value: bool(str(value).strip()),
+    "allowed_agents": _strings,
+    "required_capabilities": _strings,
+    "output_schema": lambda value: isinstance(value, dict),
+    "timeout_seconds": _positive,
+    "error_codes": _strings,
+    "receipt": lambda value: value == "required",
+    "provenance": lambda value: value == "service",
+}
+
+
+def _metadata_fault(server: dict, tool_name: str) -> str:
+    """Why this tool's entry is refused, or "". Names a field and never its
+    value: an operator can paste a token into the wrong field."""
+    tools = server.get("tools")
+    value = tools.get(tool_name) if isinstance(tools, dict) else None
+    if not isinstance(value, dict):
+        return 'the server entry has no object with this name under "tools"'
+    for field, valid in _FIELD_CHECKS.items():
+        if field not in value:
+            return f"the field {field!r} is missing"
+        if not valid(value[field]):
+            return f"the field {field!r} is not valid"
+    return ""
+
+
 def _metadata(server: dict, remote_tool) -> MCPToolMetadata | None:
     if server.get("derive"):
         return _derived_metadata(remote_tool, server.get("id"))
     tool_name = str(remote_tool.tool_name)
-    value = (server.get("tools") or {}).get(tool_name)
-    required = {
-        "version",
-        "effect",
-        "risk",
-        "policy_action",
-        "allowed_agents",
-        "required_capabilities",
-        "output_schema",
-        "timeout_seconds",
-        "error_codes",
-        "receipt",
-        "provenance",
-    }
-    if not isinstance(value, dict) or required - set(value):
+    if _metadata_fault(server, tool_name):
         return None
-    if value["effect"] not in ("none", "read", "write"):
-        return None
-    if value["risk"] not in ("low", "medium", "high", "critical"):
-        return None
-    if value["receipt"] != "required" or value["provenance"] != "service":
-        return None
-    policy_action = str(value["policy_action"]).strip()
-    if not policy_action:
-        return None
-    list_fields = ("allowed_agents", "required_capabilities", "error_codes")
-    if any(not isinstance(value[field], (list, tuple)) for field in list_fields):
-        return None
-    if any(not isinstance(item, str) for field in list_fields for item in value[field]):
-        return None
-    if not isinstance(value["output_schema"], dict):
-        return None
-    version = str(value["version"])
-    if len(version.split(".")) != 3 or any(not part.isdigit() for part in version.split(".")):
-        return None
-    try:
-        timeout = float(value["timeout_seconds"])
-    except (TypeError, ValueError):
-        return None
-    if timeout <= 0:
-        return None
+    value = server["tools"][tool_name]
     return MCPToolMetadata(
-        version,
+        str(value["version"]),
         value["effect"],
         value["risk"],
-        policy_action,
+        str(value["policy_action"]).strip(),
         tuple(str(item) for item in value["allowed_agents"]),
         tuple(str(item) for item in value["required_capabilities"]),
         dict(value["output_schema"]),
-        timeout,
+        float(value["timeout_seconds"]),
         tuple(str(item) for item in value["error_codes"]),
         value["receipt"],
         value["provenance"],
@@ -1535,9 +1542,10 @@ def _connect_servers(
                 metadata = _metadata(server, remote_tool)
                 if metadata is None:
                     log.warning(
-                        "MCP tool %r from %r omitted: complete governance metadata is required",
+                        "MCP tool %r from %r omitted: %s",
                         remote_tool.tool_name,
                         server_id,
+                        _metadata_fault(server, str(remote_tool.tool_name)),
                     )
                     continue
                 governed = GovernedMCPTool(remote_tool, metadata, server_id, tier)

@@ -72,6 +72,8 @@ async def execute_tool(
     _owner_dispatch: bool = False,
 ) -> ToolExecution:
     """Validate, authorize, execute, and validate one contributed tool."""
+    from ..public._owner_work import log_private_fault, run_bounded_work_handler
+
     if contribution.allowed_agents and context.agent not in contribution.allowed_agents:
         return _finish(contribution, context, _refused(contribution, "deny", "agent_not_allowed"))
     missing = sorted(set(contribution.required_capabilities) - set(context.subject.capabilities))
@@ -84,7 +86,8 @@ async def execute_tool(
 
     try:
         resource = contribution.resource(validated) if contribution.resource else context.resource
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        log_private_fault("tool", contribution.name, exc)
         return _finish(contribution, context, _refused(contribution, "deny", "invalid_resource"))
 
     policy_input = PolicyInput(
@@ -214,12 +217,16 @@ async def execute_tool(
         return services
 
     def invoke_owned(services: ToolHandlerContext, request: BaseModel) -> Any:
-        result = contribution.handler(services, request)
-        if isawaitable(result):
-            return asyncio.run(_await_handler_result(result))
-        return result
-
-    from ..public._owner_work import run_bounded_work_handler
+        try:
+            result = contribution.handler(services, request)
+            if isawaitable(result):
+                return asyncio.run(_await_handler_result(result))
+            return result
+        except TimeoutError as exc:
+            # Logged here: asyncio.to_thread drops the traceback of this one
+            # class, so the branch below cannot name the line.
+            log_private_fault("tool", contribution.name, exc)
+            raise
 
     try:
         if _owner_dispatch:
@@ -268,14 +275,16 @@ async def execute_tool(
             context,
             ToolExecution(status=status, error_code=code, detail=exc.detail, **common),
         )
-    except (TypeError, ValueError, ValidationError):
+    except (TypeError, ValueError, ValidationError) as exc:
+        log_private_fault("tool", contribution.name, exc)
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
         return _finish(
             contribution,
             context,
             ToolExecution(status=status, error_code="invalid_output", **common),
         )
-    except Exception:
+    except Exception as exc:
+        log_private_fault("tool", contribution.name, exc)
         status = "completion_unknown" if contribution.effect in ("write", "unknown") else "failed"
         return _finish(
             contribution,

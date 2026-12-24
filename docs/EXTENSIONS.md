@@ -599,6 +599,12 @@ scheduled job wrapper records the machine code and retryable value. It does
 not log the detail or the chained adapter error. Read the Contracts section
 of CHANGELOG.md for the minimum core version that includes this behavior.
 
+If a tool or a workflow action raises any other exception, the result holds
+only a short code, such as `internal_error`. The server log has a line with the
+contribution name, the exception class, and the traceback. That line leaves out
+the exception message, because a message can quote the input. If you need the
+text, log it in your handler.
+
 Unknown effects fail closed. A review decision creates a durable proposal.
 Skein stores the executable arguments outside the review queue. A qualified
 human can approve the proposal and run the exact saved call. Before each
@@ -674,6 +680,39 @@ same-named tools from different servers because a model could not select them
 safely.
 Approval and rejection use current MCP metadata. If the tool is removed,
 approval fails. A qualified reviewer can still reject the stale proposal.
+
+`SKEIN_MCP_SERVERS` is a JSON list of servers. `SKEIN_MCP_SERVERS_FILE` reads
+the same list from a YAML file. Each tool under `tools` uses the name that the
+server gives it, and all eleven fields are mandatory:
+
+```json
+[
+  {
+    "name": "ops",
+    "url": "https://mcp.internal.example/mcp",
+    "auth_token_env": "OPS_MCP_TOKEN",
+    "tools": {
+      "lookup": {
+        "version": "1.0.0",
+        "effect": "read",
+        "risk": "low",
+        "policy_action": "ops.lookup",
+        "allowed_agents": [],
+        "required_capabilities": [],
+        "output_schema": {"type": "object"},
+        "timeout_seconds": 30,
+        "error_codes": [],
+        "receipt": "required",
+        "provenance": "service"
+      }
+    }
+  }
+]
+```
+
+`receipt` is always `required`, and `provenance` is always `service`. If a field
+is missing or not valid, Skein omits the tool. The server log then names the
+tool, the server, and the first wrong field. It never prints the value.
 
 MCP metadata must use a non-empty policy action and arrays for allowlists,
 capabilities, and error codes. A remote tool cannot use the same model-facing

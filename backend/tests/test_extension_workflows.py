@@ -415,6 +415,49 @@ def test_workflow_write_exception_after_side_effect_reports_unknown_completion(f
     assert result.error_code == "ACTION_ERROR"
 
 
+@pytest.mark.parametrize(
+    ("fault", "error_code"),
+    ((KeyError, "ACTION_ERROR"), (TypeError, "INVALID_ACTION_OUTPUT")),
+)
+def test_a_fault_in_a_private_action_reaches_the_server_log_only(
+    fresh_db, caplog, fault, error_code
+):
+    secret = "ATLAS-PRIVATE-71"
+
+    def broken_action(_context, request: SendIn):
+        raise fault(request.target)
+
+    module = SkeinModule(
+        module_id="atlas.workplace",
+        version="1.0.0",
+        extension_api="1.0",
+        minimum_core="0.2.0",
+        maximum_core_exclusive="0.7.0",
+        workflow_actions=(replace(_action([]), handler=broken_action),),
+    )
+    registry = ExtensionRegistry.build((module,))
+    engine = WorkflowEngine(registry.workflow_actions, registry.policy_engine)
+    step = {
+        "type": "action",
+        "name": "atlas.workplace.notify-manager",
+        "input": {"target": secret},
+    }
+    result = engine.run(
+        engine.prepare([step]),
+        _context(engine, PolicySubject("atlas-sync", kind="service"), "workflow"),
+    )
+    assert result.error_code == error_code
+    assert fault.__name__ not in str(result) and secret not in str(result)
+    [record] = [item for item in caplog.records if step["name"] in item.message]
+    assert record.levelname == "ERROR"
+    assert fault.__name__ in record.message and "broken_action" in record.message
+    assert secret not in caplog.text
+    assert not any(
+        fault.__name__ in row["detail"] or secret in row["detail"]
+        for row in fresh_db.query("SELECT detail FROM activity")
+    )
+
+
 def test_workflow_run_id_is_unique_between_runs_and_stable_for_a_retry(fresh_db):
     correlations: list[str] = []
 

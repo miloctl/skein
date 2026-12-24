@@ -943,6 +943,63 @@ def test_write_exception_after_side_effect_reports_unknown_completion(fresh_db):
     assert result.error_code == "internal_error"
 
 
+@pytest.mark.parametrize(
+    ("fault", "error_code", "named"),
+    (
+        ("key", "internal_error", "KeyError"),
+        ("type", "invalid_output", "TypeError"),
+        ("timeout", "deadline_exceeded", "TimeoutError"),
+        ("output", "invalid_output", "ValidationError"),
+        ("resource", "invalid_resource", "ValueError"),
+    ),
+)
+def test_a_fault_in_a_private_tool_reaches_the_server_log_only(
+    fresh_db, caplog, fault, error_code, named
+):
+    """The author reads the class and the line. The message stays out of the
+    log too: a KeyError or a validation error quotes the input."""
+    secret = "ACME-PRIVATE-71"
+    module = _module()
+
+    def broken(_context, request: SyncIn):
+        if fault == "key":
+            return {}[request.external_id]
+        if fault == "type":
+            raise TypeError(request.external_id)
+        if fault == "timeout":
+            raise TimeoutError(request.external_id)
+        return {"changed": request.external_id}
+
+    def bad_resource(request: SyncIn):
+        raise ValueError(request.external_id)
+
+    contribution = replace(
+        module.tools[0],
+        handler=broken,
+        risk="low",
+        policy_action="atlas.background.write",
+        resource=bad_resource if fault == "resource" else None,
+    )
+    result = asyncio.run(
+        execute_tool(
+            contribution,
+            {"external_id": secret},
+            ToolCallContext(PolicySubject("manager"), "acme.workplace.delivery"),
+            ExtensionRegistry.build((replace(module, policies=()),)).policy_engine,
+        )
+    )
+    assert (result.error_code, result.detail) == (error_code, "")
+    [record] = [item for item in caplog.records if "acme.workplace.atlas-update" in item.message]
+    assert record.levelname == "ERROR"
+    assert named in record.message
+    assert (bad_resource if fault == "resource" else broken).__name__ in record.message or (
+        fault == "output"
+    )
+    assert secret not in caplog.text
+    stored = fresh_db.query("SELECT detail FROM activity WHERE action = 'external_tool'")
+    assert not any(named in row["detail"] or secret in row["detail"] for row in stored)
+
+
 def test_governed_tool_preserves_a_declared_public_error(fresh_db):
     module = _module()
 
@@ -3528,6 +3585,76 @@ def test_mcp_metadata_rejects_empty_actions_and_string_lists():
     complete["tools"]["remote"]["policy_action"] = "atlas.remote.write"
     complete["tools"]["remote"]["allowed_agents"] = "agent"
     assert _metadata(complete, SimpleNamespace(tool_name="remote")) is None
+
+
+@pytest.mark.parametrize(
+    ("change", "named"),
+    (
+        ({"version": "tok-SECRET"}, "'version'"),
+        ({"effect": "tok-SECRET"}, "'effect'"),
+        ({"risk": "tok-SECRET"}, "'risk'"),
+        ({"policy_action": " "}, "'policy_action'"),
+        ({"allowed_agents": "tok-SECRET"}, "'allowed_agents'"),
+        ({"required_capabilities": [7]}, "'required_capabilities'"),
+        ({"output_schema": "tok-SECRET"}, "'output_schema'"),
+        ({"timeout_seconds": None}, "'timeout_seconds'"),
+        ({"timeout_seconds": 0}, "'timeout_seconds'"),
+        ({"error_codes": "tok-SECRET"}, "'error_codes'"),
+        ({"receipt": "tok-SECRET"}, "'receipt'"),
+        ({"provenance": None}, "'provenance'"),
+        ({"version": "tok-SECRET", "risk": "tok-SECRET"}, "'version'"),
+        ("tok-SECRET", "no object with this name"),
+        (None, "no object with this name"),
+        (["tok-SECRET"], "no object with this name"),
+    ),
+)
+def test_an_omitted_mcp_tool_names_its_first_wrong_field_and_never_its_value(
+    monkeypatch, caplog, change, named
+):
+    from app.agents import mcp_tools as mcp_module
+
+    class FakeClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return None
+
+        def list_tools_sync(self, pagination_token=None):
+            from strands.types.collections import PaginatedList
+
+            return PaginatedList([SimpleNamespace(tool_name="lookup")], token=None)
+
+    declared = {
+        "version": "1.0.0",
+        "effect": "read",
+        "risk": "low",
+        "policy_action": "ops.lookup",
+        "allowed_agents": [],
+        "required_capabilities": [],
+        "output_schema": {"type": "object"},
+        "timeout_seconds": 30,
+        "error_codes": [],
+        "receipt": "required",
+        "provenance": "service",
+    }
+    tools: object = {"lookup": change}
+    if isinstance(change, dict):
+        tools = {"lookup": {**declared, **change}}
+    elif change is None:
+        tools = {"lokup": declared}
+    elif isinstance(change, list):
+        tools = change
+    monkeypatch.setattr("strands.tools.mcp.MCPClient", FakeClient)
+    entry = {"name": "ops", "url": "https://ops.internal/mcp", "tools": tools}
+    _, [connection] = mcp_module._connect_servers([("ops", entry)])
+    assert connection.tools == ()
+    [line] = [item.getMessage() for item in caplog.records if "omitted" in item.getMessage()]
+    assert named in line and "'lookup'" in line and "'ops'" in line
+    assert "SECRET" not in caplog.text
 
 
 def test_mcp_names_cannot_shadow_local_model_tools(monkeypatch):
