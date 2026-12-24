@@ -650,6 +650,14 @@ def test_a_level_merges_over_the_entry_params(monkeypatch):
     assert wire["max_tokens"] == 8000
 
 
+def test_a_level_replaces_the_thinking_object_whole():
+    """An adaptive level that inherits a budget_tokens is refused by the
+    models that take adaptive thinking."""
+    entry = {"thinking": {"type": "enabled", "budget_tokens": 4000}}
+    level = {"thinking": {"type": "adaptive"}}
+    assert config.merge_level(entry, level) == level
+
+
 def test_a_level_merges_into_a_transport_envelope_instead_of_replacing_it(monkeypatch):
     """A level that adds extra_body.reasoning must keep the entry's other
     extra_body fields. Replaced whole, they vanish only on the turns that

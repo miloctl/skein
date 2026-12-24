@@ -41,11 +41,14 @@ def test_prices_parse_and_degrade(monkeypatch):
     assert cfg.MODEL_PRICES == {}  # a negative price is a typo, not a rebate
 
 
-def test_a_bad_budget_degrades_and_says_so(monkeypatch):
-    monkeypatch.setenv("SKEIN_MONTHLY_BUDGET_USD", "lots")
+@pytest.mark.parametrize("bad", ["lots", "nan", "1e999", "-5"])
+def test_a_bad_budget_degrades_and_says_so(monkeypatch, bad):
+    monkeypatch.setenv("SKEIN_MONTHLY_BUDGET_USD", bad)
     cfg = importlib.reload(config)
     assert cfg.MONTHLY_BUDGET_USD == 0.0
     assert "SKEIN_MONTHLY_BUDGET_USD" in cfg.MODEL_PRICES_ERROR
+    # the model summary blames the price file for this one
+    assert cfg.MODEL_PRICE_TABLE_ERROR == ""
 
 
 def test_cost_is_computed_at_write_time_and_null_without_a_price(fresh_db, monkeypatch):

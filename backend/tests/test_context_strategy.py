@@ -66,7 +66,7 @@ def test_a_non_numeric_knob_degrades_to_its_default(monkeypatch, env, attr, defa
         ({"SKEIN_CONTEXT_WINDOW_MESSAGES": "0"}, "CONTEXT_WINDOW_MESSAGES", 40),
         # the SDK silently CLAMPS to 0.1-0.8, so the operator would believe a
         # number that is not in effect
-        ({"SKEIN_CONTEXT_SUMMARY_RATIO": "9"}, "CONTEXT_SUMMARY_RATIO", 0.3),
+        ({"SKEIN_CONTEXT_SUMMARY_RATIO": "0.9"}, "CONTEXT_SUMMARY_RATIO", 0.3),
         ({"SKEIN_CONTEXT_SUMMARY_RATIO": "0.01"}, "CONTEXT_SUMMARY_RATIO", 0.3),
         ({"SKEIN_CONTEXT_PRESERVE_RECENT": "-4"}, "CONTEXT_PRESERVE_RECENT", 10),
         ({"SKEIN_CONTEXT_PIN_FIRST": "-1"}, "CONTEXT_PIN_FIRST", 0),

@@ -188,11 +188,14 @@ def test_a_format_the_provider_refuses_inlines_as_text_instead_of_400ing(client,
     assert "name,size" in blocks[0]["text"]
 
 
-def test_a_binary_format_the_provider_refuses_is_named_not_sent(client, monkeypatch):
-    """xlsx cannot inline as text either, so the reader is told rather than the
+@pytest.mark.parametrize("provider", ["openai", "openai_compatible", "anthropic"])
+def test_a_binary_format_the_provider_refuses_is_named_not_sent(client, monkeypatch, provider):
+    """docx cannot inline as text either, so the reader is told rather than the
     turn being spent on a request the provider answers with a 400."""
-    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", "openai")
-    aid = _upload(client, "book.xlsx", b"PK\x03\x04 fake")
+    monkeypatch.setattr(config, "EFFECTIVE_PROVIDER", provider)
+    monkeypatch.setattr(config, "MODEL_ID", "reads-files")
+    monkeypatch.setattr(config, "MODELS", {"reads-files": {"attachments": ("document",)}})
+    aid = _upload(client, "plan.docx", b"PK\x03\x04 fake")
     blocks, _ = _attachment_prompt("read it", [aid], "tester")
     assert "cannot read this file type" in blocks[0]["text"]
 
