@@ -245,6 +245,64 @@ def test_mirror_hardens_and_bounds_legacy_database_files(fresh_db, tmp_path, mon
     assert not stale.exists()
 
 
+def test_a_failed_dump_logs_the_reason_and_no_credential(fresh_db, tmp_path, monkeypatch, caplog):
+    """The exception says only "returned non-zero exit status 1". The reason is
+    in the stderr of pg_dump, and the operator reads it in the pod log."""
+    from psycopg.conninfo import make_conninfo
+
+    from app import config
+    from app.services import admin, jobs
+
+    def dump():
+        # only here: the job writes its outcome with the real settings
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                config,
+                "DATABASE_URL",
+                make_conninfo(
+                    config.DATABASE_URL,
+                    dbname="skein_no_such_db",
+                    password="canary-password",
+                    sslpassword="canary-sslpassword",
+                ),
+            )
+            admin._backup_one(["--schema=public"], tmp_path / "database-probe.dump")
+
+    with caplog.at_level("DEBUG"):
+        jobs.run_job(jobs.JobSpec("backup-test", dump))
+    assert "returned non-zero exit status" in caplog.text
+    assert "pg_dump failed: " in caplog.text
+    assert "FATAL: " in caplog.text
+    assert "canary" not in caplog.text
+    outcome = fresh_db.query_row("SELECT * FROM job_outcomes WHERE job = 'backup-test'")
+    assert outcome["status"] == "error"
+    assert "FATAL" not in str(outcome)
+
+
+def test_a_failed_mirror_copy_logs_the_reason(fresh_db, tmp_path, caplog):
+    from app.services import admin
+
+    missing = tmp_path / "platform-2026-12-24-030000-0a1b2c3d.dump"
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    assert admin._mirror(missing, mirror) is None
+    assert "cp failed: " in caplog.text
+    assert "No such file or directory" in caplog.text
+
+
+def test_a_client_error_is_bounded_and_stays_on_one_log_line():
+    """pg_dump can print a query of any length after the reason, and a line
+    break in its output must not start a line that looks like a log entry."""
+    from app.services import admin
+
+    lines = [f"line {n} " + "x" * 1000 for n in range(100)]
+    text = admin._stderr_tail("\n".join(lines).encode() + b"\xff\n")
+    assert "\n" not in text
+    assert "line 99" in text and "line 1 " not in text
+    assert len(text) < 7000
+    assert admin._stderr_tail(None) == "no error output"
+
+
 def test_mirror_copy_failure_is_partial_and_cleans_the_temp_file(fresh_db, tmp_path, monkeypatch):
     from app.services import admin
 

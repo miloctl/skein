@@ -147,6 +147,31 @@ describe("OperationsCard", () => {
     expect(screen.queryByText(/The loom hums/)).toBeNull();
   });
 
+  it("shows the versions of the backend and of this bundle", async () => {
+    vi.stubEnv("NEXT_PUBLIC_SKEIN_VERSION", "9.8.7");
+    response = { ...response, version: "9.8.6" } as typeof response;
+    render(<OperationsCard />);
+    expect(
+      await screen.findByText("Backend version: 9.8.6. Frontend version: 9.8.7."),
+    ).toBeTruthy();
+    vi.unstubAllEnvs();
+  });
+
+  it("reads the report of a backend that is too old to name its version", async () => {
+    render(<OperationsCard />);
+    expect(
+      await screen.findByText(/Backend version: not reported\. Frontend version/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/unexpected shape/)).toBeNull();
+  });
+
+  it("refuses a version that is not text, and still names its own", async () => {
+    response = { ...response, version: { core: "9.8.6" } } as typeof response;
+    render(<OperationsCard />);
+    expect(await screen.findByText(/unexpected shape/)).toBeTruthy();
+    expect(screen.getByText(/^Frontend version: /)).toBeTruthy();
+  });
+
   it.each(["last_status", "last_attempt"])(
     "refuses a job without %s",
     async (field) => {

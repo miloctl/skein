@@ -276,9 +276,11 @@ Stop if either reference contains an old or zero digest.
   After a sync has applied migrations, an ArgoCD rollback runs old code
   against a newer schema, and nothing tests that combination. Recovery
   from a bad release is the next version, or a restore from the
-  pre-upgrade backup. The 03:00 daily backup is the rollback point. Before
-  a risky sync, take a manual backup: Settings → "Backups (team)", or
-  `POST /api/admin/backup`.
+  pre-upgrade backup. Before each sync that changes the backend image, take
+  that backup by hand: Settings → "Backups (team)", or
+  `POST /api/admin/backup`. The start applies migrations before it checks
+  the daily backup, and it writes no new one if the backup of that day is
+  complete. Without the manual backup, the rollback point is 03:00.
 
 ## Secrets
 
@@ -376,6 +378,19 @@ ConfigMap), or mount the CA into the system trust store.
 `REQUESTS_CA_BUNDLE` does nothing here. If the cluster injects a proxy,
 put the IdP host in `NO_PROXY`.
 
+If the backend cannot read the discovery document, the sign-in page shows
+"OIDC discovery failed" with one of three causes. The pod log has the full
+reason, at most one time in 30 seconds:
+
+| The page says | Check |
+|---|---|
+| Skein does not trust the certificate | `SSL_CERT_FILE` and the mounted CA bundle |
+| the host name does not resolve | `SKEIN_OIDC_ISSUER`, the proxy settings, and the DNS rule in the egress policy |
+| the identity provider gave no usable answer | `SKEIN_OIDC_ISSUER`, the egress policy (an IdP on a private range needs its own row in `backend-egress.yaml`), and `NO_PROXY` |
+
+`/ready` stays green in all three cases. A provider outage must not take the
+backend out of the Route.
+
 ## Backups, the mirror, and restore
 
 The daily local recovery unit is `database-<date>-<backup-id>.dump`. It contains the
@@ -420,11 +435,10 @@ request or retention, patch both recovery volumes with the same calculation.
 The daily database dump and an external storage snapshot are not one atomic
 recovery point. For a coordinated manual point, stop every process with Skein
 database credentials, including standalone MCP and extension workers. Scale
-the backend to zero. From a one-shot pod labeled `app=skein-maintenance`, with
-PostgreSQL credentials and the `skein-data` mount, run a full-database `pg_dump`
-with no schema filter. Set the PostgreSQL connection variables for the intended
-source database first. Exclude browser sessions so a restore cannot reactivate
-revoked sessions:
+the backend to zero. From the maintenance pod (below), run a full-database
+`pg_dump` with no schema filter. The pod sets the PostgreSQL connection
+variables. Check that they name the intended source database. Exclude browser
+sessions so a restore cannot reactivate revoked sessions:
 
 ```sh
 set -euo pipefail
@@ -442,6 +456,46 @@ This full manual dump needs the same access controls as the database.
 It matches no retention pattern, so nothing prunes it: delete it once the
 recovery point it was made for is verified, or it holds every private row for
 as long as the file exists.
+
+### The maintenance pod
+
+`maintenance-pod.yaml` in this directory is the one-shot pod for a coordinated
+backup and for the restore below. It has the PostgreSQL client tools of the
+backend image, both volumes, and the credentials of the application role. It
+does not start the application. It is in no kustomization on purpose: ArgoCD
+would keep it running.
+
+1. Scale the backend to zero. The volumes attach to one node, so the pod can
+   stay `Pending` while the backend runs.
+2. Copy the file, and replace its `image` with the exact reference that the
+   backend Deployment uses:
+
+   ```sh
+   oc get deployment skein-backend -n <namespace> \
+       -o jsonpath='{.spec.template.spec.containers[0].image}'
+   ```
+
+   If the overlay sets another database host or port, change `PGHOST` and
+   `PGPORT` too. For a restore, set `PGDATABASE` in the file to the clean
+   database from step 3 of the restore. The file names the live database, and
+   `pg_restore --clean` deletes what it finds there.
+3. Start the pod and open a shell in it:
+
+   ```sh
+   oc apply -n <namespace> -f maintenance-pod.yaml
+   oc wait -n <namespace> --for=condition=Ready pod/skein-maintenance --timeout=5m
+   oc rsh -n <namespace> skein-maintenance bash
+   psql -Atc 'SELECT current_user, current_database()'
+   ```
+
+   Stop if the reply does not name the application role and the database that
+   you expect.
+
+4. When the work is complete, delete the pod before you start the backend:
+   `oc delete pod skein-maintenance -n <namespace>`.
+
+The pod does not hold the bootstrap superuser. The database administrator keeps
+that credential and does step 3 of the restore.
 
 ### Disposable local restore contract
 
@@ -485,7 +539,10 @@ Local success does not replace the target-cluster role and storage handoff.
    `USAGE` and `CREATE` on `public`. Pre-create `private` and each declared
    `ext_*` schema with the Skein role as owner. Do not grant database-wide
    `CREATE` to the Skein role.
-4. Before the load, compare the dump against its recorded digest.
+4. Start the maintenance pod (above). Do steps 4 to 8 in its shell. The dumps
+   and their anchor log are in `/data/backups`, and the mirror is in
+   `/backup-mirror`.
+   Before the load, compare the dump against its recorded digest.
    For a manual dump, use the digest recorded with the storage snapshot identifier.
    Each Skein-generated backup appends `backup=<file> sha256=<hex>` to
    `activity-anchors.log` beside the dumps and on the mirror.
@@ -494,18 +551,19 @@ Local success does not replace the target-cluster role and storage handoff.
    This check detects an accident, not an attacker who can write both files.
 
    ```
+   cd /data/backups
    grep "backup=database-<date>-<backup-id>.dump" activity-anchors.log
    sha256sum database-<date>-<backup-id>.dump
    ```
 
-5. Switch `PGUSER` and `PGPASSWORD` to the Skein application role. Remove schema
-   creation entries from the archive list because the administrator already
-   created the permitted schemas. Then restore the recovery unit:
+5. The pod connects as the Skein application role, and `PGDATABASE` must be the
+   clean database from step 3. Remove schema creation entries from the archive
+   list because the administrator already created the permitted schemas. Then
+   restore the recovery unit:
 
    ```
    set -euo pipefail
-   export PGHOST=skein-db PGPORT=5432 PGUSER=<skein-app-role> PGDATABASE=…
-   export PGPASSWORD=…
+   test "$PGDATABASE" = <clean-database>
    pg_restore --list database-<date>-<backup-id>.dump > restore.full.list
    test -s restore.full.list
    grep -q ' SCHEMA - private ' restore.full.list
@@ -593,12 +651,22 @@ Local success does not replace the target-cluster role and storage handoff.
    a new baseline over lost history. Then remove lines with a greater sequence.
    Keep the matching line and all earlier lines. Never trim these logs for
    another reason.
-9. Set `SKEIN_SCHEDULER=0`, keep ingress closed, and scale the backend to one.
+9. Delete the maintenance pod, because its volumes attach to one node.
+   If the clean database has a new name, set `POSTGRES_DB` in `skein-db-secret` to it.
+   Set `SKEIN_SCHEDULER=0`, keep ingress closed, and scale the backend to one.
    Boot applies newer migrations without scheduled jobs or catch-up jobs.
    The scheduler flag does not stop shared-chat startup recovery or explicit chat requests.
    Delegation startup recovery can also return an interrupted follow-up request to `pending`.
    Step 7 prevents both queues from replaying restored work.
    Check health through maintenance access and record the restore in a note.
+   For SQL after this step, use the client tools in the backend pod:
+
+   ```sh
+   oc rsh -n <namespace> deployment/skein-backend
+   PGPASSWORD="$SKEIN_DB_PASSWORD" psql -h "$SKEIN_DB_HOST" -p "$SKEIN_DB_PORT" \
+       -U "$SKEIN_DB_USER" "$SKEIN_DB_NAME"
+   ```
+
 10. Reconcile `job_runs` one job at a time. `job_outcomes` does not store the
    claim `run_key`, so no generic join proves that a claim has its effect. Check
    each catch-up job's activity and domain receipt. Remove a claim only when its
@@ -690,7 +758,7 @@ both-set fault for the three model settings.
 readiness target. It returns 503 when authentication configuration is invalid or the bounded database check fails.
 Liveness does not depend on database availability. Both probes carry
 only `ok`, `auth_mode`, and `auth_error`. `/api/health` is the diagnosis
-surface behind identity. It carries provider, timezone and overlay errors,
+surface behind identity. It carries the running version, provider, timezone and overlay errors,
 per-job last-success with stale flags, database warnings, and activity-chain
 state. `/health` and `/api/health` return 200 when the process and database are
 up, including mock degradation. Alert on their error fields. Logs go to stdout

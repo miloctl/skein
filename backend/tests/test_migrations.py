@@ -319,6 +319,19 @@ def test_a_pending_migration_faces_a_chained_ledger(scratch_db, tmp_path, monkey
     assert activity.verify_chain()["ok"] is False
 
 
+def test_the_log_names_each_migration_that_was_applied(scratch_db, tmp_path, monkeypatch, caplog):
+    """After an upgrade, the pod log is where an operator sees what changed.
+    A file that rolled back must not be in it as applied."""
+    staged = _staged(tmp_path, monkeypatch)
+    (staged / "998_logged.sql").write_text("CREATE TABLE logged_probe (id bigint)")
+    (staged / "999_broken.sql").write_text("SELECT * FROM no_such_table_anywhere")
+    with caplog.at_level("INFO", logger="skein"), pytest.raises(psycopg.Error):
+        scratch_db.init_db()
+    assert [r.getMessage() for r in caplog.records if "migration" in r.getMessage()] == [
+        "database migration applied: 998_logged.sql"
+    ]
+
+
 def test_a_failing_migration_leaves_no_trace(scratch_db, tmp_path, monkeypatch):
     """One transaction per file is init_db's contract. Without it the good
     half of a failed migration persists, and the retry after the fix hits

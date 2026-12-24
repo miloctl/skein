@@ -829,6 +829,7 @@ def init_db() -> None:
                 except psycopg.Error as exc:
                     # with the file's name: the driver gives the statement only
                     raise type(exc)(f"{path.name}: {exc}") from exc
+                log.info("database migration applied: %s", path.name)
         finally:
             conn.execute(
                 f"SELECT pg_advisory_unlock({_DB_KEY}, %s::int)",

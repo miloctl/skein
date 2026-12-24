@@ -1,6 +1,11 @@
 import { expect, it } from "vitest";
 
 import config from "../next.config";
+import manifest from "../package.json";
+
+it("builds the package version into the bundle", () => {
+  expect(config.env?.NEXT_PUBLIC_SKEIN_VERSION).toBe(manifest.version);
+});
 
 it("refuses framing and suppresses MIME guessing and cross-origin referrers", async () => {
   const rules = await config.headers!();

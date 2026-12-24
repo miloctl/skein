@@ -31,6 +31,8 @@ import http.client
 import ipaddress
 import json
 import logging
+import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -245,6 +247,34 @@ def _record_discovery_failure(exc: OIDCError) -> None:
         _discovery_failure = (type(exc), str(exc))
 
 
+def _discovery_advice(exc: BaseException) -> str:
+    """Fixed sentences only: /api/auth/config sends them to a caller with no
+    identity. metadata() logs the reason itself."""
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return (
+            "Skein does not trust the certificate of the identity provider."
+            " Set SSL_CERT_FILE to a CA bundle that contains its issuer."
+        )
+    if isinstance(reason, socket.gaierror):
+        return (
+            "the host name of the identity provider, or of the proxy, does not resolve."
+            " Check SKEIN_OIDC_ISSUER, the proxy settings and the DNS access of the server."
+        )
+    return (
+        "the identity provider gave no usable answer. Check SKEIN_OIDC_ISSUER and the"
+        " egress policy. If the cluster has a proxy, put the host of the provider in NO_PROXY."
+    )
+
+
+def _log_discovery_failure(exc: OIDCError) -> None:
+    cause = exc.__cause__ or exc
+    # Any other exception gives its class only: http.client.InvalidURL can
+    # quote a part of the password in a proxy URL.
+    known = isinstance(cause, (OSError, OIDCError, _ProviderHTTPError))
+    log.warning("OIDC discovery failed: %s", repr(cause) if known else type(cause).__name__)
+
+
 def _fetch_metadata() -> dict[str, Any]:
     issuer = _issuer_url()
     url = f"{issuer.rstrip('/')}/.well-known/openid-configuration"
@@ -278,8 +308,7 @@ def _fetch_metadata() -> dict[str, Any]:
                     "The identity provider returned an unusable discovery response."
                 ) from exc
         raise OIDCUnavailable(
-            f"OIDC discovery failed ({exc.__class__.__name__})."
-            " Check SKEIN_OIDC_ISSUER, or set the endpoint variables directly."
+            f"OIDC discovery failed: {_discovery_advice(exc)} The server log has the reason."
         ) from exc
     except Exception as exc:
         raise OIDCProviderError(
@@ -311,6 +340,9 @@ def metadata() -> dict[str, Any]:
     try:
         document = _fetch_metadata()
     except (OIDCProviderError, OIDCUnavailable) as exc:
+        # Here and not in _record_discovery_failure, which _client() calls again
+        # for the same failure. The cooldown bounds these lines.
+        _log_discovery_failure(exc)
         _record_discovery_failure(exc)
         with _lock:
             _discovery_fetching = False

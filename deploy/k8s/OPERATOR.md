@@ -113,14 +113,25 @@ what any agent is allowed to do.
    ```
 
    Check both application image references against the reviewed registry digests.
-   Stop if either reference contains an old or zero digest. Then commit and sync.
-5. The backend pod stops, restarts on the new version, and applies database
-   migrations. The service is down for one pod restart.
-6. Check `/api/health`, then resume ArgoCD auto-sync.
+   Stop if either reference contains an old or zero digest.
+5. Take a backup now, immediately before the sync: Settings → "Backups (team)" →
+   "Back up now", or `POST /api/admin/backup` (the `curl` command is in
+   "Backups" below). Record the file name that the reply gives. If the backup
+   fails, stop and read the pod log. The new version applies its migrations
+   first, and it writes no new backup if today's daily backup is complete.
+   Without this step, a restore loses everything written since 03:00.
+6. Commit and sync. The backend pod stops, restarts on the new version, and
+   applies database migrations. The service is down for one pod restart. The pod
+   log names each migration that was applied.
+7. Check `/api/health`. `version` must be the Skein release that you installed.
+   An older number means that the backend digest in step 4 is still the old one.
+   Settings → "Operations (team)" shows the same number beside the version of
+   the frontend. Both must be that release. The pod log starts with the version
+   too. Then resume ArgoCD auto-sync.
 
 Do not roll back through ArgoCD after a sync has completed. Migrations
 only move forward. If a release is faulty, the maintainer ships the next
-version, or you restore the pre-upgrade backup (`README.md`, restore
+version, or you restore the backup from step 5 (`README.md`, restore
 section) and lose everything written since.
 
 ## Restart a pod
@@ -160,7 +171,7 @@ Do not treat a skipped or blocked cluster gate as a pass.
 
 Daily at 03:00 team time (the `timezone` field on `/api/health`). The last
 14 full database dumps stay local. If the mirror is configured and available,
-the last 30 core public-schema dumps stay there. These dumps contain all core
+the last 14 core public-schema dumps stay there. These dumps contain all core
 `public` tables and their rows except browser-session rows. They exclude
 `private`, extension schemas, and artifact bytes. Protect them like the database. Artifact bytes need a
 separate storage backup. Before a risky change, take one by hand: sign in as
@@ -174,13 +185,14 @@ curl -X POST -H "Authorization: Bearer <admin-api-key>" \
 
 The database dump and artifact storage snapshot are not atomic by default. For
 a coordinated recovery point, stop every process with Skein database
-credentials and scale the backend to zero. Use a one-shot pod labeled
-`app=skein-maintenance` with PostgreSQL credentials and the `skein-data` mount.
+credentials and scale the backend to zero. Start the one-shot pod in
+`maintenance-pod.yaml` (`README.md`, "The maintenance pod"). It has the
+PostgreSQL credentials and the volumes, and it does not start the application.
 Use the full-database `pg_dump` command in `README.md` with
 `--exclude-table-data=public.browser_sessions` and no schema filter.
 Keep all writers stopped until the storage snapshot completes.
 
-Read the restore procedure in `README.md` before recovery.
+Read the restore procedure in `README.md` before recovery. It runs in the same pod.
 Before application startup, run its SQL to invalidate restored keys and browser sessions
 and mark restored agent requests as `completion_unknown`.
 Apply it to external full copies too. The SQL skips tables absent from older backups.
@@ -212,6 +224,8 @@ the cluster. Take a JSON export if needed. Then delete the ArgoCD Application
 and the namespace.
 
 ## Contact the maintainer
+
+Give the two versions from Settings → "Operations (team)" with each report.
 
 - `activity_chain.unverified` is negative, or the Insights page
   (`/insights`, where the daily 06:50 findings surface) reports a ledger

@@ -4,7 +4,7 @@
 Two verifications, on purpose:
 
 - verify_tail() walks only what arrived since the last good anchor (stored in
-  app_settings). Cheap, runs nightly, keeps /health honest about freshness.
+  app_settings). Cheap, runs nightly, keeps /api/health honest about freshness.
 - verify_chain() walks everything. An anchor is a claim about the past, so an
   incremental run can never notice an edit to a row it already passed. The
   daily findings rule therefore pays for the full walk - that is the run that

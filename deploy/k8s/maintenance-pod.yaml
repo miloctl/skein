@@ -1,0 +1,95 @@
+# The one-shot pod for a restore or a coordinated backup. README.md in this
+# directory says when to start it ("The maintenance pod").
+#
+# Never add this file to a kustomization. ArgoCD then keeps a pod with
+# database credentials running all the time.
+# scripts/reference-deployment-contract.sh compares it with base/backend.yaml.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: skein-maintenance
+  labels:
+    # base/network-policy.yaml admits this label to the database. With the
+    # label of the backend, the Service sends requests to this pod.
+    app: skein-maintenance
+  annotations:
+    # A pod that a cluster administrator creates can get a wider SCC. It then
+    # runs without the namespace UID that owns the files on the volumes.
+    openshift.io/required-scc: restricted-v2
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    # no runAsUser and no fsGroup, for the reason in base/backend.yaml
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: maintenance
+      # Replace this with the image of the backend Deployment. Its PostgreSQL
+      # client tools match the server. The zero digest cannot be pulled.
+      image: registry.example.com/skein/skein@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      # The command of the image starts the application. On a restored database,
+      # old keys, sessions and agent requests are then live before step 7 of the
+      # restore cancels them.
+      command: ["sleep", "infinity"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop:
+            - ALL
+      env:
+        # SKEIN_DB_HOST and SKEIN_DB_PORT from the overlay. The ConfigMap that
+        # holds them has a generated name, so a pod outside the kustomization
+        # cannot refer to it. Change both for a managed server.
+        - name: PGHOST
+          value: skein-db
+        - name: PGPORT
+          value: "5432"
+        # The application role. Restore step 3 needs the superuser, and that
+        # credential stays with the database administrator.
+        - name: PGUSER
+          valueFrom:
+            secretKeyRef:
+              name: skein-db-secret
+              key: SKEIN_APP_USER
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: skein-db-secret
+              key: SKEIN_APP_PASSWORD
+        # The live database, for a coordinated backup. For a restore, replace
+        # valueFrom with `value: <clean-database>` here and not in a shell: a
+        # second shell then runs pg_restore --clean on the live database.
+        - name: PGDATABASE
+          valueFrom:
+            secretKeyRef:
+              name: skein-db-secret
+              key: POSTGRES_DB
+      envFrom:
+        - secretRef:
+            name: skein-secrets
+            optional: true
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          memory: 1Gi
+      volumeMounts:
+        - name: data
+          mountPath: /data
+        - name: backup-mirror
+          mountPath: /backup-mirror
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: skein-data
+    - name: backup-mirror
+      persistentVolumeClaim:
+        claimName: skein-backup-mirror
+    - name: tmp
+      emptyDir: {}
