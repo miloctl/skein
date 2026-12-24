@@ -1,7 +1,6 @@
 import logging
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from functools import partial
 from inspect import isawaitable, signature
 from typing import Any, cast
@@ -34,7 +33,7 @@ from .identity_names import (
 from .public.errors import PublicError
 from .services import handoff, uploads
 from .services.activity import chain_health
-from .services.jobs import JOBS, JobSpec, job_health, run_job
+from .services.jobs import JOBS, JobSpec, fire_key, job_health, run_job
 from .services.personas import unlisted_model_warnings
 from .services.settings import context_strategy_override, model_pick_state
 from .telemetry import setup_telemetry
@@ -45,9 +44,8 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
-# Both clients log every request line at INFO, query string included: a
-# personal MCP server's URL and provider URLs would reach the pod log
-# (tests/test_log_redaction.py).
+# At INFO, both clients log each URL with its query, and a personal MCP
+# server's URL is private (tests/test_log_redaction.py).
 for _client_log in ("httpx", "httpx2"):
     logging.getLogger(_client_log).setLevel(logging.WARNING)
 log = logging.getLogger("skein")
@@ -84,27 +82,29 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
                     else "POLICY_DENIED"
                 ),
             }
-        seconds = max(int(contribution.period_hours * 3600), 60)
-        run_id = f"{contribution.name}:{int(datetime.now(UTC).timestamp()) // seconds}"
-        if not contribution.name.startswith("skein.core.") and not db.claim_job(
-            f"extension:{contribution.name}", run_id
-        ):
-            return {"skipped": "this job run is already claimed", "run_id": run_id}
+        # The firing that run_job claimed. A handler uses run_id as its
+        # idempotency key, so two firings must not share one.
+        timing = JobSpec(
+            contribution.name,
+            partial(invoke, contribution),
+            dict(contribution.trigger),
+            contribution.period_hours,
+            timezone=settings.timezone,
+        )
+        run_id = f"{contribution.name}:{fire_key(timing)}"
         from .public.work import _bind_execution_context
 
         if contribution.name == "skein.core.authority-review":
-            # Whether an administrator can exist depends on the auth mode,
-            # and a create_app(settings) embedding sets that apart from the
-            # environment. The job context carries no settings, so the mode
-            # is handed over here.
+            # The auth mode decides whether an administrator can exist. The job
+            # context has no settings, and create_app(settings) can differ from
+            # the environment, so the mode is passed here.
             from .services.delegation import review_authority
 
             return review_authority(actor="scheduler", auth_mode=settings.auth_mode)
         if contribution.name == "skein.core.agent-run":
-            # This core adapter needs the full trusted composition root. The
-            # public JobExecutionContext stays narrow for private jobs, while
-            # every model-facing tool in an unattended turn receives the same
-            # policy engine and extension registry as an interactive turn.
+            # The full registry and policy: each tool in an unattended turn is
+            # judged as in a person's turn. JobExecutionContext stays narrow
+            # for private jobs.
             from .services.agent_runner import run as run_agents
 
             return run_agents(actor=subject.name, extensions=registry, policy=policy)
@@ -123,9 +123,9 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
             )
         from .public._owner_work import run_bounded_work_handler
 
-        # run_bounded_work_handler revokes the job's WorkItems at the deadline,
-        # so a handler that keeps running cannot write core rows after the run
-        # is recorded COMPLETION_UNKNOWN. A bare executor stops only the wait.
+        # run_bounded_work_handler closes the job's WorkItems at the deadline.
+        # With an executor, a handler that keeps running still writes after the
+        # run is recorded as COMPLETION_UNKNOWN.
         def invoke_handler(services: JobExecutionContext, _request: Any) -> Any:
             return contribution.handler(services)
 
@@ -179,8 +179,8 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
                 }
             return result
         except PublicError as exc:
-            # The chained adapter error can contain private provider details.
-            # Record only the declared machine code.
+            # only the declared code: the error's cause can hold a provider's
+            # private details
             log.warning(
                 "extension job failed",
                 extra={"job": contribution.name, "error_code": exc.code},
@@ -227,20 +227,9 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
     event_context = EventExecutionContext(policy, work_items, registry.service_subject)
 
     def dispatch_extension_events() -> dict[str, Any]:
-        # One dispatcher per minute WINDOW, not true single-flight: a batch
-        # that outlives its minute can still overlap the next window's
-        # winner, which the at-least-once contract (handlers key on
-        # event_id) is what survives. The claim removes the common two-worker
-        # same-minute duplication; a per-delivery lease would close the rest.
-        # status "noop" on the lost claim: run_job records nothing for it, so
-        # the loser's every-minute skip cannot keep last-success fresh while
-        # the winner fails.
-        window = f"events:{int(datetime.now(UTC).timestamp()) // 60}"
-        if not db.claim_job("extension-events", window):
-            return {"skipped": "this dispatch window is already claimed", "status": "noop"}
         counts = dict(dispatch_events(registry.events, event_context))
         if counts.get("failed") or counts.get("dead"):
-            # `partial` is what run_job records as an error - without it, dead
+            # run_job records `partial` as an error. Without it, dead
             # deliveries leave the job green on /api/health.
             return {**counts, "status": "partial"}
         return counts
@@ -251,9 +240,9 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
             fn=dispatch_extension_events,
             trigger={"trigger": "interval", "minutes": 1},
             period_hours=1 / 60,
-            # A catch-up drains the whole backlog synchronously before the
-            # lifespan yields - a slow subscriber delays readiness by its full
-            # timeout per event. The one-minute interval covers boot.
+            # A catch-up runs before the server is ready, and one slow
+            # subscriber costs its full timeout per event. The interval covers
+            # the boot.
             catch_up=False,
         )
     )
@@ -308,8 +297,6 @@ def install_access_log_filter() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # at startup, not import: uvicorn configures its loggers before it imports
-    # the application, and this must land after that
     install_access_log_filter()
     settings: AppSettings = app.state.skein_settings
     registry: ExtensionRegistry = app.state.skein_registry
@@ -326,8 +313,7 @@ async def lifespan(app: FastAPI):
         )
     for contribution in registry.migrations:
         contribution.store.migrate(contribution.migrations)
-    # same rule for the field-guide registry: malformed knots.yaml aborts boot
-    # here, instead of 500ing the first /field-guide request at 3pm
+    # a bad content file stops the boot, not the first request that reads it
     from .services import fieldguide, playbooks
 
     fieldguide.registry()
@@ -338,9 +324,8 @@ async def lifespan(app: FastAPI):
         raise RuntimeError("invalid playbook content: " + "; ".join(content_errors))
     from .extensions.registry import validate_machine_identity_ownership
 
-    # Invalid contributed machine ownership is an application composition
-    # error. An invalid operator-supplied MCP actor disables only MCP; REST
-    # stays available.
+    # A private package with a bad machine name stops the boot. A bad
+    # SKEIN_MCP_USER turns off MCP only.
     validate_machine_identity_ownership(registry)
     mcp_identity_available = True
     try:
@@ -356,17 +341,15 @@ async def lifespan(app: FastAPI):
             settings.mcp_user,
             exc,
         )
-    # reserve the built-in agent identities as kind=agent BEFORE any request
-    # can claim them: a weak X-User minting "agent" as a human row would
-    # permanently shadow the chat identity's writes
+    # The built-in agent has a roster row, for its authority, trust and inbox.
     from .services.activity import SYSTEM_ACTORS
     from .services.users import _reserve_core_agent_identity, ensure_agent_identity
 
     try:
         _reserve_core_agent_identity("agent")
     except ValueError as exc:
-        # a legacy human row named `Agent` was legal before the collision
-        # guard; it must not brick a boot nobody can reach the rename route on
+        # An old roster can have a person named `Agent`. The boot must not
+        # stop: the rename route repairs it.
         log.error("the built-in 'agent' identity is unavailable: %s", exc)
     for specialist in registry.specialists:
         try:
@@ -376,10 +359,8 @@ async def lifespan(app: FastAPI):
                 f"specialist identity {specialist.name!r} is already owned: {exc}"
             ) from exc
     for identity in registry.service_identities:
-        # Core machine actors are reserved independently of the users table.
-        # `ensure_user` intentionally refuses those names, and no human entry
-        # point can claim them. Private service names still get an agent row so
-        # they cannot be claimed later through a legacy or direct user path.
+        # Core actors need no row: no door accepts their names. A private
+        # service gets one, so nobody can claim its name later.
         if identity.subject not in SYSTEM_ACTORS:
             try:
                 ensure_agent_identity(identity.subject, owner=f"service:{identity.name}")
@@ -387,11 +368,9 @@ async def lifespan(app: FastAPI):
                 raise RuntimeError(
                     f"service identity {identity.subject!r} is already owned: {exc}"
                 ) from exc
-    # SKEIN_MCP_USER is operator-supplied, and the obvious thing to type is
-    # your own name - which reserves it as an AGENT identity, and agent
-    # identities are refused on REST and on every private surface. An existing
-    # human row is unsafe because it would merge human and machine ownership.
-    # Disable MCP and keep REST available when that collision exists.
+    # People set SKEIN_MCP_USER to their own name. If that person exists, MCP
+    # is off and REST stays on: an agent's name is refused on REST and on every
+    # private page.
     mcp_user = settings.mcp_user
     minted = False
     if mcp_identity_available:
@@ -399,8 +378,6 @@ async def lifespan(app: FastAPI):
         try:
             ensure_agent_identity(mcp_user, owner="mcp")
         except ValueError as exc:
-            # Operator-supplied config never takes down REST. The same rule
-            # lets a bad model provider degrade to deterministic mode.
             minted = False
             mcp_identity_available = False
             log.error(
@@ -418,16 +395,15 @@ async def lifespan(app: FastAPI):
             mcp_user,
         )
     if config.TZ_ERROR:
-        # the rejected value goes to the log only: config.py::TZ_REJECTED
+        # the rejected value is for the log only (config.py::TZ_REJECTED)
         log.warning(
             "time zone is misconfigured (SKEIN_TZ=%r): %s",
             config.TZ_REJECTED,
             config.TZ_ERROR,
         )
     if settings.auth_error:
-        # the rejected value goes to the LOG, never to the 503 body: that
-        # response is served to unauthenticated callers, and an operator who
-        # pastes a secret into the wrong variable must not broadcast it
+        # The rejected value is for the log only. Callers with no identity read
+        # the 503, and the operator can have pasted a secret here.
         log.error(
             "auth is misconfigured (SKEIN_AUTH_MODE=%r): %s - every /api request"
             " is refused until this is fixed",
@@ -440,12 +416,9 @@ async def lifespan(app: FastAPI):
             " header. This mode is for a trusted network or local development. If the"
             " deployment is shared, set SKEIN_AUTH_MODE=api-key or oidc."
         )
-    # a row holding a system-actor name predates the wall that now refuses it.
-    # The doors refuse the identity, so nothing writes under it - but the
-    # person cannot work until it moves, and moving a person is rename_user's
-    # job, not a migration's: it knows every attribution column
-    # (services/users.py::_ATTRIBUTION) and the consent rule that decides
-    # whether the person's private notes move with them.
+    # A row from before this name was reserved. Every door refuses it, so the
+    # person cannot work until a rename moves it. Not a migration: rename_user
+    # knows every attribution column and the consent rule for private notes.
     from .services.users import reserved_name_rows
 
     for stuck in reserved_name_rows():
@@ -463,8 +436,7 @@ async def lifespan(app: FastAPI):
             " already demands a per-caller credential on every request",
             settings.auth_mode,
         )
-    # one-time import of legacy session files; flagged, so it never
-    # resurrects a deleted chat. Per-session failures log and skip.
+    # runs once (a flag in app_settings), or a deleted chat comes back
     from .agents.session_store import import_file_sessions
 
     import_file_sessions()
@@ -478,9 +450,8 @@ async def lifespan(app: FastAPI):
     from .services import flocks as flocks_svc
     from .services import personas as personas_svc
 
-    # Persona filenames reserve identity even when their prompt is malformed;
-    # the strict validator reports that fault. A malformed flock is not an
-    # identity until it parses, so fixing or adding one requires restart.
+    # A persona file reserves its name also when it does not parse. A flock
+    # file does not, so a new or a repaired flock needs a restart.
     configured_content_owners = personas_svc.bench_slugs() | {
         item["slug"] for item in flocks_svc.list_flocks()
     }
@@ -499,21 +470,19 @@ async def lifespan(app: FastAPI):
         runtime_subjects, runtime_content_owners
     )
     try:
-        # BEFORE the catch-up loop: the strands tracer is a module singleton
-        # that reads the redaction token once, at the first Agent build. A
-        # catch-up job that builds an Agent before this line would export
-        # unredacted conversation spans for the process lifetime.
+        # Before the catch-up jobs: the tracer reads its redaction setting
+        # once, at the first agent. A job that builds one earlier exports whole
+        # conversations until the process ends.
         setup_telemetry()
         from .services import agent_wakeups, leases, shared_chat_agents
 
         agent_wakeups.configure(registry)
         shared_chat_agents.configure(registry)
-        # A catch-up can outlive its first lease. Renewal must already run,
-        # while queue recovery waits for the rest of the composition root.
+        # A catch-up can run longer than its first lease, so the renewal starts
+        # now. The recovery waits for the rest of this function.
         leases.start(wake_kicks=settings.scheduler_enabled, recover=False)
-        # Claim-guarded catch-up runs fill in for missed cron firings only when
-        # the scheduler is enabled. A restore boot uses SKEIN_SCHEDULER=0 so no
-        # old notification, retention, or agent job runs before reconciliation.
+        # For the firings missed while the server was down. A restore starts
+        # with SKEIN_SCHEDULER=0, so no old notification or agent run goes out.
         if settings.scheduler_enabled:
             for spec in specs:
                 if spec.catch_up:
@@ -521,26 +490,22 @@ async def lifespan(app: FastAPI):
         from .agents.narrator import register_narrator
 
         register_narrator()  # composition root: agents plug into services here
-        # Two SEPARATE thread pools: config.py THREAD_POOL/TOOL_THREADS says
-        # what each one carries and why both are set here.
+        # two separate pools (config.py::THREAD_POOL, TOOL_THREADS)
         import asyncio
         from concurrent.futures import ThreadPoolExecutor
 
         import anyio.to_thread
 
-        # THE only place the pool sizes are applied. services/tuning.py exposes
-        # both as knobs marked live=False, and this line is why that mark is
-        # honest: an administrator's override reaches the process here and
-        # nowhere else, so it takes effect at the next boot and not before.
-        # db.init_db() ran at the top of this function, so the read is safe.
+        # The only place that applies the sizes, so an administrator's change
+        # needs a restart (services/tuning.py marks both live=False).
         pools = {"thread_pool": settings.thread_pool, "tool_threads": settings.tool_threads}
         try:
             from .services.tuning import effective
 
             pools = {name: effective(name) for name in pools}
         except Exception:
-            # operator config never takes down the API - the env values are a
-            # correct sizing, just not the stored one
+            # the environment's sizes work, so a failed read does not stop the
+            # boot
             log.exception("could not read the stored pool sizes - using the environment values")
         anyio.to_thread.current_default_thread_limiter().total_tokens = pools["thread_pool"]
         db.size_pool(pools["thread_pool"], pools["tool_threads"])
@@ -550,13 +515,11 @@ async def lifespan(app: FastAPI):
         scheduler = (
             _start_scheduler(specs, settings.timezone) if settings.scheduler_enabled else None
         )
-        # Recovery is a lease sweep, not a reset: a running row another live
-        # process holds keeps its lease, and only a lapsed one is reclaimed.
-        # The sweep runs here and then on a heartbeat, because a process that
-        # died seconds before this boot still holds an unexpired lease.
-        # Only the wake kick is gated on the scheduler flag.
-        # A shared-chat turn follows an explicit human call. Scheduler-disabled
-        # deployments still drain it, unlike unattended and delegation work.
+        # Recovery takes a row only when its lease has ended, because another
+        # process can still be running it. It repeats on a heartbeat: a process
+        # that died just before this boot has a lease that is not over yet.
+        # With the scheduler off, a shared-chat turn still runs, because a
+        # person asked for it.
         leases.enable_recovery(wake_kicks=settings.scheduler_enabled)
         from .mcp_server import session_manager
 
@@ -564,8 +527,7 @@ async def lifespan(app: FastAPI):
         async with app.state.skein_mcp_manager.run():
             yield
     finally:
-        # Keep each cleanup independent so one failure cannot skip the
-        # database close or the machine-subject release.
+        # Each step on its own: a failure must not skip the ones after it.
         try:
             from .services import leases
 
@@ -599,8 +561,8 @@ async def lifespan(app: FastAPI):
             shared_chat_idle = False
             log.exception("shared-chat agent shutdown failed")
         try:
-            # Drains had their bounded chance to finish while renewal continued.
-            # Revocation now rejects writes from any daemon that remains alive.
+            # After the drains, which had time to finish. From here, a thread
+            # that still runs cannot write.
             leases.stop()
         except Exception:
             log.exception("execution lease heartbeat shutdown failed")
@@ -614,23 +576,21 @@ async def lifespan(app: FastAPI):
             if shared_chat_idle and wake_idle and not leases.workers_active():
                 db.close_pool()
             else:
-                # The process will close the pool at exit. Keeping it open here
-                # prevents a late model/tool thread from reopening a pool after
-                # the application lifespan has ended.
+                # The process closes it at exit. If it is closed here, a late
+                # thread opens a new one.
                 log.warning("database pool left open for an active agent turn")
         finally:
             deactivate_runtime_machine_subjects(runtime_subject_token)
 
 
-# The largest field any JSON model takes is IngestIn.text, 70,000 characters:
-# at most about 420 KB escaped. The body is buffered and parsed BEFORE the
-# models' max_length checks run, so without this any caller, signed in or
-# not, can make the process hold a body of any size.
+# The body is read and parsed before a model's max_length runs, so without this
+# anyone can make the process hold a body of any size. The largest field is a
+# document of 512 KB (services/documents.py), and one with many escaped
+# characters can pass this limit.
 MAX_JSON_BODY = 1024 * 1024
-# The ROUTE picks the cap, never the caller's Content-Type: a multipart label
-# on a JSON route was read whole by Request.body() (64 MiB held per request,
-# with no credential). The allowance covers the multipart boundaries and part
-# headers around one file at services/uploads.py's own limit.
+# By route, never by the caller's Content-Type: with a multipart label, a JSON
+# route reads up to the file limit. The extra 64 KB is for the multipart
+# headers.
 UPLOAD_PATH = "/api/files"
 MAX_UPLOAD_BODY = uploads.MAX_UPLOAD_BYTES + 64 * 1024
 _TOO_LARGE = "The request body is too large. Send less than 1 MB."
@@ -659,16 +619,15 @@ class BodyCap:
         limit = MAX_UPLOAD_BODY if upload else MAX_JSON_BODY
         detail = _UPLOAD_TOO_LARGE if upload else _TOO_LARGE
         if scope["method"] == "OPTIONS":
-            # unsigned past the perimeter for CORS preflights, and no route
-            # reads its body: any cap above 0 buffers that much for anyone
+            # No credential is checked for OPTIONS, and no route reads its
+            # body.
             limit, detail = 0, _OPTIONS_BODY
         too_large = JSONResponse(status_code=413, content={"detail": detail})
         declared = headers.get(b"content-length", b"")
         if declared.isdigit() and int(declared) > limit:
             return await too_large(scope, receive, send)
-        # A chunked body declares no length, so it is read here, up to the
-        # cap, and replayed. Refusing from inside the app's own read does not
-        # work: FastAPI turns any exception there into a 400.
+        # A chunked body has no length, so it is read here and replayed. A
+        # refusal from inside the app's own read becomes a 400 in FastAPI.
         messages, seen = [], 0
         while True:
             message = await receive()
@@ -689,8 +648,8 @@ class BodyCap:
 
 
 async def perimeter_auth(request: Request, call_next):
-    # Authentication runs outside FastAPI's route exception middleware. A
-    # pooled socket lost during a restart must have the same retry contract here.
+    # This runs outside FastAPI's exception handlers, so a database fault here
+    # needs the same answer.
     try:
         response = await _perimeter_auth(request, call_next)
     except db.BUSY_ERRORS as exc:
@@ -711,21 +670,17 @@ async def _perimeter_auth(request: Request, call_next):
     is still not open in api-key/oidc mode. /health stays open for container
     checks.
 
-    trusted-header mode keeps the historical behavior: open unless
-    SKEIN_API_TOKEN sets a shared perimeter token.
+    In trusted-header mode a request with no credential passes, unless
+    SKEIN_API_TOKEN sets a shared perimeter token. A credential that is sent
+    is checked in every mode.
     """
-    # calendar.ics: calendar clients can't send headers - the route checks
-    # its own dedicated ?token= secret.
-    # /api/auth/: sign-in runs before the caller has a credential, and the
-    # session routes must answer a caller whose session has ended. Every route
-    # there checks the origin, cookie or binding it needs by itself
-    # (routes/auth.py), and a route added there gets no check from here.
-    # /api/webhooks/forge: a git forge cannot hold a personal key or sign in,
-    # so it proves itself with an HMAC over the body
-    # (deps.verify_forge_signature). Without this the endpoint answers every
-    # delivery with "get a personal API key" in api-key, oidc, and token mode.
-    # /api/webhooks/gitlab: the same, with GitLab's secret token header
-    # (deps.verify_gitlab_token).
+    # Each route here makes its own check, and a new route below one of these
+    # paths gets none from here.
+    #
+    # calendar.ics: a calendar client sends no headers, so the route checks
+    # ?token=. /api/auth/: the caller has no credential yet, or has a session
+    # that ended (routes/auth.py). The webhooks: a forge cannot sign in. Gitea
+    # signs the body, and GitLab sends a token (routes/deps.py).
     open_paths = (
         "/health",
         "/api/calendar.ics",
@@ -733,8 +688,8 @@ async def _perimeter_auth(request: Request, call_next):
         "/api/webhooks/forge",
         "/api/webhooks/gitlab",
     )
-    # OPTIONS must pass through so CORS preflights (which carry no Authorization
-    # header) reach CORSMiddleware instead of 401ing here.
+    # a CORS preflight has no Authorization header, and must reach
+    # CORSMiddleware
     if (
         request.method == "OPTIONS"
         or not request.url.path.startswith("/api")
@@ -745,15 +700,15 @@ async def _perimeter_auth(request: Request, call_next):
     if not request.app.state.skein_explicit_settings:
         settings = AppSettings.from_config()
     if settings.auth_error:
-        # fail CLOSED: a typo'd mode must not silently open the deployment
+        # a typo in the mode must not open the deployment
         return JSONResponse(status_code=503, content={"detail": settings.auth_error})
     from .routes.auth import CSRF_HEADER
     from .routes.deps import browser_identity
     from .services.browser_sessions import COOKIE_NAME
 
     auth = request.headers.get("Authorization", "")
-    # Cookie identity must be checked before the open development-mode door.
-    # A stale binding with no cookie is not permission to become X-User.
+    # Before the open door of trusted-header mode: an ended session must not
+    # become whoever X-User names.
     if COOKIE_NAME in request.cookies or CSRF_HEADER in request.headers:
         try:
             identity = await run_in_threadpool(browser_identity, request, auth)
@@ -785,25 +740,19 @@ async def _perimeter_auth(request: Request, call_next):
     )
 
     auth = request.headers.get("Authorization", "")
-    # The shared token is checked BEFORE the key prefix: an operator whose
-    # SKEIN_API_TOKEN happens to begin with the key prefix would otherwise be
-    # routed into verify_key and locked out of their own deployment. Here the
-    # order is safe either way - this door only decides pass-or-refuse, and a
-    # key that is also the token passes on both branches. routes/deps.py has
-    # to check it AFTER verify_key, because it decides identity as well.
+    # Before the key prefix: a SKEIN_API_TOKEN that begins with sk-skein- is
+    # not a key. routes/deps.py checks it after verify_key, because it also
+    # decides who the caller is.
     if is_shared_token(auth, request):
         return await call_next(request)
     if auth.startswith(f"Bearer {PREFIX}"):
-        # verify_key and is_agent hit the database; oidc.validate does network I/O
-        # and RSA work. This middleware is async, so running any of it inline
-        # blocks the event loop for EVERY concurrent request.
+        # In a worker: a database or a network call here stops every open
+        # request.
         owner = await run_in_threadpool(verify_key, auth[7:])
         if owner is None:
             return JSONResponse(status_code=401, content={"detail": INVALID_KEY})
-        # the same agent wall routes/deps.py applies. It belongs here too:
-        # this runs before ANY handler, so it is the one refusal that covers
-        # the catalog reads which resolve no caller and never reach deps
-        # (tests/test_route_identity.py::OPEN_READS).
+        # The walls of routes/deps.py, which repeats them. Here they come
+        # before any handler and before a body is read.
         if await run_in_threadpool(is_agent, owner):
             from . import mcp_server
 
@@ -816,15 +765,9 @@ async def _perimeter_auth(request: Request, call_next):
         collision = await run_in_threadpool(identity_collision_refusal, owner)
         if collision:
             return JSONResponse(status_code=403, content={"detail": collision})
-        # and the reserved-name wall, for exactly the same reason: deps.py
-        # refuses this credential, but the catalog reads never reach deps.
         reserved = await run_in_threadpool(reserved_refusal, owner)
         if reserved:
             return JSONResponse(status_code=403, content={"detail": reserved})
-        # deactivation wall, for the same reason the agent wall is here.
-        # It is also the EARLY refusal: deps.py checks the same thing, and
-        # doing it at the door keeps an offboarded key out of the handler
-        # rather than one dependency deep.
         if not await run_in_threadpool(is_active, owner):
             return JSONResponse(status_code=403, content={"detail": INACTIVE})
         request.state.auth_key_owner = owner
@@ -841,8 +784,7 @@ async def _perimeter_auth(request: Request, call_next):
         except oidc.OIDCProviderError as exc:
             return JSONResponse(status_code=502, content={"detail": str(exc)})
         except oidc.OIDCUnavailable as exc:
-            # the token was never judged, so this is our fault to report, not
-            # the caller's to fix by signing in again
+            # the token was not judged, so a new sign-in does not help
             return JSONResponse(
                 status_code=503,
                 content={"detail": str(exc)},
@@ -865,8 +807,8 @@ async def _perimeter_auth(request: Request, call_next):
         except ValueError as exc:
             return JSONResponse(status_code=403, content={"detail": str(exc)})
         name = human["name"]
-        # These walls apply to the bound Skein identity, not the mutable display
-        # claim. A renamed claim must not change which private rows the token opens.
+        # By the bound identity, not the name in the token: a changed name must
+        # not open another person's rows.
         collision = await run_in_threadpool(identity_collision_refusal, name)
         if collision:
             return JSONResponse(status_code=403, content={"detail": collision})
@@ -890,14 +832,14 @@ async def _perimeter_auth(request: Request, call_next):
 
 
 async def not_found_handler(request: Request, exc: db.NotFound):
-    # one rule for the surface: entity-lookup failures are 404, everywhere
-    # an owner-scoped miss is a 404 too, because any other status confirms the row exists
+    # Another person's row is a 404 too: any other status confirms that it
+    # exists.
     return JSONResponse(status_code=404, content={"detail": str(exc)})
 
 
 async def directory_outage_handler(request: Request, exc: Exception):
-    # LOAD, not a refusal: the directory could not answer, and the identical
-    # request succeeds once it does. A 403 would tell the reviewer they may not.
+    # The directory did not answer, so the same request can succeed later. A
+    # 403 says that this person may not.
     return JSONResponse(
         status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "30"}
     )
@@ -905,8 +847,7 @@ async def directory_outage_handler(request: Request, exc: Exception):
 
 async def permission_error_handler(request: Request, exc: PermissionError):
     if exc.errno is not None or exc.filename is not None:
-        # OS permission failures describe server storage, not the caller's
-        # authority. str(exc) contains an internal path and must not reach HTTP.
+        # a fault of the server's storage, and its text holds a path
         logging.getLogger("skein").exception("storage permission failure", exc_info=exc)
         return JSONResponse(
             status_code=500,
@@ -914,10 +855,8 @@ async def permission_error_handler(request: Request, exc: PermissionError):
                 "detail": "Skein cannot access its storage. Ask whoever runs the server to check storage permissions."
             },
         )
-    # 403, not 404: a crew is not a secret. GET /api/crews lists every crew to
-    # every caller (scope.UNSCOPED classifies `crews` that way), so refusing a
-    # steward-only change with "no such crew" would hide nothing and lie about
-    # what happened. The scoped ROWS are what 404 protects.
+    # Not a 404: every caller can list the crews, so "no such crew" hides
+    # nothing and is false. A 404 protects the rows inside one.
     return JSONResponse(status_code=403, content={"detail": str(exc)})
 
 
@@ -927,10 +866,8 @@ async def conflict_error_handler(request: Request, exc: db.Conflict):
 
 async def value_error_handler(request: Request, exc: ValueError):
     if isinstance(exc, ValidationError):
-        # A model validated inside a route (not by FastAPI) raises pydantic's
-        # ValidationError, a ValueError whose str() carries the rejected
-        # input. Only where it failed and why go back, as in
-        # validation_error_handler.
+        # A model that a route validates by itself. Its text holds the rejected
+        # input, so only the place and the reason go back.
         first: dict[str, Any] = dict(next(iter(exc.errors()), {}))
         loc = ".".join(str(p) for p in first.get("loc", ())) or "request body"
         detail = f"{loc}: {str(first.get('msg', 'is not valid'))[:300]}"
@@ -955,8 +892,7 @@ async def public_error_handler(request: Request, exc: PublicError):
 
 
 async def rate_limited_handler(request: Request, exc: ratelimit.RateLimited):
-    # starlette matches handlers by walking the exception's MRO, so this wins
-    # over the ValueError handler above even though RateLimited subclasses it
+    # wins over the ValueError handler: Starlette takes the nearest class
     return JSONResponse(
         status_code=429,
         content={"detail": str(exc)},
@@ -965,7 +901,7 @@ async def rate_limited_handler(request: Request, exc: ratelimit.RateLimited):
 
 
 async def database_busy_handler(request: Request, exc: Exception):
-    # Only the types in db.BUSY_ERRORS reach this: load, not fault (db.py).
+    # for db.BUSY_ERRORS
     return JSONResponse(
         status_code=503,
         content={"detail": "The database is busy. Wait 5 seconds, then send the request again."},
@@ -975,9 +911,9 @@ async def database_busy_handler(request: Request, exc: Exception):
 
 async def database_operation_error_handler(request: Request, exc: psycopg.OperationalError):
     state = exc.sqlstate
-    # Missing SQLSTATE is the driver's transport failure. Class 08 is a lost
-    # connection, class 53 exhausted resources, and 57P0x a server restart.
-    # Bad credentials and other configuration faults still require a server fix.
+    # No SQLSTATE: the connection failed. 08: it was lost. 53: no resources.
+    # 57P0x: the server restarts. A bad password or another setting is a 500,
+    # because a retry does not help.
     if state is None or state.startswith(("08", "53")) or state in {"57P01", "57P02", "57P03"}:
         logging.getLogger("skein").warning("database unavailable (%s)", type(exc).__name__)
         return JSONResponse(
@@ -991,27 +927,21 @@ async def database_operation_error_handler(request: Request, exc: psycopg.Operat
 
 
 async def artifact_unreadable_handler(request: Request, exc: RuntimeError):
-    # The 500 CLASS is right - the row is readable and the FILE is not, which
-    # is our own state and belongs in the error rate. This handler exists to
-    # pass the operator instruction inside the message through to the reader:
-    # unhandled_error_handler answers the same 500 with no message at all.
-    #
-    # Handled on ITS OWN CLASS, not on RuntimeError: that would catch every
-    # RuntimeError in the process - Starlette's, anyio's, the SDK's - and put
-    # a raw message from one of them into a response body. Every raise of
-    # ArtifactUnreadable is written for a reader; nothing else is.
+    # The row can be read and its file cannot, so this is a 500. Its own
+    # handler, because the message tells the operator what to do. Not for
+    # RuntimeError, which would put any library's text into an answer.
     logging.getLogger("skein").exception("artifact unreadable", exc_info=exc)
     return JSONResponse(status_code=500, content={"detail": str(exc)})
 
 
 async def overflow_error_handler(request: Request, exc: OverflowError):
-    # absurd ints (ids > 2^63, weeks=1e18) must be a 400, never a 500
+    # a number too large for date arithmetic is the caller's error
     return JSONResponse(status_code=400, content={"detail": "value out of range"})
 
 
 async def client_disconnect_handler(request: Request, exc: ClientDisconnect):
-    # A navigation can cancel a body while policy reads it. The caller ended
-    # the request, so this is an input error and must not enter the server rate.
+    # The caller left while the body was read. A 400, so that it does not count
+    # as a server error.
     return JSONResponse(
         status_code=400,
         content={"detail": "The request body was not received. Send the request again."},
@@ -1054,8 +984,7 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     first = errors[0] if errors else {}
     detail = f"{first.get('loc', 'request body')}: {first.get('msg', 'is not valid')}"
     if "Expected UploadFile" in str(first.get("msg", "")):
-        # a multipart part with an empty filename parses as a plain field, and
-        # the library's sentence names a type the caller never typed
+        # FastAPI's own text names a Python type
         detail = "The upload has no file name. Attach a file with a name."
     return JSONResponse(status_code=422, content={"detail": detail, "errors": errors})
 
@@ -1104,17 +1033,14 @@ def health(specs: Sequence[JobSpec] = JOBS, settings: AppSettings | None = None)
     from .services.users import identity_ownership_error
 
     selected = settings or AppSettings.from_config()
-    # both read ONCE: a value and its origin must come from the same read, or
-    # a pick landing between two calls reports a model with the wrong tier
+    # each read once: a value and its source from two reads can disagree
     pick = model_pick_state()
     strategy_override = context_strategy_override()
     return {
         "ok": True,
         "auth_mode": _public_auth_mode(selected),
         "auth_error": selected.auth_error,
-        # like database_warnings: a standing posture fault on the running
-        # instance, not only a line in a startup log nobody reopens. Names
-        # the mode, which this response already carries - nothing more.
+        # here too, because nobody opens the startup log again
         "auth_warnings": (
             [
                 "SKEIN_AUTH_MODE=trusted-header: identity is the self-asserted"
@@ -1125,38 +1051,30 @@ def health(specs: Sequence[JobSpec] = JOBS, settings: AppSettings | None = None)
             else []
         ),
         "provider": config.MODEL_PROVIDER,
-        # the EFFECTIVE model, through the service: with a pick in force,
-        # config.MODEL_ID names a model the deployment is not running
+        # the model in force: an administrator's pick replaces config.MODEL_ID
         "model": pick["model"],
-        # which TIER the value above came from. Carried for the two settings
-        # that have more than one source, and for no others: this response
-        # reaches every signed-in user, and a per-setting origin table would
-        # publish the deployment's shape that public_health() withholds.
+        # Only this and the long-chat strategy name their source: every
+        # signed-in user reads this, and a full table shows how the deployment
+        # is built.
         "model_origin": pick["origin"],
         "provider_error": config.MODEL_PROVIDER_ERROR,
         "models_error": config.MODELS_ERROR,
         "model_prices_error": config.MODEL_PRICES_ERROR,
-        # personas whose model override the menu does not list, and the env
-        # default itself when the menu omits it - runtime, not lint, because
-        # SKEIN_MODELS is env and CI shares no env
+        # At run time, not in lint: SKEIN_MODELS is in the environment, and CI
+        # does not have it.
         "model_warnings": unlisted_model_warnings() + config.menu_warnings(),
         "embeddings_error": config.EMBEDDINGS_ERROR,
-        # the search box says "Search terms go to the embeddings service"
-        # when this is on (frontend/components/nav-search.tsx)
+        # the search box warns that search terms leave the server when this is
+        # on
         "semantic_search": bool(config.EMBED_READY),
         "overlay_errors": config.overlay_errors(),
-        # a database superuser is a standing privilege fault, not a config
-        # typo - db.privilege_warnings says what it costs and how to fix it
         "database_warnings": db.privilege_warnings(),
         "identity_ownership_error": identity_ownership_error(),
-        # the EFFECTIVE strategy, not the env default - the toggle overrides it,
-        # and two surfaces disagreeing about one fact is the bug this avoids
+        # the strategy in force: the Settings choice replaces
+        # config.CONTEXT_STRATEGY
         "context_strategy": strategy_override or config.CONTEXT_STRATEGY,
         "context_strategy_origin": "admin" if strategy_override else "env",
         "context_error": config.CONTEXT_STRATEGY_ERROR,
-        # the zone the scheduler and every "today" run in, and the fault when
-        # the configured name degraded to UTC - an operator whose rituals fire
-        # at the wrong hour reads it here first
         "timezone": selected.timezone,
         "timezone_error": config.TZ_ERROR,
         "jobs": job_health(specs),
@@ -1164,14 +1082,11 @@ def health(specs: Sequence[JobSpec] = JOBS, settings: AppSettings | None = None)
     }
 
 
-# FastAPI 0.142 added its own OpenTelemetry: request spans, metrics and logs
-# on by default, and OTLP export whenever an endpoint variable is set.
-# telemetry.setup_telemetry sets that variable for the strands tracer, so on
-# 0.142 an operator's SKEIN_OTEL_ENDPOINT made the lifespan refuse to start
-# (no fastapi[opentelemetry] extra), and with the extra it would export
-# request URLs, search terms included, past the redaction telemetry.py
-# enforces. Skein exports redacted agent traces only. Probed, not passed
-# bare: an older FastAPI refuses the unknown keyword (pyproject allows 0.115).
+# FastAPI 0.142 and later export telemetry by themselves when an OTLP endpoint
+# is set, and telemetry.py sets one. That would send request URLs with their
+# search terms past our redaction, or stop the boot without the
+# fastapi[opentelemetry] extra. An older FastAPI refuses the argument, so this
+# asks first.
 _NO_NATIVE_TELEMETRY: dict[str, Any] = (
     {"telemetry": {"auto_configure": False, "tracing": False, "metrics": False, "logs": False}}
     if "telemetry" in signature(FastAPI.__init__).parameters
@@ -1191,8 +1106,8 @@ def create_app(
     explicit_settings = settings is not None
     selected_settings = settings or AppSettings.from_config()
     if not CORE_VERSION_IS_INSTALLED:
-        # Every module compatibility range is checked against this number, so a
-        # composition that guessed it can reject a valid private package.
+        # Each module's version range is checked against this number, so a
+        # guess can refuse a good package.
         log.warning(
             "no installed skein-agents distribution: composing as core %s from the"
             " source fallback. Install the wheel to report the real version.",
@@ -1202,16 +1117,14 @@ def create_app(
     from .extensions.data import ExtensionStore
     from .services import admin
 
-    # Composition root: the service layer never imports the extension layer,
-    # the same way agents/narrator.py registers itself into digest.
+    # registered from here, because a service never imports the extension layer
     stores = {
         contribution.name: contribution.store
         for contribution in registry.migrations
         if isinstance(contribution.store, ExtensionStore)
     }
-    # EVERY store, plus the subset for local recovery. The public mirror
-    # excludes every registered extension schema, including stores that opt out
-    # of the local database recovery unit.
+    # All stores, and the ones that the local backup includes. The public
+    # mirror holds none of them.
     admin.set_extension_stores(
         {name: store.schema for name, store in stores.items()},
         {name for name, store in stores.items() if store.include_in_backup},
@@ -1229,8 +1142,7 @@ def create_app(
     )
     specs = _job_specs(registry, selected_settings)
 
-    # /docs, /redoc and /openapi.json sit outside /api, so the perimeter
-    # middleware cannot protect them. Locked modes do not expose the map.
+    # These paths are outside /api, so the perimeter does not protect them.
     application = FastAPI(
         title="Skein",
         description="Many strands. One formation.",
@@ -1243,35 +1155,30 @@ def create_app(
     application.state.skein_settings = selected_settings
     application.state.skein_explicit_settings = explicit_settings
     application.state.skein_registry = registry
-    # Skein as an MCP server, over HTTP, for the team's other agents. Under
-    # /api so the perimeter applies; identity per request inside the endpoint
-    # (mcp_server.remote_app). Its session manager is created and entered by
-    # the lifespan, once per entry.
+    # Skein as an MCP server for the team's other agents. Under /api for the
+    # perimeter. It checks the identity on each request
+    # (mcp_server.remote_app), and the lifespan starts its session manager.
     from .mcp_server import REMOTE_PATH, remote_app
 
     application.add_route(REMOTE_PATH, remote_app(registry))
 
-    # Added BEFORE perimeter_auth, so it runs inside it: Starlette wraps each
-    # later middleware around the earlier ones. Outside, every unsigned
-    # request had its body buffered up to the cap before its 401
-    # (tests/test_input_bounds.py). The exempt routes stream their own body
-    # under a smaller cap, and the forge webhook must refuse BEFORE it reads
-    # one when it is switched off: a read here would come first
-    # (tests/test_forge.py, test_mcp_remote.py).
+    # Added before perimeter_auth, so it runs inside it: Starlette puts each
+    # later middleware around the earlier ones. Outside, a caller with no
+    # credential makes the server read a whole body before the 401
+    # (tests/test_input_bounds.py). The exempt routes limit their own body, and
+    # a forge webhook that is off must refuse before it reads one
+    # (tests/test_forge.py).
     application.add_middleware(
         BodyCap,
         exempt=frozenset({"/api/webhooks/forge", "/api/webhooks/gitlab", REMOTE_PATH}),
     )
     application.middleware("http")(perimeter_auth)
-    # JSON payloads compress well at any level. Add gzip before CORS so CORS
-    # stays outermost and also decorates perimeter-auth refusals: a 401
-    # without Access-Control-Allow-Origin reaches the browser as an opaque
-    # CORS failure instead of a readable auth error.
-    # compresslevel=1, not the default 9: a body under 128 KiB is compressed ON
-    # THE EVENT LOOP (Starlette moves larger ones to a worker thread), and a
-    # 251 KB /api/tasks response measured 1.37 ms at level 9 against 0.17 ms
-    # at level 1, for 5.7 KB instead of 4.2 KB on the wire - on an internal
-    # deployment the loop time is the scarce resource, not the bytes.
+    # CORS is added last, so it is outermost: a 401 without its header reaches
+    # the browser as a CORS fault, not as a sign-in error.
+    #
+    # Level 1, not 9: Starlette compresses a body under 128 KB on the event
+    # loop, and level 9 takes about 8 times as long for a body that is a
+    # quarter smaller.
     application.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=1)
     application.add_middleware(
         CORSMiddleware,
@@ -1283,9 +1190,8 @@ def create_app(
         max_age=7200,
     )
 
-    # Status by classification: CLAUDE.md, "Input errors are 4xx". A handler
-    # never echoes the rejected value: rendering it turns a 50 MB body into a
-    # 50 MB response.
+    # The status rule is in AGENTS.md, "Input errors are 4xx". No handler sends
+    # the rejected value back.
     application.add_exception_handler(db.NotFound, cast(Any, not_found_handler))
     application.add_exception_handler(db.Conflict, cast(Any, conflict_error_handler))
     application.add_exception_handler(PermissionError, cast(Any, permission_error_handler))
@@ -1315,15 +1221,13 @@ def create_app(
             ]
         application.include_router(contribution.router, dependencies=dependencies)
     health_settings = selected_settings if explicit_settings else None
-    # Sync probe wrappers queue behind DB-blocked request threads and turn a
-    # dependency outage into liveness restarts (tests/test_readiness.py).
+    # Both are async. A sync probe waits behind request threads that wait on
+    # the database, and the platform then restarts a healthy process
+    # (tests/test_readiness.py).
     application.add_api_route("/health", partial(public_health, health_settings), methods=["GET"])
     application.add_api_route("/ready", partial(readiness, health_settings), methods=["GET"])
-    # The full payload, behind identity: not in the perimeter's open list, so
-    # api-key and oidc deployments require a credential while trusted-header
-    # keeps its historical openness on the trusted network. CurrentUser, not
-    # AdminUser - the team-wide header already shows provider and model to
-    # everyone on the roster.
+    # Not on the open list, so it needs a credential in api-key and oidc mode.
+    # For everyone on the roster, not only an administrator.
     from .routes.deps import current_user
 
     application.add_api_route(
@@ -1335,6 +1239,6 @@ def create_app(
     return application
 
 
-# Backward-compatible ASGI entry point. Private deployments can expose their
-# own module that calls create_app(settings, modules) without editing this file.
+# The stock entry point. A private deployment has its own module that calls
+# create_app(settings, modules).
 app = create_app()

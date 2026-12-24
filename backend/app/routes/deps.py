@@ -116,13 +116,12 @@ def is_shared_token(authorization: str, request: Request | None = None) -> bool:
 def _cached(request: Request | None, attr: str):
     """What the perimeter middleware already proved about this request.
 
-    The middleware verifies the credential before any route runs, and in
-    api-key/oidc mode it is the ONLY gate for the read routes that carry no
-    user dependency. Re-verifying here would charge every request twice:
+    The middleware verifies the credential before any route runs.
+    Re-verifying here would charge every request twice:
     verify_key costs a hash and a lookup (plus a periodic last_used_at
     stamp), and an OIDC token costs a full signature check. None means "not
-    proved yet" - a direct call, or trusted-header mode, where the
-    middleware steps aside entirely."""
+    proved yet" - a direct call, a sign-in route (main.py's open paths), or
+    trusted-header mode with no credential."""
     return getattr(request.state, attr, None) if request is not None else None
 
 

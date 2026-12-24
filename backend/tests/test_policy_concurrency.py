@@ -3,7 +3,7 @@
 import asyncio
 import threading
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 
 import anyio
 import httpx
@@ -567,3 +567,26 @@ def test_cancelled_asgi_request_cannot_write_through_a_recycled_connection(fresh
     assert fresh_db.query_row("SELECT promise FROM promises WHERE id = ?", (promise,)) == {
         "promise": "Before"
     }
+
+
+def test_a_request_does_not_wait_long_for_a_connection(fresh_db, monkeypatch):
+    """The transactions that hold the connections need the same workers that a
+    waiter occupies. The pool's own limit is 30 seconds."""
+    from time import monotonic
+
+    from psycopg_pool import PoolTimeout
+
+    async def run():
+        async with db.async_transaction():
+            raise AssertionError("the only connection was free")
+
+    db.close_pool()
+    monkeypatch.setattr(db, "_max_size", lambda *_sizes: 1)
+    try:
+        with db.transaction():
+            started = monotonic()
+            with pytest.raises(PoolTimeout):
+                Context().run(asyncio.run, run())
+        assert monotonic() - started < 10
+    finally:
+        db.close_pool()

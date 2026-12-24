@@ -37,26 +37,18 @@ MIGRATIONS_DIR = Path(__file__).resolve().parent / "core_migrations"
 
 log = logging.getLogger("skein")
 
-# Services catch this instead of importing psycopg - the driver stays behind
-# this module. Re-exported, not redefined: a subclass would not match what
-# the driver actually raises.
+# For a service to catch without the driver. A subclass of ours would not match
+# what the driver raises.
 IntegrityError = psycopg.errors.IntegrityError
 UniqueViolation = psycopg.errors.UniqueViolation
 
 
-# LOAD, not fault: every one of these means the identical request succeeds on a
-# retry with nothing changed, which is the 503 + Retry-After contract in
-# CLAUDE.md. main.py maps each to that; a 500 would tell the client "bug, do
-# not retry", the opposite of the truth.
-#
-# The TYPE carries the classification, so nothing here parses a message.
-# TransactionRollback is the 40xxx family, but psycopg 3.3 raises its two
-# common members, SerializationFailure (40001) and DeadlockDetected (40P01),
-# as OperationalError subclasses, not TransactionRollback ones: with the
-# family alone listed, a deadlock answers 500, or 400 inside an approval
-# with the Postgres text. PoolTimeout is the same condition seen from the pool, every
-# connection in use. Ordinary faults (bad SQL, a missing column) are
-# ProgrammingError and stay 500s.
+# The same request succeeds on a retry with nothing changed, so main.py answers
+# each of these with a 503 and Retry-After. By type, never by message.
+# SerializationFailure and DeadlockDetected are listed because psycopg does not
+# derive them from TransactionRollback: without them, a deadlock is a 500, or a
+# 400 with the Postgres text inside an approval. Bad SQL is a ProgrammingError
+# and stays a 500.
 class ResourceBusy(RuntimeError):
     """A live execution owns the resource. The unchanged request can retry."""
 
@@ -70,8 +62,7 @@ BUSY_ERRORS: tuple[type[Exception], ...] = (
     PoolTimeout,
 )
 
-# Parameterized with the row factory, so mypy knows a row is a dict and not
-# the driver default tuple - see pool().
+# with the row factory of pool(), so mypy knows that a row is a dict
 DictConnection = psycopg.Connection[dict[str, Any]]
 
 _ambient: ContextVar[DictConnection | None] = ContextVar("skein_txn", default=None)
@@ -81,8 +72,7 @@ _on_commit: ContextVar[list[Callable[[], None]] | None] = ContextVar(
 _on_rollback: ContextVar[list[Callable[[], None]] | None] = ContextVar(
     "skein_txn_rollbacks", default=None
 )
-# Ledger rows queued by log_activity inside a transaction, flushed as that
-# transaction's LAST statements - see _flush_activity.
+# ledger rows that wait for the end of the transaction (_flush_activity)
 _pending_activity: ContextVar[list[tuple[str, str, str, str]] | None] = ContextVar(
     "skein_txn_activity", default=None
 )
@@ -275,29 +265,22 @@ def validate_date(label: str, value: str, allow_clear: bool = True) -> None:
         raise ValueError(f"{label} must be a real date (YYYY-MM-DD)") from exc
 
 
-# PostgreSQL returns `numeric` for SUM over an integer column, for
-# ROUND(x::numeric, n), and for EXTRACT(epoch ...); psycopg loads that as
-# Decimal, which json.dumps refuses. Every service here is written for the
-# float SQLite returned, and the breakage lands on the json.dumps callers
-# only - FastAPI routes survive on jsonable_encoder, so a route stays green
-# while the agent tool beside it raises. Without this the findings job dies
-# on its own budget receipt (services/insights.py) and get_flow_metrics
-# raises whenever any task is complete (tools/portfolio.py).
-# Registered on the module adapters, so it covers every connection the pool
-# hands out.
+# A SUM, a ROUND or an EXTRACT is `numeric`, which psycopg loads as a Decimal.
+# json.dumps refuses a Decimal, so an agent tool raises while the route beside
+# it works (jsonable_encoder). On the module adapters, so every connection has
+# it.
 psycopg.adapters.register_loader("numeric", FloatLoader)
 
 _pool: ConnectionPool[DictConnection] | None = None
-# An overwritten open pool can be finalized by its own worker, which then
-# tries to join itself. Pool callbacks must not call db helpers: close_pool
-# holds this lock while it waits for those workers.
+# If a second pool replaces an open one, a worker of the first can finalize it,
+# and then tries to join itself. A pool callback must not call this module:
+# close_pool holds the lock while it waits for the workers.
 _pool_lock = Lock()
 
 
 def _max_size(thread_pool: int, tool_threads: int) -> int:
-    # Every request thread and every sync @tool can hold one connection at
-    # once: a pool smaller than the two thread pools turns a burst into a
-    # queue nobody configured.
+    # Each request thread and each sync agent tool can hold one connection. A
+    # smaller pool makes them wait for each other.
     return thread_pool + tool_threads + 4
 
 
@@ -321,9 +304,9 @@ def pool() -> ConnectionPool[DictConnection]:
             _pool = ConnectionPool[DictConnection](
                 config.DATABASE_URL,
                 min_size=1,
-                # The env sizes, because the stored overrides live in the
-                # database this pool opens. main.py's lifespan calls
-                # size_pool with the effective values once it can read them.
+                # The environment's sizes: the stored ones are in the database
+                # that this pool opens. main.py calls size_pool when it can
+                # read them.
                 max_size=_max_size(config.THREAD_POOL, config.TOOL_THREADS),
                 kwargs={"autocommit": True, "row_factory": dict_row},
                 open=True,
@@ -349,8 +332,8 @@ def privilege_warnings() -> list[str]:
     """
     try:
         row = query_one("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
-        # the same reach without SUPERUSER: pg_execute_server_program runs
-        # COPY ... FROM PROGRAM, the other two read and write host files
+        # the same reach without SUPERUSER: these run a program, or read and
+        # write files, on the database host
         granted = [
             str(member["rolname"])
             for member in query(
@@ -405,8 +388,8 @@ def _prepare(sql: str, params: tuple) -> tuple[str, tuple | None]:
     because psycopg only unescapes `%%` when parameters are present - doubling
     it here would leave `LIKE 'x%%'` matching a literal percent sign in the
     data."""
-    # Lists reach psycopg as arrays (`= ANY(?)`), so a NUL inside one is the
-    # same input error as a NUL in a scalar and must not become a 500.
+    # a list is sent as an array (`= ANY(?)`), and a NUL inside it is an input
+    # error too
     if any(
         "\x00" in item
         for value in params
@@ -430,8 +413,7 @@ def _conn() -> Iterator[DictConnection]:
     from .services import leases
 
     if leases.active():
-        # Session repositories and several services use single-statement writes.
-        # They need the same acquisition lock as explicit domain transactions.
+        # A single write needs the lease check of a transaction too.
         with transaction():
             conn = _ambient.get()
             if conn is None:
@@ -446,8 +428,8 @@ TRANSACTION_LOCK_TIMEOUT = "5s"
 
 
 def _bound_lock_wait(conn: DictConnection, budget: str) -> None:
-    # pg_settings reports milliseconds regardless of the configured unit. Zero
-    # is unlimited, but a positive operator limit must never be made longer.
+    # pg_settings gives milliseconds. 0 is no limit, and a shorter limit that
+    # the operator set must stay.
     conn.execute(
         "SELECT set_config('lock_timeout',"
         " LEAST(NULLIF(setting::bigint, 0),"
@@ -479,9 +461,9 @@ def _txn(
             act_token = _pending_activity.set(queued)
             try:
                 with conn.transaction():
-                    # Sync auth dependencies can wait on an async request's
-                    # identity or telemetry lock. Bound every runtime transaction,
-                    # not only policy rows, or those waiters exhaust its workers.
+                    # On every transaction: a sign-in check can wait on the
+                    # identity or adoption lock of another request, and those
+                    # waiters use up the workers.
                     if bound_lock_wait:
                         _bound_lock_wait(conn, TRANSACTION_LOCK_TIMEOUT)
                     from .services import leases
@@ -490,37 +472,36 @@ def _txn(
                     try:
                         yield callbacks
                     except asyncio.CancelledError:
-                        # FastAPI can abandon a sync worker on Task.cancel().
-                        # Close before pool return so its copied context never
-                        # writes through a recycled connection. The driver lock
-                        # lets an in-flight statement finish before disconnect
-                        # rolls back the transaction and rejects later queries.
+                        # FastAPI can leave a sync worker behind on
+                        # Task.cancel(). Closed before the pool gets it back,
+                        # or the worker writes through a connection that
+                        # someone else now has. conn.lock lets a running
+                        # statement finish first.
                         with conn.lock:
                             conn.close()
                         raise
-                    # Under REPEATABLE READ the chain tail read after the
-                    # ledger lock sees this transaction's old snapshot, so a
-                    # row here reuses a sequence number whenever another
-                    # append committed first: an intermittent 500. Refused
-                    # every time instead, so the fault shows in tests.
+                    # The chain tail comes from this transaction's old
+                    # snapshot, so the row would take a sequence number that
+                    # another append already used: a 500, now and then. Refused
+                    # each time, so a test finds it.
                     if queued and isolation == IsolationLevel.REPEATABLE_READ:
                         raise RuntimeError(
                             "a ledger row cannot be written inside a read snapshot"
                             " (db.read_transaction). Write it in db.transaction()."
                         )
-                    # INSIDE the transaction, and LAST. A rollback still drops
-                    # these rows with the write they describe.
+                    # In the transaction, so a rollback drops the rows. Last,
+                    # for the lock order (_ACTIVITY_LOCK).
                     _flush_activity(conn, queued)
-                    # clock_timestamp(), not transaction NOW(): a tool can spend
-                    # its remaining lease inside this transaction. Roll it back.
+                    # By clock_timestamp(), not NOW(): a tool can use up its
+                    # lease inside this transaction.
                     leases.check_deadlines(conn, deadlines)
             finally:
                 _pending_activity.reset(act_token)
                 _on_rollback.reset(rb_token)
                 _on_commit.reset(cb_token)
                 _ambient.reset(token)
-                # The pool resets the transaction on return, never this
-                # attribute, so a leftover isolation level must not escape.
+                # the pool does not reset this attribute when it gets the
+                # connection back
                 if not conn.closed:
                     conn.isolation_level = previous
     except BaseException:
@@ -558,8 +539,9 @@ async def _transaction_io(
     *args: Any,
     limiter: anyio.CapacityLimiter | None = None,
 ) -> Any:
-    # Task.cancel() bypasses AnyIO's worker shield. Join the worker before
-    # rollback or connection reuse, or it can keep writing after cancellation.
+    # Task.cancel() passes AnyIO's worker shield. Without this wait, the worker
+    # keeps writing after the rollback, or on a connection that is in use
+    # again.
     with anyio.CancelScope(shield=True):
         pending = asyncio.create_task(
             anyio.to_thread.run_sync(context.run, function, *args, limiter=limiter)
@@ -592,16 +574,17 @@ async def async_transaction() -> AsyncIterator[None]:
     stack = ExitStack()
     variables: tuple[ContextVar[Any], ...] = (_ambient, _on_commit, _on_rollback, _pending_activity)
     tokens: list[tuple[ContextVar[Any], Token[Any]]] = []
-    # Cleanup must not queue behind workers waiting for a connection or a row
-    # this transaction holds (FastAPI uses a separate exit limiter too).
+    # Its own limiter: the shared workers can all be waiting for a row that
+    # this transaction holds.
     exit_limiter = anyio.CapacityLimiter(1)
     try:
-        # Bound pool waiters too: active transactions need these same workers
-        # for dependencies. Psycopg rejects timeout=0 even for a ready connection.
+        # The transactions that hold the connections need these same workers,
+        # so a wait here must end. psycopg refuses timeout=0 also when a
+        # connection is free.
         await _transaction_io(context, stack.enter_context, transaction(pool_timeout=1))
-        # Worker context changes do not flow back through run_sync. Publish the
-        # same connection and mutable queues, and reset tokens in their owner
-        # contexts rather than using FastAPI's sync-generator dependency helper.
+        # A worker's context changes do not come back, so the connection and
+        # the queues are set again here, and reset in the context that set
+        # them.
         for variable in variables:
             tokens.append((variable, variable.set(context[variable])))
         yield
@@ -632,8 +615,8 @@ def read_transaction() -> Iterator[None]:
     _run_callbacks(callbacks)
 
 
-# Namespaces for name_lock, so two unrelated subsystems locking the same string
-# never contend. Add a constant here rather than passing a literal.
+# The namespaces of name_lock. Add one here, not a literal: two subsystems that
+# share one wait for each other.
 LOCK_IDENTITY = 1
 LOCK_SESSION = 2
 LOCK_RECEIPT = 3
@@ -652,22 +635,16 @@ LOCK_PAIRING = 15
 LOCK_CI_SOURCE = 16
 LOCK_PROPOSAL = 17
 
-# The first key of every two-key acquisition in this module: a stable 32-bit
-# hash of the database name. PostgreSQL already scopes advisory locks to the
-# current database (the lock tag carries the database OID), so this key is
-# not what keeps two databases on one server apart. Changing the expression
-# still breaks a rolling deploy: a process on the old key and one on the new
-# key do not serialize on the same lock. services/forge.py takes the bigint
-# form instead, and PostgreSQL keeps the bigint and (int4, int4) key spaces
-# apart, so the two never collide.
+# The first key of each two-key lock. PostgreSQL already keeps the databases of
+# one server apart. Do not change the expression: in a rolling deploy, the old
+# and the new process would not wait for each other. services/forge.py uses the
+# bigint form, which is a separate key space.
 _DB_KEY = "('x' || substr(md5(current_database()), 1, 8))::bit(32)::int"
 
 
 def _advisory(conn: DictConnection, key: int, *, xact: bool = True) -> None:
     """Take one advisory lock, scoped to this database - see _DB_KEY."""
     fn = "pg_advisory_xact_lock" if xact else "pg_advisory_lock"
-    # ::int on both keys: the two-key form is (int4, int4), and an unadorned
-    # Python int binds as bigint, which matches no overload.
     conn.execute(f"SELECT {fn}({_DB_KEY}, %s::int)", (key,))
 
 
@@ -700,11 +677,8 @@ def name_lock(namespace: int, name: str) -> None:
     conn = _ambient.get()
     if conn is None:
         raise RuntimeError("name_lock needs an active transaction")
-    # The namespace and the folded name are combined into the second key,
-    # because the first holds _DB_KEY.
-    # Through _prepare: the name is caller text (a person, a thread, a key
-    # request), and a NUL in it is a 400 there but a driver error, so a 500,
-    # here.
+    # _DB_KEY is the first key, so the namespace goes into the second. Through
+    # _prepare: a NUL in the caller's name must be a 400, not a driver error.
     conn.execute(
         *_prepare(f"SELECT pg_advisory_xact_lock({_DB_KEY}, hashtext(?))", (f"{namespace}:{name}",))
     )
@@ -718,9 +692,8 @@ def ensure_owned_schema(schema: str) -> None:
     database-wide CREATE to the application role.
     """
     with transaction():
-        # FIRST: the existence read decides whether CREATE runs, and a read
-        # locks nothing. The xact lock also stays held through an outer private
-        # or extension migration transaction.
+        # First: the read below decides whether CREATE runs, and a read locks
+        # nothing. Held until the outer migration transaction ends.
         name_lock(LOCK_SCHEMA, schema)
         conn = _ambient.get()
         if conn is None:  # pragma: no cover - transaction() just set it
@@ -732,9 +705,8 @@ def ensure_owned_schema(schema: str) -> None:
         ).fetchone()
         if row:
             if not row["owned"]:
-                # Deployment state, never caller authorization: built-in
-                # PermissionError maps to 403 and tells the caller to change a
-                # request that cannot repair database ownership.
+                # Not PermissionError, which answers 403: no change to a
+                # request can repair the ownership.
                 raise RuntimeError(f"schema {schema!r} is not owned by the application role")
             return
         conn.execute(pgsql.SQL("CREATE SCHEMA {}").format(pgsql.Identifier(schema)))
@@ -761,12 +733,9 @@ def schema_scope(schema: str) -> Iterator[None]:
         try:
             yield
         finally:
-            # Suppressed, because the block may have left the transaction
-            # ABORTED - and then this reset raises InFailedSqlTransaction and
-            # REPLACES the real error on the way out, so the caller is told
-            # "transaction is aborted" instead of which statement aborted it.
-            # Suppressing it is safe: an aborted transaction runs no later
-            # statement, and SET LOCAL dies with it.
+            # In an aborted transaction this raises, and it would replace the
+            # error that says which statement failed. SET LOCAL ends with the
+            # transaction anyway.
             with contextlib.suppress(psycopg.Error):
                 conn.execute(set_path.format(pgsql.Identifier("public")))
 
@@ -779,12 +748,9 @@ def savepoint() -> Iterator[None]:
         with transaction():
             yield
         return
-    # This fixed internal name prevents caller-controlled SQL. Savepoints
-    # nest (the agent gate wraps direct(), and a service under it can open
-    # its own), and one name still works: PostgreSQL shadows a
-    # re-declared savepoint name, so ROLLBACK TO and RELEASE bind to the most
-    # recent declaration and each level unwinds its own. Pinned by
-    # tests/test_db_transactions.py::test_nested_savepoints_unwind_their_own_level.
+    # One name for every level: PostgreSQL uses the latest savepoint of that
+    # name, so each level undoes its own
+    # (tests/test_db_transactions.py::test_nested_savepoints_unwind_their_own_level).
     callbacks = _on_commit.get()
     callback_count = len(callbacks) if callbacks is not None else 0
     rollbacks = _on_rollback.get()
@@ -798,10 +764,8 @@ def savepoint() -> Iterator[None]:
     except BaseException:
         connection.execute("ROLLBACK TO SAVEPOINT skein_review_apply")
         connection.execute("RELEASE SAVEPOINT skein_review_apply")
-        # SQL created after the savepoint no longer exists. Its deferred
-        # effects must not run when the outer transaction commits - and the
-        # LEDGER rows queued inside the rolled-back unit must go with them, or
-        # the chain records writes that never happened.
+        # The rolled-back work must leave nothing: no callback at commit, and
+        # no ledger row for a write that did not happen.
         if callbacks is not None:
             del callbacks[callback_count:]
         if rollbacks is not None:
@@ -813,9 +777,8 @@ def savepoint() -> Iterator[None]:
         raise
 
 
-# Two workers booting together must not both apply a migration. A session
-# advisory lock serializes them without a table to contend on - the arbitrary
-# constant only has to be stable and unique to this use.
+# One process applies the migrations at a time. The number must only be stable
+# and used nowhere else.
 _MIGRATION_LOCK = 4_216_017  # int4, see _advisory
 
 
@@ -864,10 +827,7 @@ def init_db() -> None:
                             (path.name, now()),
                         )
                 except psycopg.Error as exc:
-                    # NAME THE FILE. The driver reports the failing statement
-                    # and nothing about which migration it came from, and a
-                    # boot that dies on "relation ... does not exist" with a
-                    # directory of files tells an operator nothing.
+                    # with the file's name: the driver gives the statement only
                     raise type(exc)(f"{path.name}: {exc}") from exc
         finally:
             conn.execute(
@@ -1000,8 +960,8 @@ def release_job(job: str, run_key: str, token: str) -> bool:
                 == 1
             )
 
-    # A timed-out worker can inherit a now-settled parent fence. Token CAS is
-    # sufficient for cleanup and must not leave its own resource wedged.
+    # In a new context: a worker that timed out can have its parent's settled
+    # lease, which refuses this delete. The token is enough here.
     return Context().run(release)
 
 
@@ -1022,8 +982,8 @@ def session_lock(namespace: int, name: str, *, wait_seconds: float) -> Iterator[
                     f"SELECT pg_try_advisory_lock({_DB_KEY}, hashtext(%s)) AS held", (key,)
                 ).fetchone()
             except BaseException:
-                # A lost reply can hide a successful acquisition. Pool reuse
-                # would keep its session lock alive with no owner to release it.
+                # The lock can be taken and its answer lost. In the pool, that
+                # connection would hold it with no owner.
                 conn.close()
                 raise
             if held and held["held"]:
@@ -1043,8 +1003,8 @@ def session_lock(namespace: int, name: str, *, wait_seconds: float) -> Iterator[
                 if not released or not released["released"]:
                     raise RuntimeError("Database session lock ownership was lost.")
             except BaseException:
-                # Cancellation leaves an IDLE connection in the pool, but a
-                # session lock survives both cancellation and rollback.
+                # A session lock survives a cancellation and a rollback, so
+                # this connection must not go back to the pool.
                 conn.close()
                 raise
 
@@ -1054,26 +1014,19 @@ GENESIS_PREV = "0" * 64
 ACTIVITY_HIGH_SEQ = "activity_chain_high_seq"
 ACTIVITY_HIGH_HASH = "activity_chain_high_hash"
 ACTIVITY_LOCK_TIMEOUT = "5s"
-# How many times log_activity took the unchained fallback since the last
-# adoption. Read and reset by services/activity.py::adopt_unchained, which
-# reports it beside the number of rows it chained - an adoption larger than
-# this count is a row nothing in this process wrote.
+# The unchained fallbacks since the last adoption.
+# services/activity.py::adopt_unchained reports it beside the rows that it
+# chained: more rows than this were written by something else.
 UNCHAINED_FALLBACKS = "activity_unchained_fallbacks"
 
-# Two appends may otherwise read the same tail concurrently and write the same
-# seq with the same prev_hash, which forks the chain permanently at that row.
-# Transaction-scoped, so it releases at commit with no unlock to forget - and
-# because a transaction's rows are QUEUED and written at the very end
-# (_flush_activity), the ordinary path takes this LAST. That ordering is what
-# keeps it out of every deadlock cycle: a lock taken last is never held while
-# waiting for another.
+# Two appends that read the same tail write the same seq, and the chain forks
+# there for good. Taken last: a transaction queues its rows until
+# _flush_activity, and a lock taken last is never held while its holder waits
+# for another, so it is in no deadlock.
 #
-# hold_activity_chain() is the one exception: it takes this FIRST, because it
-# assigns seqs from a tail read it has to serialize. That inverts the order,
-# so its transaction may only write rows no chained-append transaction takes
-# first. Today it writes activity rows and their app_settings marks. No other
-# transaction holds either row before it waits for this lock. Adding a write to
-# that function means checking this order again.
+# hold_activity_chain() is the exception and takes it first. Its transaction
+# can write only what no appender locks before this one: today, activity rows
+# and their app_settings marks.
 _ACTIVITY_LOCK = 4_216_018  # int4, see _advisory
 _ACTIVITY_FALLBACK_LOCK = 4_216_019
 
@@ -1107,10 +1060,9 @@ def activity_hash(
 
 
 def _activity_lock(conn: DictConnection) -> None:
-    # An unbounded wait here blocks every logged write behind one stuck
-    # transaction. PostgreSQL raises LockNotAvailable at this limit, which the
-    # API classifies as retryable load and the standalone logger records outside
-    # the chain.
+    # Without a limit, one stuck transaction stops every logged write. At the
+    # limit, LockNotAvailable is a retry for the API, and the standalone logger
+    # writes an unchained row.
     _bound_lock_wait(conn, ACTIVITY_LOCK_TIMEOUT)
     _advisory(conn, _ACTIVITY_LOCK)
 
@@ -1279,6 +1231,8 @@ def hold_activity_chain() -> None:
     reads the chain tail and hands out the seqs that follow it, so without
     this an ordinary append between the read and the writes takes a seq the
     adoption is about to assign, and the loser dies on the seq unique index.
+    services/activity.py::_advance_anchor takes it too, so two checks at one
+    time cannot move the anchor back.
 
     Take it FIRST in the transaction. The flush at commit acquires the same
     lock last, so a transaction that takes a row lock before this one and an
@@ -1321,14 +1275,8 @@ def log_activity(actor: str, action: str, detail: str = "") -> None:
     created_at = now()
     queued = _pending_activity.get()
     if queued is not None:
-        # QUEUED, not written here. The append takes a global advisory lock
-        # (_ACTIVITY_LOCK) that is held until commit, so writing it mid
-        # transaction lets a caller hold the ledger lock while it waits for a
-        # row - and any other transaction holding that row and then logging
-        # closes the cycle. Deferring makes the ledger lock the LAST one every
-        # transaction takes, and a lock taken last can never be held while
-        # waiting for another. The timestamp is captured NOW, so the row still
-        # records when the thing happened, not when the transaction ended.
+        # Queued, for the lock order (_ACTIVITY_LOCK). The time is taken now,
+        # so the row says when it happened and not when the transaction ended.
         queued.append((actor, action, detail, created_at))
         return
     ambient = _ambient.get()
@@ -1338,8 +1286,8 @@ def log_activity(actor: str, action: str, detail: str = "") -> None:
     from .services import leases
 
     if leases.active():
-        # The raw-pool fallback below belongs to completed human writes. A
-        # revoked execution must not use it to append an unfenced ledger row.
+        # The fallback below is for a person's finished write. A worker whose
+        # lease was revoked must not write a ledger row through it.
         with transaction():
             log_activity(actor, action, detail)
         return
@@ -1349,13 +1297,9 @@ def log_activity(actor: str, action: str, detail: str = "") -> None:
         return
     except (psycopg.Error, ActivityChainError) as exc:
         log.warning("activity chain append failed (%s: %s) - recording unchained", action, exc)
-    # The fallback takes a fresh connection, so a fault that outlives the
-    # first attempt raises here too - straight into a caller that had already
-    # committed its business write. The catch below is what keeps the
-    # docstring's promise that this path never raises: losing the ledger row
-    # must not also 500 a write that actually happened. If this second database
-    # attempt fails, only the server log records the loss. The ledger is not a
-    # complete transaction journal for that case (docs/FEATURES.md).
+    # A fault that lasts makes this fail too. The caller's write is already
+    # committed, so nothing raises: then only the server log records the loss
+    # (docs/FEATURES.md).
     try:
         with pool().connection() as conn, conn.transaction():
             _activity_fallback_lock(conn)
@@ -1363,9 +1307,9 @@ def log_activity(actor: str, action: str, detail: str = "") -> None:
                 "INSERT INTO activity (actor, action, detail, created_at) VALUES (%s, %s, %s, %s)",
                 (actor, action, detail, created_at),
             )
-            # The row and its credit become visible together. If adoption could
-            # consume the row before this increment, the late credit could
-            # explain a different row that no fallback wrote.
+            # In the row's transaction: if adoption takes the row before this
+            # count, the late count can later explain a row that no fallback
+            # wrote.
             try:
                 with conn.transaction():  # savepoint: a bad counter keeps the row
                     conn.execute(
