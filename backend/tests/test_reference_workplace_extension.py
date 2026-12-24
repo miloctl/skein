@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -1228,7 +1229,8 @@ def test_reference_consumer_owns_the_complete_local_runtime_gate():
     ):
         assert required in script
     package = json.loads((EXAMPLE / "package.json").read_text())
-    assert package["devDependencies"]["@playwright/test"] == "1.62.1"
+    # exact, and any number: Dependabot moves it
+    assert re.fullmatch(r"\d+\.\d+\.\d+", package["devDependencies"]["@playwright/test"])
     for relative in ("deployment/Dockerfile", "deployment/Frontend.Dockerfile"):
         assert "@sha256:" in (EXAMPLE / relative).read_text()
 

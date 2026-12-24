@@ -1,7 +1,8 @@
 # Keeps the SHA-pinned actions in .github/workflows current. Dependabot
 # updates the pinned digest and the trailing "# vN" comment together, so the
 # immutable-pin rule in backend/tests/test_release_contract.py holds across
-# a bump. One grouped PR a week, not one per action.
+# a bump. One grouped PR a week, not one per action. The same test requires
+# equal pins in .gitea/workflows, so a PR for one folder alone fails CI.
 #
 # npm covers both roots in ONE grouped PR: backend/tests/test_release_contract.py
 # requires the workplace template to pin the same next, react and react-dom as
@@ -23,7 +24,9 @@
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories:
+      - /
+      - /.gitea/workflows
     schedule:
       interval: weekly
       day: monday
