@@ -1188,18 +1188,6 @@ def test_a_rate_limited_consult_returns_the_refusal(real_provider, monkeypatch):
     assert not built, "a refused consult still built (and would have run) the specialist"
 
 
-def test_a_consult_asks_the_database_off_the_event_loop(real_provider, monkeypatch):
-    from conftest import watch_loop_queries
-
-    agent = team_agent.build_agent("t-loop")
-    consult = _consult_tool(agent)
-    monkeypatch.setattr(team_agent, "build_agent", lambda *a, **k: _Answering())
-    seen = watch_loop_queries(monkeypatch, threading.get_ident())
-    events = asyncio.run(_drain(consult("code-reviewer", "q")))
-    assert json.loads(events[-1])["answer"]
-    assert seen == set()
-
-
 def test_a_held_slug_returns_the_error_instead_of_raising(real_provider, monkeypatch):
     """ensure_user refuses a bench slug a human already holds. The refusal is
     a tool ERROR, not an exception - the wrapper turns a raise into an SDK

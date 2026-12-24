@@ -237,27 +237,6 @@ def test_a_failed_audit_row_still_reports_the_completed_write(fresh_db, monkeypa
     assert remote.called and result["status"] == "success"
 
 
-@pytest.mark.parametrize(
-    ("level", "scoped"), [("autonomous", False), ("autonomous", True), ("forbidden", False)]
-)
-def test_a_remote_write_asks_the_database_off_the_event_loop(fresh_db, monkeypatch, level, scoped):
-    import threading
-
-    from conftest import watch_loop_queries
-
-    from app.services import delegation, users
-
-    users.ensure_user("boss")
-    delegation.set_authority("scout", "mcp-tool", level, actor="boss")
-    seen = watch_loop_queries(monkeypatch, threading.get_ident())
-    remote, _result = _run("write", scoped=scoped, agent="scout")
-    assert remote.called is (level == "autonomous" and not scoped)
-    # the helper itself builds a viewer on this thread
-    assert {chain for chain in seen if "mcp_tools.py" in chain} == set()
-    audited = "SELECT COUNT(*) AS n FROM activity WHERE action = 'external_tool'"
-    assert fresh_db.query_one(audited)["n"] == 1
-
-
 def test_a_stop_after_a_remote_write_keeps_its_audit_row(fresh_db, monkeypatch):
     """The write ran. When the stop arrives, its row can still wait for a free
     worker, and a cancelled wait takes it out of the queue."""
