@@ -358,5 +358,11 @@ def test_an_offload_preview_as_large_as_the_limit_is_reported(monkeypatch):
     cfg = importlib.reload(config)
     assert (cfg.OFFLOAD_RESULT_TOKENS, cfg.OFFLOAD_PREVIEW_TOKENS) == (2500, 1000)
     assert "SKEIN_OFFLOAD_PREVIEW_TOKENS must be less" in cfg.CONTEXT_STRATEGY_ERROR
+    # an administrator's own number can be in force, so no message says that
+    # the default is
+    monkeypatch.setenv("SKEIN_AGENT_RUN_TURNS", "many")
+    assert "The default is 30." in (told := importlib.reload(config).CONTEXT_STRATEGY_ERROR)
+    assert "Skein uses" not in told
+    monkeypatch.delenv("SKEIN_AGENT_RUN_TURNS")
     monkeypatch.setenv("SKEIN_OFFLOAD_RESULT_TOKENS", "0")
     assert importlib.reload(config).CONTEXT_STRATEGY_ERROR == ""

@@ -291,9 +291,9 @@ class GovernedMCPTool(AgentTool):
             tool_effect=self.metadata.effect,
             tool_risk=self.metadata.risk,
         )
-        decision = approved_decision or await asyncio.to_thread(
-            current_policy_engine().decide, policy_input
-        )
+        decision = approved_decision
+        if decision is None:
+            decision = await asyncio.to_thread(current_policy_engine().decide, policy_input)
         fingerprint = approval_fingerprint(
             policy_input,
             decision,
