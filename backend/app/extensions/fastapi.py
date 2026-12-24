@@ -21,11 +21,11 @@ from .policy import (
     PolicyResource,
     PolicySubject,
 )
+from .registry import ExtensionRegistry, ExtensionValidationError
 
 if TYPE_CHECKING:
     from ..public.work import CommandContext, WorkItems
     from .contracts import RouteContribution
-    from .registry import ExtensionRegistry
 
 
 def registry_for(app: FastAPI) -> ExtensionRegistry:
@@ -36,6 +36,18 @@ def registry_for(app: FastAPI) -> ExtensionRegistry:
     """
     registry: ExtensionRegistry = app.state.skein_registry
     return registry
+
+
+def run_job(app: FastAPI, name: str) -> dict[str, Any]:
+    """Run one contributed job now and return its result.
+
+    The scheduler calls the same function, so the policy check, the service
+    identity and the deadline apply, and each call has its own run_id. No
+    scheduled run is claimed and no job outcome is recorded."""
+    spec = app.state.skein_private_jobs.get(name)
+    if spec is None:
+        raise ExtensionValidationError(f"unknown contributed job {name!r}")
+    return spec.fn()
 
 
 _HANDLER_POLICY = frozenset(
@@ -274,22 +286,29 @@ def _policy_input(
     )
 
 
-def _route_policy_action(request: Request) -> tuple[str, str, str]:
-    """Return a stable action, resource type, and resource identifier."""
-    route = request.scope.get("route")
-    template = str(getattr(route, "path", request.url.path))
-    literals = [
+def _literals(template: str) -> list[str]:
+    return [
         segment
         for segment in template.strip("/").split("/")
         if segment and segment != "api" and not segment.startswith("{")
     ]
-    resource_type = literals[0] if literals else "api"
-    if request.method == "POST" and template == "/api/playbooks/instantiate":
+
+
+def route_action(method: str, template: str) -> str:
+    """The stable policy action of one REST route."""
+    if method == "POST" and template == "/api/playbooks/instantiate":
         # Use the same domain action as deterministic chat and agent tools.
-        # The resource context below supplies the definition's project class.
-        action = "playbook.create"
-    else:
-        action = ".".join(("skein", "rest", request.method.lower(), *literals))
+        # The resource context supplies the definition's project class.
+        return "playbook.create"
+    return ".".join(("skein", "rest", method.lower(), *_literals(template)))
+
+
+def _route_policy_action(request: Request) -> tuple[str, str, str]:
+    """Return a stable action, resource type, and resource identifier."""
+    route = request.scope.get("route")
+    template = str(getattr(route, "path", request.url.path))
+    resource_type = next(iter(_literals(template)), "api")
+    action = route_action(request.method, template)
     resource_id = next(
         (str(value) for value in request.path_params.values() if value is not None),
         "",

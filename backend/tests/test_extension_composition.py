@@ -170,6 +170,70 @@ def test_scheduler_setting_controls_composed_catch_up_jobs(
         assert "acme.workplace.sync" in names
 
 
+def _scheduled(trigger: dict) -> SkeinModule:
+    return _module(
+        jobs=(
+            JobContribution(
+                "acme.workplace.sync",
+                lambda _context: {"synced": 1},
+                service_identity="acme-sync",
+                policy_action="acme.sync",
+                effect="write",
+                risk="medium",
+                trigger=trigger,
+            ),
+        ),
+        service_identities=(
+            ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    (
+        {"trigger": "interval", "minuts": 15},
+        {"trigger": "intervall", "minutes": 15},
+        {"trigger": "cron", "hour": 25},
+        {"minutes": 15},
+    ),
+)
+def test_a_trigger_that_the_scheduler_refuses_stops_composition(trigger):
+    """Every contract script sets SKEIN_SCHEDULER=0. Without this check the
+    first reader of the trigger is the production start."""
+    settings = replace(AppSettings.from_config(), scheduler_enabled=False)
+    with pytest.raises(ExtensionValidationError, match=r"job 'acme\.workplace\.sync'"):
+        create_app(settings, (_scheduled(trigger),))
+
+
+def test_composition_reads_a_trigger_in_the_zone_of_the_deployment(monkeypatch):
+    """With another zone, the check and the scheduler can disagree."""
+    import apscheduler.schedulers.background as background
+
+    zones = []
+    real = background.BackgroundScheduler
+
+    def recording(**options):
+        zones.append(options["timezone"])
+        return real(**options)
+
+    monkeypatch.setattr(background, "BackgroundScheduler", recording)
+    settings = replace(
+        AppSettings.from_config(), scheduler_enabled=False, timezone="America/New_York"
+    )
+    create_app(settings, (_scheduled({"trigger": "cron", "hour": 7}),))
+    assert zones == ["America/New_York"]
+
+
+@pytest.mark.parametrize(
+    ("trigger", "warned"), (({}, True), ({"trigger": "interval", "minutes": 15}, False))
+)
+def test_a_job_without_a_trigger_warns_and_composes(caplog, trigger, warned):
+    create_app(modules=(_scheduled(trigger),))
+    lines = [item.getMessage() for item in caplog.records if "no trigger" in item.getMessage()]
+    assert ["'acme.workplace.sync'" in line for line in lines] == ([True] if warned else [])
+
+
 def test_configured_mcp_identity_collision_disables_only_mcp(fresh_db, caplog):
     module = _module(
         routes=(),
@@ -1648,6 +1712,89 @@ def test_timed_out_write_job_reports_unknown_completion(fresh_db):
     assert finished.wait(1)
 
 
+def _job_app(handler, *, rule=None, timeout_seconds: float = 5):
+    return create_app(
+        modules=(
+            _module(
+                jobs=(
+                    JobContribution(
+                        "acme.workplace.sync",
+                        handler,
+                        service_identity="acme-sync",
+                        policy_action="acme.sync",
+                        effect="write",
+                        risk="medium",
+                        trigger={"trigger": "interval", "minutes": 15},
+                        timeout_seconds=timeout_seconds,
+                    ),
+                ),
+                policies=(PolicyContribution("acme.workplace.policy", rule),) if rule else (),
+                service_identities=(
+                    ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+                ),
+            ),
+        )
+    )
+
+
+def test_run_job_runs_a_contributed_job_as_the_scheduler_does(fresh_db):
+    """A JobExecutionContext that a package builds holds no authority, so
+    without this function a package test needs app.main._job_specs."""
+    from app.extensions import run_job
+    from app.public import CreateTaskCommand
+
+    runs: list[str] = []
+
+    def sync(context):
+        runs.append(context.run_id)
+        task = context.work_items.create_task(
+            CreateTaskCommand(title="From Acme"), context.command_context()
+        )
+        return {"task": task.id}
+
+    app = _job_app(sync)
+    with TestClient(app):
+        first, second = run_job(app, "acme.workplace.sync"), run_job(app, "acme.workplace.sync")
+    rows = fresh_db.query("SELECT id, created_by, origin FROM tasks ORDER BY id")
+    assert [row["id"] for row in rows] == [first["task"], second["task"]]
+    assert {(row["created_by"], row["origin"]) for row in rows} == {
+        ("acme-sync", "extension:acme.workplace.sync")
+    }
+    assert len(set(runs)) == 2
+    assert all(run.startswith("acme.workplace.sync:") for run in runs)
+
+
+def test_run_job_keeps_the_policy_check_and_the_deadline(fresh_db):
+    from app.extensions import run_job
+
+    ran = []
+
+    def deny(request):
+        if request.action == "acme.sync":
+            return PolicyDecision(PolicyEffect.DENY, ("Closed.",))
+        return None
+
+    denied = _job_app(lambda _context: ran.append(1) or {}, rule=deny)
+    late = _job_app(lambda _context: sleep(0.05) or {}, timeout_seconds=0.001)
+    assert run_job(denied, "acme.workplace.sync") == {
+        "status": "error",
+        "error_code": "POLICY_DENIED",
+    }
+    assert ran == []
+    assert run_job(late, "acme.workplace.sync")["error_code"] == "COMPLETION_UNKNOWN"
+
+
+@pytest.mark.parametrize(
+    "name", ("agent-run", "skein.core.agent-run", "extension-events", "acme.workplace.snyc")
+)
+def test_run_job_refuses_a_name_that_no_package_contributed(name):
+    """agent-run spends tokens, and erase-departed deletes data."""
+    from app.extensions import run_job
+
+    with pytest.raises(ExtensionValidationError, match="unknown contributed job"):
+        run_job(_job_app(lambda _context: {}), name)
+
+
 def test_async_background_handlers_are_rejected_during_composition():
     async def async_job(_context):
         return {"synced": 1}
@@ -2310,6 +2457,76 @@ def test_failed_deliveries_record_an_error_outcome(fresh_db, monkeypatch):
         "SELECT status FROM job_outcomes WHERE job = 'extension-events' ORDER BY id DESC LIMIT 1"
     )
     assert outcome["status"] == "error"
+
+
+def test_the_events_job_stays_partial_while_a_delivery_is_open(fresh_db, pin_now):
+    """The counts of one run are zero while a failed event waits, and again in
+    the minute after it is dead. Read from them, /api/health turns green and
+    nobody learns that the event is lost."""
+    from app import db
+    from app.extensions import EventContribution
+    from app.main import _job_specs
+    from app.public.events import EventActor, ResourceReference, _emit_event
+
+    def explode(_event, _context):
+        raise RuntimeError("subscriber down")
+
+    def registry(**changes):
+        return ExtensionRegistry.build(
+            (
+                _module(
+                    events=(
+                        EventContribution(
+                            "acme.workplace.events",
+                            explode,
+                            ("skein.task.updated",),
+                            service_identity="acme-sync",
+                            policy_action="acme.deliver",
+                            effect="read",
+                            risk="low",
+                            max_attempts=3,
+                        ),
+                    )
+                    if not changes
+                    else (),
+                    service_identities=(
+                        ServiceIdentityContribution("acme.workplace.sync-identity", "acme-sync"),
+                    ),
+                ),
+            )
+        )
+
+    def events_job(composed):
+        return next(
+            item
+            for item in _job_specs(composed, AppSettings.from_config())
+            if item.name == "extension-events"
+        )
+
+    start = pin_now(db, datetime(2026, 9, 7, 10, 0, tzinfo=UTC))
+    with db.transaction():
+        _emit_event(
+            "skein.task.updated",
+            actor=EventActor(name="probe", kind="service"),
+            origin="probe",
+            resource=ResourceReference(type="task", id="1"),
+        )
+    job = events_job(registry())
+    zero = {"delivered": 0, "failed": 0, "dead": 0}
+
+    def at(**after):
+        pin_now(db, start + timedelta(**after))
+        return job.fn()
+
+    assert at(minutes=0)["status"] == "partial"
+    assert at(minutes=1)["status"] == "partial"
+    assert at(minutes=2) == {**zero, "waiting": 1, "dead_last_day": 0, "status": "partial"}
+    assert at(minutes=5)["dead"] == 1
+    assert at(minutes=6) == {**zero, "waiting": 0, "dead_last_day": 1, "status": "partial"}
+    assert at(hours=23)["status"] == "partial"
+    # a package that was removed does not keep the job red
+    assert events_job(registry(removed=True)).fn() == zero
+    assert at(hours=25) == zero
 
 
 def test_the_events_job_does_not_drain_before_readiness():

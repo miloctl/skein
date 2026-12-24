@@ -68,8 +68,8 @@ a real extension needs them:
   with ZERO subscribers (2026-08-13), but an event whose type matches one
   composed extension and not a second, disabled one is still finalized
   without the disabled subscriber. Durable targets snapshot the intended
-  subscribers at emission; they also carry per-target leases, backoff, and
-  an operator redrive.
+  subscribers at emission; they also carry per-target leases and an operator
+  redrive.
 - A field-guide contribution slot, so a private extension's user-visible
   navigation and cards can ship a discovery card the way every core
   feature must (`backend/fieldguide/knots.yaml`). Version 1 has no such

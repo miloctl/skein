@@ -10,6 +10,7 @@ own review, and a team-visible review is refused outright.
 """
 
 import asyncio
+from pathlib import Path
 from typing import ClassVar
 
 import pytest
@@ -300,20 +301,24 @@ def test_an_env_entry_cannot_switch_off_its_declared_governance(monkeypatch):
     assert mcp_tools._metadata(server, _Remote()) is None
 
 
-def test_the_documented_env_entry_loads_its_tool():
-    """The module docstring and backend/.env.example point an operator at
-    this entry as the complete one. An entry the metadata check refuses
-    exposes no tool, and the operator sees nothing to explain why."""
+def test_the_documented_env_entries_load_their_tool():
+    """The module docstring, backend/.env.example and docs/EXTENSIONS.md point
+    an operator at a complete entry. One that the metadata check refuses
+    exposes no tool."""
     import json
     import re
 
     from app.agents import mcp_tools
 
-    example = re.search(r"SKEIN_MCP_SERVERS='(\[.*?\])'", mcp_tools.__doc__, re.S)
-    [entry] = json.loads(example.group(1))
+    guide = (Path(__file__).resolve().parents[2] / "docs/EXTENSIONS.md").read_text()
     remote = _Remote()
     remote.tool_name = "lookup"
-    assert mcp_tools._metadata(entry, remote) is not None
+    for text, pattern in (
+        (mcp_tools.__doc__, r"SKEIN_MCP_SERVERS='(\[.*?\])'"),
+        (guide, r"```json\n(\[\n.*?\n\])\n```"),
+    ):
+        [entry] = json.loads(re.search(pattern, text, re.S).group(1))
+        assert mcp_tools._metadata(entry, remote) is not None
 
 
 def test_a_scoped_read_inside_a_tool_call_reaches_the_rest_of_the_turn():

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime, timedelta
 from inspect import isawaitable
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -31,6 +32,11 @@ EVENT_TYPES = (
     "skein.promise.updated",
 )
 EVENT_SCHEMA_VERSIONS = (1,)
+
+
+# The ceiling lets max_attempts=100 finish in five days, before retention
+# deletes the event (services/retention.py::EXTENSION_EVENT_DAYS).
+_LONGEST_WAIT_MINUTES = 64
 
 
 class _DeliveryRefused(RuntimeError):
@@ -119,6 +125,68 @@ def _matches(contribution: EventContribution, event: DomainEvent) -> bool:
     )
 
 
+def _ago(period: timedelta) -> str:
+    return (datetime.fromisoformat(db.now()) - period).isoformat(timespec="seconds")
+
+
+def _waits(attempt: Mapping | None) -> bool:
+    """Whether a failed delivery is not due yet: 4, 16, then 64 minutes.
+
+    The first retry is due at once, because the job runs one minute later. A
+    package's own test calls dispatch_events two times to see that retry."""
+    if not attempt or attempt["attempts"] < 2:
+        return False
+    minutes = min(4 ** (int(attempt["attempts"]) - 1), _LONGEST_WAIT_MINUTES)
+    return attempt["updated_at"] > _ago(timedelta(minutes=minutes))
+
+
+def _pending_rows(page: int) -> Iterator[tuple[dict, set[str], dict[str, dict]]]:
+    """Each pending row, oldest first, with who received it and who failed.
+
+    All of them, not the oldest `page`: rows that wait would fill one page and
+    keep new events from a healthy subscriber."""
+    after = ("", 0)
+    while rows := db.query(
+        # (created_at, seq), never (created_at, event_id): timestamps carry
+        # one-second precision, and a random UUID tiebreak delivers a task's
+        # update before its creation. The created_at prefix keeps
+        # idx_extension_outbox_delivery in play.
+        "SELECT * FROM extension_outbox WHERE status = 'pending'"
+        " AND (created_at, seq) > (?, ?) ORDER BY created_at, seq LIMIT ?",
+        (*after, page),
+    ):
+        after = (rows[-1]["created_at"], rows[-1]["seq"])
+        ids = [row["event_id"] for row in rows]
+        delivered: dict[str, set[str]] = {}
+        for item in db.query(
+            "SELECT event_id, subscriber FROM extension_event_deliveries WHERE event_id = ANY(?)",
+            (ids,),
+        ):
+            delivered.setdefault(item["event_id"], set()).add(item["subscriber"])
+        attempts: dict[str, dict[str, dict]] = {}
+        for item in db.query(
+            "SELECT event_id, subscriber, attempts, status, updated_at"
+            " FROM extension_event_attempts WHERE event_id = ANY(?)",
+            (ids,),
+        ):
+            attempts.setdefault(item["event_id"], {})[item["subscriber"]] = item
+        for row in rows:
+            event_id = row["event_id"]
+            yield row, delivered.get(event_id, set()), attempts.get(event_id, {})
+
+
+def open_deliveries(contributions: Sequence[EventContribution]) -> dict[str, int]:
+    """Failed deliveries that wait for another try, and those given up in the
+    last day. Nothing sends a dead event again, so it must stay visible."""
+    return db.query_row(
+        "SELECT COUNT(*) FILTER (WHERE a.status = 'pending' AND o.status = 'pending') AS waiting,"
+        " COUNT(*) FILTER (WHERE a.status = 'dead' AND a.updated_at > ?) AS dead_last_day"
+        " FROM extension_event_attempts a JOIN extension_outbox o USING (event_id)"
+        " WHERE a.subscriber = ANY(?)",
+        (_ago(timedelta(days=1)), [item.name for item in contributions]),
+    )
+
+
 def dispatch_events(
     contributions: Sequence[EventContribution],
     context: EventExecutionContext,
@@ -129,6 +197,10 @@ def dispatch_events(
 
     A handler must use ``event_id`` as its idempotency key. A process can stop
     after the side effect and before the delivery receipt is stored.
+
+    A failed delivery waits before its next try, and later events of the same
+    resource wait behind it. ``limit`` counts the events that were tried or
+    settled, not those that wait.
     """
     if not contributions:
         # No subscriber is composed AT ALL - the extension is disabled or the
@@ -138,39 +210,32 @@ def dispatch_events(
         # retention prunes pending rows at the same age as delivered ones
         # (services/retention.py).
         return {"delivered": 0, "failed": 0, "dead": 0}
-    rows = db.query(
-        # (created_at, seq), never (created_at, event_id): timestamps carry
-        # one-second precision, and the random UUID tiebreak delivered a
-        # task's update before its creation for same-second pairs. seq is
-        # insertion order within the second, and the created_at prefix keeps
-        # idx_extension_outbox_delivery in play - a bare ORDER BY seq was a
-        # full-table scan every minute.
-        "SELECT * FROM extension_outbox WHERE status = 'pending' ORDER BY created_at, seq LIMIT ?",
-        (limit,),
-    )
-    delivered = failed = dead = 0
-    for row in rows:
+    delivered = failed = dead = handled = 0
+    held: set[tuple[str, str, str]] = set()
+    for row, receipts, tries in _pending_rows(limit):
+        if handled >= limit:
+            break
         event = DomainEvent.model_validate_json(row["payload"])
         matches = [item for item in contributions if _matches(item, event)]
         pending_subscribers = False
         dead_subscribers = False
+        tried = False
         row_error_code = ""
         for contribution in matches:
-            prior = db.query_one(
-                "SELECT 1 AS present FROM extension_event_deliveries"
-                " WHERE event_id = ? AND subscriber = ?",
-                (event.event_id, contribution.name),
-            )
-            if prior:
+            if contribution.name in receipts:
                 continue
-            attempt = db.query_one(
-                "SELECT attempts, status FROM extension_event_attempts"
-                " WHERE event_id = ? AND subscriber = ?",
-                (event.event_id, contribution.name),
-            )
+            attempt = tries.get(contribution.name)
             if attempt and attempt["status"] == "dead":
                 dead_subscribers = True
                 continue
+            # Delivered before the event that waits, a newer one leaves the
+            # remote on the older state when the retry lands.
+            order = (contribution.name, event.resource.type, event.resource.id)
+            if order in held or _waits(attempt):
+                held.add(order)
+                pending_subscribers = True
+                continue
+            tried = True
             error_code = "SUBSCRIBER_ERROR"
             terminal = False
             try:
@@ -301,12 +366,15 @@ def dispatch_events(
                     ),
                 )
                 dead_subscribers = dead_subscribers or status == "dead"
-                pending_subscribers = pending_subscribers or status == "pending"
+                if status == "pending":
+                    held.add(order)
+                    pending_subscribers = True
                 row_error_code = error_code
                 log.exception(
                     "event subscriber failed",
                     extra={"event_id": event.event_id, "subscriber": contribution.name},
                 )
+        handled += tried or not pending_subscribers
         if not pending_subscribers:
             final_status = "dead" if dead_subscribers else "delivered"
             db.execute(
@@ -319,12 +387,12 @@ def dispatch_events(
             else:
                 delivered += 1
             continue
-        if pending_subscribers:
+        if row_error_code:
             attempts = int(row["attempts"]) + 1
             db.execute(
                 "UPDATE extension_outbox SET status = 'pending', attempts = ?,"
                 " last_error_code = ? WHERE event_id = ?",
-                (attempts, row_error_code or "SUBSCRIBER_ERROR", event.event_id),
+                (attempts, row_error_code, event.event_id),
             )
             failed += 1
     return {"delivered": delivered, "failed": failed, "dead": dead}

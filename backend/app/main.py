@@ -16,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from . import config, db, ratelimit
-from .extensions import AppSettings, ExtensionRegistry, SkeinModule
+from .extensions import AppSettings, ExtensionRegistry, ExtensionValidationError, SkeinModule
 from .extensions.contracts import (
     CORE_VERSION_IS_INSTALLED,
     SKEIN_CORE_VERSION,
@@ -213,16 +213,18 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
             )
         )
     from .extensions.contracts import EventExecutionContext
-    from .public.events import dispatch_events
+    from .public.events import dispatch_events, open_deliveries
 
     event_context = EventExecutionContext(policy, work_items, registry.service_subject)
 
     def dispatch_extension_events() -> dict[str, Any]:
         counts = dict(dispatch_events(registry.events, event_context))
-        if counts.get("failed") or counts.get("dead"):
-            # run_job records `partial` as an error. Without it, dead
-            # deliveries leave the job green on /api/health.
-            return {**counts, "status": "partial"}
+        still_open = open_deliveries(registry.events)
+        if any(still_open.values()):
+            # run_job records `partial` as an error. The counts of this run
+            # are zero while an event waits and after it is dead, so with them
+            # alone the job is green on /api/health.
+            return {**counts, **still_open, "status": "partial"}
         return counts
 
     specs.append(
@@ -240,6 +242,24 @@ def _job_specs(registry: ExtensionRegistry, settings: AppSettings) -> tuple[JobS
     return tuple(specs)
 
 
+def _build_scheduler(specs: Sequence[JobSpec], timezone: str | None):
+    """A scheduler that holds the jobs and does not run. Composition builds one
+    too, so a wrong trigger stops there and not at the first production start."""
+    from apscheduler.schedulers.background import (
+        BackgroundScheduler,
+    )
+
+    scheduler = BackgroundScheduler(daemon=True, timezone=timezone or config.TZ_NAME)
+    for spec in specs:
+        try:
+            scheduler.add_job(lambda spec=spec: run_job(spec), id=spec.name, **spec.trigger)
+        except Exception as exc:
+            raise ExtensionValidationError(
+                f"job {spec.name!r} has a trigger that the scheduler refuses: {exc}"
+            ) from exc
+    return scheduler
+
+
 def _start_scheduler(
     specs: Sequence[JobSpec] = JOBS,
     timezone: str | None = None,
@@ -252,13 +272,7 @@ def _start_scheduler(
     The hours in JOBS are the hours a person experiences: the 07:00 digest is
     07:00 where the team works. APScheduler resolves the DST edges - a job at
     an hour that a spring-forward skips runs once, not zero times."""
-    from apscheduler.schedulers.background import (
-        BackgroundScheduler,
-    )
-
-    scheduler = BackgroundScheduler(daemon=True, timezone=timezone or config.TZ_NAME)
-    for spec in specs:
-        scheduler.add_job(lambda spec=spec: run_job(spec), id=spec.name, **spec.trigger)
+    scheduler = _build_scheduler(specs, timezone)
     scheduler.start()
     return scheduler
 
@@ -314,6 +328,9 @@ async def lifespan(app: FastAPI):
     )
     if content_errors:
         raise RuntimeError("invalid playbook content: " + "; ".join(content_errors))
+    from .extensions.action_names import warn_about_rules
+
+    warn_about_rules(registry)
     from .extensions.registry import validate_machine_identity_ownership
 
     # A private package with a bad machine name stops the boot. A bad
@@ -1142,6 +1159,17 @@ def create_app(
         | {"plan_project"},
     )
     specs = _job_specs(registry, selected_settings)
+    # _job_specs takes the prefix off a core name, so only private jobs match.
+    private_names = {job.name for job in registry.jobs}
+    private_jobs = [spec for spec in specs if spec.name in private_names]
+    _build_scheduler(private_jobs, selected_settings.timezone)
+    for spec in private_jobs:
+        if not spec.trigger:
+            log.warning(
+                "job %r has no trigger. It runs one time when the scheduler starts, and"
+                " never again. Add a trigger to its JobContribution.",
+                spec.name,
+            )
 
     # These paths are outside /api, so the perimeter does not protect them.
     application = FastAPI(
@@ -1156,6 +1184,7 @@ def create_app(
     application.state.skein_settings = selected_settings
     application.state.skein_explicit_settings = explicit_settings
     application.state.skein_registry = registry
+    application.state.skein_private_jobs = {spec.name: spec for spec in private_jobs}
     # Skein as an MCP server for the team's other agents. Under /api for the
     # perimeter. It checks the identity on each request
     # (mcp_server.remote_app), and the lifespan starts its session manager.
